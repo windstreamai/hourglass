@@ -1,0 +1,866 @@
+//! Shared `GatewayService` core backing both the Axum HTTP/SSE gateway and Wave 3b's `hourglass mcp`.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Instant;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use futures::future::BoxFuture;
+use futures::stream::{self, Stream, StreamExt};
+use hourglass_core::adapters::cloudflare::{CloudflareProvider, ExecEventStream};
+use hourglass_core::adapters::docker::DockerProvider;
+use hourglass_core::adapters::e2b::E2bProvider;
+use hourglass_core::adapters::fly::FlyProvider;
+use hourglass_core::router::SandboxRouter;
+use hourglass_core::telemetry::{
+    LocalLedgerSink, ProviderBenchmarkSummary, ReceiptFilter, sink_from_config,
+};
+use hourglass_core::{
+    BillingModel, CapabilityDescriptor, CapabilityRequirements, ConfigErrorKind,
+    CreateSandboxRequest, DiagnosticStep, EgressPolicy, EnvConfigCredentialSource, ExecOutput,
+    ExecRequest, ExecStreamEvent, FailureCode, FileWriteRequest, HourglassConfig, HourglassError,
+    OutcomeEnvelope, PricingCatalog, ProviderRateCard, Receipt, ReceiptCost, ReceiptOutcome,
+    ReceiptResources, ReceiptSink, ReceiptTimings, RequestAuthContext, ResourceSpec,
+    RoutingStrategySpec, SandboxHandle, SandboxOperation, SandboxProvider, SandboxStatus,
+    SecretEnvMap, TelemetrySinkKind, WorkloadMode,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::error::ApiErrorResponse;
+use crate::server_version;
+
+const GATEWAY_PROVIDER_ID: &str = "gateway";
+
+fn default_ttl_secs() -> u64 {
+    300
+}
+
+/// Unauthenticated `GET /health` response payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthResponse {
+    pub ok: bool,
+    pub version: String,
+}
+
+impl Default for HealthResponse {
+    fn default() -> Self {
+        Self {
+            ok: true,
+            version: server_version().to_string(),
+        }
+    }
+}
+
+/// Registered provider entry returned by [`GatewayService::list_providers`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderInfo {
+    pub provider_id: String,
+    pub capabilities: CapabilityDescriptor,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_card: Option<ProviderRateCard>,
+}
+
+/// Response payload for `GET /v1/providers` and MCP provider discovery.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProvidersListResponse {
+    pub pricing_catalog_version: String,
+    pub default_strategy: RoutingStrategySpec,
+    pub providers: Vec<ProviderInfo>,
+}
+
+/// API request payload for `POST /v1/sandboxes` and MCP sandbox creation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CreateSandboxApiRequest {
+    #[serde(default)]
+    pub mode: WorkloadMode,
+    pub image: String,
+    #[serde(default)]
+    pub entrypoint: Vec<String>,
+    #[serde(default)]
+    pub env: SecretEnvMap,
+    #[serde(default)]
+    pub egress: EgressPolicy,
+    #[serde(default)]
+    pub resources: ResourceSpec,
+    #[serde(default = "default_ttl_secs")]
+    pub ttl_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain_grace_secs: Option<u64>,
+    #[serde(default)]
+    pub capabilities: CapabilityRequirements,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<RoutingStrategySpec>,
+}
+
+impl CreateSandboxApiRequest {
+    /// Convenience constructor for a default `Command`-mode sandbox creation request.
+    pub fn command(image: impl Into<String>) -> Self {
+        Self::from(CreateSandboxRequest::command(image))
+    }
+
+    /// Convenience constructor for a `Worker`-mode sandbox creation request.
+    pub fn worker(image: impl Into<String>, entrypoint: Vec<String>) -> Self {
+        Self::from(CreateSandboxRequest::worker(image, entrypoint))
+    }
+
+    /// Converts this API payload into a core [`CreateSandboxRequest`].
+    pub fn into_core_request(self) -> CreateSandboxRequest {
+        CreateSandboxRequest {
+            mode: self.mode,
+            image: self.image,
+            entrypoint: self.entrypoint,
+            env: self.env,
+            egress: self.egress,
+            resources: self.resources,
+            ttl_secs: self.ttl_secs,
+            drain_grace_secs: self.drain_grace_secs,
+            capabilities: self.capabilities,
+            strategy: self.strategy,
+        }
+    }
+}
+
+impl From<CreateSandboxRequest> for CreateSandboxApiRequest {
+    fn from(req: CreateSandboxRequest) -> Self {
+        Self {
+            mode: req.mode,
+            image: req.image,
+            entrypoint: req.entrypoint,
+            env: req.env,
+            egress: req.egress,
+            resources: req.resources,
+            ttl_secs: req.ttl_secs,
+            drain_grace_secs: req.drain_grace_secs,
+            capabilities: req.capabilities,
+            strategy: req.strategy,
+        }
+    }
+}
+
+impl From<CreateSandboxApiRequest> for CreateSandboxRequest {
+    fn from(req: CreateSandboxApiRequest) -> Self {
+        req.into_core_request()
+    }
+}
+
+/// Acknowledgement payload returned inside `OutcomeEnvelope<FileWriteAck>` for file writes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileWriteAck {
+    pub path: String,
+    pub bytes_written: usize,
+}
+
+/// Base64-encoded binary file payload returned inside `OutcomeEnvelope<FileReadApiResponse>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileReadApiResponse {
+    pub path: String,
+    pub contents_b64: String,
+    pub size_bytes: usize,
+}
+
+impl FileReadApiResponse {
+    /// Decodes `contents_b64` back into raw file bytes.
+    pub fn decode_contents(&self) -> Result<Vec<u8>, base64::DecodeError> {
+        BASE64_STANDARD.decode(self.contents_b64.as_bytes())
+    }
+}
+
+/// Acknowledgement payload returned inside `OutcomeEnvelope<DestroyAck>` for sandbox teardown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DestroyAck {
+    pub sandbox_id: String,
+    pub destroyed: bool,
+}
+
+/// Aggregated benchmark and telemetry statistics returned by `GET /v1/stats` and MCP stats queries.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StatsResponse {
+    pub sink: TelemetrySinkKind,
+    pub ledger_active: bool,
+    pub summaries: Vec<ProviderBenchmarkSummary>,
+}
+
+/// SSE `stdout` / `stderr` chunk payload emitted during streaming `exec`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecStreamChunkPayload {
+    pub data_b64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+impl ExecStreamChunkPayload {
+    /// Encodes raw stream bytes as base64, attaching `text` when valid UTF-8.
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        Self {
+            data_b64: BASE64_STANDARD.encode(bytes),
+            text: std::str::from_utf8(bytes).ok().map(str::to_string),
+        }
+    }
+}
+
+/// SSE `exit` event payload emitted during streaming `exec`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecStreamExitPayload {
+    pub exit_code: i32,
+}
+
+/// Incremental SSE event frame emitted by [`GatewayService::exec_sandbox_stream`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExecSseFrame {
+    Stdout(ExecStreamChunkPayload),
+    Stderr(ExecStreamChunkPayload),
+    Exit(ExecStreamExitPayload),
+    Receipt(Receipt),
+    Error(ApiErrorResponse),
+}
+
+/// Optional provider streaming hook enabling true unbuffered `ExecStreamEvent` delivery over SSE.
+///
+/// Automatically wired for [`CloudflareProvider`] (`CloudflareProvider::exec_stream`) and
+/// extensible for custom/test streaming backends via [`GatewayService::with_streaming_backend`].
+pub trait StreamingExecBackend: Send + Sync {
+    /// Starts an incremental command execution stream without buffering full output in memory.
+    fn exec_stream<'a>(
+        &'a self,
+        sandbox_id: &'a str,
+        req: &'a ExecRequest,
+    ) -> BoxFuture<'a, Result<ExecEventStream, HourglassError>>;
+}
+
+impl StreamingExecBackend for CloudflareProvider {
+    fn exec_stream<'a>(
+        &'a self,
+        sandbox_id: &'a str,
+        req: &'a ExecRequest,
+    ) -> BoxFuture<'a, Result<ExecEventStream, HourglassError>> {
+        Box::pin(async move { CloudflareProvider::exec_stream(self, sandbox_id, req).await })
+    }
+}
+
+/// Shared Hourglass gateway service orchestrating providers, capability-gated routing,
+/// telemetry sinks, and ledger queries across both HTTP/SSE and MCP surfaces.
+pub struct GatewayService {
+    config: HourglassConfig,
+    catalog: PricingCatalog,
+    router: Arc<SandboxRouter>,
+    sink: Arc<dyn ReceiptSink>,
+    ledger: Option<Arc<LocalLedgerSink>>,
+    streaming_backends: HashMap<String, Arc<dyn StreamingExecBackend>>,
+}
+
+impl fmt::Debug for GatewayService {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GatewayService")
+            .field("router", &self.router)
+            .field("sink_kind", &self.config.telemetry.sink)
+            .field("ledger_active", &self.ledger.is_some())
+            .field(
+                "streaming_backends",
+                &self.streaming_backends.keys().collect::<Vec<_>>(),
+            )
+            .finish()
+    }
+}
+
+impl GatewayService {
+    /// Assembles a production [`GatewayService`] from [`HourglassConfig`] and [`PricingCatalog`].
+    ///
+    /// Wires [`EnvConfigCredentialSource`], opens [`LocalLedgerSink`] when
+    /// `TelemetrySinkKind::LocalLedger` is configured (or delegates to [`sink_from_config`] for
+    /// stateless sinks), and registers enabled v0.1.0 adapters (`docker`, `fly`, `e2b`, `cloudflare`).
+    pub fn from_config(
+        config: HourglassConfig,
+        catalog: PricingCatalog,
+    ) -> Result<Self, HourglassError> {
+        config.validate()?;
+        catalog.validate()?;
+
+        let credential_source: Arc<dyn hourglass_core::CredentialSource> =
+            Arc::new(EnvConfigCredentialSource::from_config(config.clone())?);
+
+        let (sink, ledger): (Arc<dyn ReceiptSink>, Option<Arc<LocalLedgerSink>>) =
+            match config.telemetry.sink {
+                TelemetrySinkKind::LocalLedger => {
+                    let opened = Arc::new(LocalLedgerSink::open_with_jsonl(
+                        &config.telemetry.ledger_path,
+                        config.telemetry.jsonl_path.as_deref(),
+                    )?);
+                    let sink_arc = Arc::clone(&opened) as Arc<dyn ReceiptSink>;
+                    (sink_arc, Some(opened))
+                }
+                _ => (sink_from_config(&config.telemetry)?, None),
+            };
+
+        let mut providers: Vec<Arc<dyn SandboxProvider>> = Vec::new();
+        let mut streaming_backends: HashMap<String, Arc<dyn StreamingExecBackend>> =
+            HashMap::new();
+
+        if config.providers.docker.enabled {
+            let docker = DockerProvider::with_catalog(
+                Arc::clone(&credential_source),
+                catalog.clone(),
+            );
+            providers.push(Arc::new(docker));
+        }
+
+        if config.providers.fly.enabled {
+            let fly = FlyProvider::new(
+                Arc::clone(&credential_source),
+                config.providers.fly.clone(),
+            )
+            .with_pricing_catalog(catalog.clone());
+            providers.push(Arc::new(fly));
+        }
+
+        if config.providers.e2b.enabled {
+            let e2b = E2bProvider::with_config(
+                Arc::clone(&credential_source),
+                config.providers.e2b.clone(),
+                Some(catalog.clone()),
+            );
+            providers.push(Arc::new(e2b));
+        }
+
+        if config.providers.cloudflare.enabled {
+            let cf = Arc::new(
+                CloudflareProvider::new(Arc::clone(&credential_source))
+                    .with_pricing_catalog(catalog.clone()),
+            );
+            let cf_provider = Arc::clone(&cf) as Arc<dyn SandboxProvider>;
+            let cf_stream: Arc<dyn StreamingExecBackend> = cf;
+            providers.push(cf_provider);
+            streaming_backends.insert("cloudflare".to_string(), cf_stream);
+        }
+
+        let router = Arc::new(SandboxRouter::new(
+            providers,
+            Arc::clone(&sink),
+            Some(catalog.clone()),
+            config.default_strategy.clone(),
+        ));
+
+        Ok(Self {
+            config,
+            catalog,
+            router,
+            sink,
+            ledger,
+            streaming_backends,
+        })
+    }
+
+    /// Deterministic constructor accepting custom [`SandboxProvider`] backends, [`ReceiptSink`],
+    /// and optional [`LocalLedgerSink`] handle.
+    pub fn with_custom(
+        config: HourglassConfig,
+        catalog: PricingCatalog,
+        providers: Vec<Arc<dyn SandboxProvider>>,
+        sink: Arc<dyn ReceiptSink>,
+        ledger: Option<Arc<LocalLedgerSink>>,
+    ) -> Result<Self, HourglassError> {
+        config.validate()?;
+        catalog.validate()?;
+
+        let router = Arc::new(SandboxRouter::new(
+            providers,
+            Arc::clone(&sink),
+            Some(catalog.clone()),
+            config.default_strategy.clone(),
+        ));
+
+        Ok(Self {
+            config,
+            catalog,
+            router,
+            sink,
+            ledger,
+            streaming_backends: HashMap::new(),
+        })
+    }
+
+    /// Convenience deterministic constructor wiring a shared [`LocalLedgerSink`] as both the
+    /// router's [`ReceiptSink`] and `/v1/stats` query store.
+    pub fn with_ledger_and_providers(
+        config: HourglassConfig,
+        catalog: PricingCatalog,
+        providers: Vec<Arc<dyn SandboxProvider>>,
+        ledger: Arc<LocalLedgerSink>,
+    ) -> Result<Self, HourglassError> {
+        let sink = Arc::clone(&ledger) as Arc<dyn ReceiptSink>;
+        Self::with_custom(config, catalog, providers, sink, Some(ledger))
+    }
+
+    /// Registers a [`StreamingExecBackend`] for `provider_id` (used for unbuffered SSE `exec`).
+    pub fn with_streaming_backend(
+        mut self,
+        provider_id: impl Into<String>,
+        backend: Arc<dyn StreamingExecBackend>,
+    ) -> Self {
+        self.streaming_backends.insert(provider_id.into(), backend);
+        self
+    }
+
+    /// Borrows the underlying [`SandboxRouter`].
+    pub fn router(&self) -> &SandboxRouter {
+        &self.router
+    }
+
+    /// Borrows the gateway [`HourglassConfig`].
+    pub fn config(&self) -> &HourglassConfig {
+        &self.config
+    }
+
+    /// Borrows the active [`PricingCatalog`].
+    pub fn pricing_catalog(&self) -> &PricingCatalog {
+        &self.catalog
+    }
+
+    /// Borrows the optional [`LocalLedgerSink`] handle when `local_ledger` telemetry is active.
+    pub fn ledger(&self) -> Option<&Arc<LocalLedgerSink>> {
+        self.ledger.as_ref()
+    }
+
+    /// Returns registered provider capability descriptors, rate cards, and catalog metadata.
+    pub fn list_providers(&self) -> ProvidersListResponse {
+        let providers = self
+            .router
+            .providers()
+            .iter()
+            .map(|provider| {
+                let caps = provider.capabilities().clone();
+                let rate_card = self.catalog.providers.get(&caps.provider_id).cloned();
+                ProviderInfo {
+                    provider_id: caps.provider_id.clone(),
+                    capabilities: caps,
+                    rate_card,
+                }
+            })
+            .collect();
+
+        ProvidersListResponse {
+            pricing_catalog_version: self.catalog.pricing_catalog_version.clone(),
+            default_strategy: self.router.default_strategy().clone(),
+            providers,
+        }
+    }
+
+    /// Provisions a `Command` or `Worker` sandbox through the Capability Gate and routing strategy.
+    ///
+    /// Rejects per-request BYOK credential overrides (`ctx.has_byok_override == true`) with
+    /// `FailureCode::AuthFailed` and emits a scrubbed failure [`Receipt`].
+    pub async fn create_sandbox(
+        &self,
+        req: CreateSandboxApiRequest,
+        ctx: &RequestAuthContext,
+    ) -> Result<OutcomeEnvelope<SandboxHandle>, HourglassError> {
+        let core_req = req.into_core_request();
+        if self.config.allow_byok || ctx.has_byok_override {
+            let op = match core_req.mode {
+                WorkloadMode::Command => SandboxOperation::Create,
+                WorkloadMode::Worker => SandboxOperation::SpawnWorker,
+            };
+            return Err(self
+                .emit_byok_rejection(None, core_req.mode, op, &core_req.resources)
+                .await);
+        }
+
+        let strategy_override = core_req.strategy.as_ref();
+        match core_req.mode {
+            WorkloadMode::Command => self.router.create(&core_req, strategy_override).await,
+            WorkloadMode::Worker => self.router.spawn_worker(&core_req, strategy_override).await,
+        }
+    }
+
+    /// Queries the current lifecycle status of `id`.
+    pub async fn get_sandbox_status(
+        &self,
+        id: &str,
+    ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError> {
+        self.router.status(id).await
+    }
+
+    /// Executes an imperative `Command`-mode process inside sandbox `id`.
+    pub async fn exec_sandbox(
+        &self,
+        id: &str,
+        req: ExecRequest,
+    ) -> Result<OutcomeEnvelope<ExecOutput>, HourglassError> {
+        self.router.exec(id, &req).await
+    }
+
+    /// Executes a command inside sandbox `id` as a true unbuffered async stream of [`ExecSseFrame`]s.
+    ///
+    /// When the owning provider has a registered [`StreamingExecBackend`] (such as
+    /// [`CloudflareProvider::exec_stream`]), incremental `stdout`, `stderr`, and `exit` frames
+    /// stream directly over a bounded channel (`capacity = 1`) as chunks arrive without `.collect()`
+    /// buffering, followed by a catalog-stamped `receipt` event emitted to [`ReceiptSink`].
+    pub async fn exec_sandbox_stream(
+        &self,
+        id: &str,
+        req: ExecRequest,
+    ) -> Result<Pin<Box<dyn Stream<Item = ExecSseFrame> + Send>>, HourglassError> {
+        let Some(provider_id) = self.router.owner_provider_id(id) else {
+            // Delegate missing-sandbox failure + receipt emission to SandboxRouter::exec.
+            let err = self
+                .router
+                .exec(id, &req)
+                .await
+                .expect_err("unowned sandbox_id must fail lookup");
+            return Err(err);
+        };
+
+        if let Some(streaming_backend) = self.streaming_backends.get(&provider_id).cloned() {
+            let started = Instant::now();
+            let event_stream = match streaming_backend.exec_stream(id, &req).await {
+                Ok(stream) => stream,
+                Err(err) => {
+                    return Err(self
+                        .emit_stream_failure_receipt(err, id, &provider_id)
+                        .await);
+                }
+            };
+
+            let sink = Arc::clone(&self.sink);
+            let catalog = self.catalog.clone();
+            let sandbox_id_owned = id.to_string();
+            let provider_id_owned = provider_id;
+
+            let (tx, rx) = tokio::sync::mpsc::channel::<ExecSseFrame>(1);
+            tokio::spawn(async move {
+                let mut stream = event_stream;
+                let mut had_error = false;
+
+                while let Some(next_item) = stream.next().await {
+                    match next_item {
+                        Ok(ExecStreamEvent::Stdout { data }) => {
+                            let payload = ExecStreamChunkPayload::from_bytes(&data);
+                            if tx.send(ExecSseFrame::Stdout(payload)).await.is_err() {
+                                return;
+                            }
+                        }
+                        Ok(ExecStreamEvent::Stderr { data }) => {
+                            let payload = ExecStreamChunkPayload::from_bytes(&data);
+                            if tx.send(ExecSseFrame::Stderr(payload)).await.is_err() {
+                                return;
+                            }
+                        }
+                        Ok(ExecStreamEvent::Exit { exit_code }) => {
+                            if tx
+                                .send(ExecSseFrame::Exit(ExecStreamExitPayload { exit_code }))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        Err(mut hg_err) => {
+                            had_error = true;
+                            let exec_ms = started.elapsed().as_millis() as u64;
+                            let rcpt = hg_err.receipt().cloned().unwrap_or_else(|| {
+                                build_gateway_exec_receipt(
+                                    &catalog,
+                                    &provider_id_owned,
+                                    &sandbox_id_owned,
+                                    exec_ms,
+                                    hg_err.to_receipt_outcome(),
+                                )
+                            });
+                            let _ = sink.emit(&rcpt).await;
+                            hg_err = hg_err.with_receipt(rcpt);
+                            let _ = tx
+                                .send(ExecSseFrame::Error(ApiErrorResponse::from_hourglass_error(
+                                    &hg_err,
+                                )))
+                                .await;
+                            break;
+                        }
+                    }
+                }
+
+                if !had_error {
+                    let exec_ms = started.elapsed().as_millis() as u64;
+                    let receipt = build_gateway_exec_receipt(
+                        &catalog,
+                        &provider_id_owned,
+                        &sandbox_id_owned,
+                        exec_ms,
+                        ReceiptOutcome::success(),
+                    );
+                    let _ = sink.emit(&receipt).await;
+                    let _ = tx.send(ExecSseFrame::Receipt(receipt)).await;
+                }
+            });
+
+            let out_stream = stream::unfold(rx, |mut rx| async move {
+                rx.recv().await.map(|frame| (frame, rx))
+            });
+            return Ok(Box::pin(out_stream));
+        }
+
+        // Non-streaming provider fallback: execute via SandboxRouter (emitting receipt) and stream
+        // stdout, stderr, exit, and receipt SSE events in order.
+        let envelope = self.router.exec(id, &req).await?;
+        let mut frames = Vec::with_capacity(4);
+        if !envelope.data.stdout.is_empty() {
+            frames.push(ExecSseFrame::Stdout(ExecStreamChunkPayload::from_bytes(
+                &envelope.data.stdout,
+            )));
+        }
+        if !envelope.data.stderr.is_empty() {
+            frames.push(ExecSseFrame::Stderr(ExecStreamChunkPayload::from_bytes(
+                &envelope.data.stderr,
+            )));
+        }
+        frames.push(ExecSseFrame::Exit(ExecStreamExitPayload {
+            exit_code: envelope.data.exit_code,
+        }));
+        frames.push(ExecSseFrame::Receipt(envelope.receipt));
+        Ok(Box::pin(stream::iter(frames)))
+    }
+
+    /// Writes binary-safe file bytes into sandbox `id` and returns `OutcomeEnvelope<FileWriteAck>`.
+    pub async fn write_sandbox_file(
+        &self,
+        id: &str,
+        req: FileWriteRequest,
+    ) -> Result<OutcomeEnvelope<FileWriteAck>, HourglassError> {
+        let path = req.path.clone();
+        let bytes_written = req.contents.len();
+        let outcome = self.router.write_file(id, &req).await?;
+        Ok(outcome.map(|()| FileWriteAck {
+            path,
+            bytes_written,
+        }))
+    }
+
+    /// Reads binary-safe file bytes from `path` inside sandbox `id` and encodes them as base64.
+    pub async fn read_sandbox_file(
+        &self,
+        id: &str,
+        path: &str,
+    ) -> Result<OutcomeEnvelope<FileReadApiResponse>, HourglassError> {
+        let outcome = self.router.read_file(id, path).await?;
+        Ok(outcome.map(|resp| {
+            let size_bytes = resp.contents.len();
+            let contents_b64 = BASE64_STANDARD.encode(&resp.contents);
+            FileReadApiResponse {
+                path: resp.path,
+                contents_b64,
+                size_bytes,
+            }
+        }))
+    }
+
+    /// Triggers graceful drain on a `Worker`-mode sandbox `id`.
+    pub async fn drain_sandbox(
+        &self,
+        id: &str,
+    ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError> {
+        self.router.drain(id).await
+    }
+
+    /// Destroys sandbox `id` and removes it from active router tracking.
+    pub async fn destroy_sandbox(
+        &self,
+        id: &str,
+    ) -> Result<OutcomeEnvelope<DestroyAck>, HourglassError> {
+        let sandbox_id = id.to_string();
+        let outcome = self.router.destroy(id).await?;
+        Ok(outcome.map(|()| DestroyAck {
+            sandbox_id,
+            destroyed: true,
+        }))
+    }
+
+    /// Queries per-`(provider, mode, measurement_vantage)` benchmark summaries from the active
+    /// [`LocalLedgerSink`] (returning `ledger_active = false` and an empty list on stateless sinks).
+    pub fn query_stats(&self, filter: &ReceiptFilter) -> Result<StatsResponse, HourglassError> {
+        match &self.ledger {
+            Some(ledger) => {
+                let summaries = ledger.summarize_by_provider(filter)?;
+                Ok(StatsResponse {
+                    sink: self.config.telemetry.sink,
+                    ledger_active: true,
+                    summaries,
+                })
+            }
+            None => Ok(StatsResponse {
+                sink: self.config.telemetry.sink,
+                ledger_active: false,
+                summaries: Vec::new(),
+            }),
+        }
+    }
+
+    /// Enforces `allow_byok == false` and rejects per-request BYOK headers on any `/v1/*` route.
+    pub async fn ensure_no_byok(
+        &self,
+        ctx: &RequestAuthContext,
+        sandbox_id: Option<&str>,
+        operation: SandboxOperation,
+    ) -> Result<(), HourglassError> {
+        if self.config.allow_byok || ctx.has_byok_override {
+            return Err(self
+                .emit_byok_rejection(
+                    sandbox_id,
+                    WorkloadMode::Command,
+                    operation,
+                    &ResourceSpec::default(),
+                )
+                .await);
+        }
+        Ok(())
+    }
+
+    /// Records and returns a scrubbed `AuthFailed` error when gateway Bearer authentication fails.
+    pub async fn record_gateway_auth_failure(&self) -> HourglassError {
+        let err = HourglassError::provider(
+            GATEWAY_PROVIDER_ID,
+            FailureCode::AuthFailed,
+            DiagnosticStep::Auth,
+        );
+        let receipt = self.build_gateway_failure_receipt(
+            None,
+            GATEWAY_PROVIDER_ID,
+            WorkloadMode::Command,
+            SandboxOperation::RouteGate,
+            &ResourceSpec::default(),
+            err.to_receipt_outcome(),
+        );
+        let _ = self.sink.emit(&receipt).await;
+        err.with_receipt(receipt)
+    }
+
+    async fn emit_byok_rejection(
+        &self,
+        sandbox_id: Option<&str>,
+        mode: WorkloadMode,
+        operation: SandboxOperation,
+        resources_spec: &ResourceSpec,
+    ) -> HourglassError {
+        let err = HourglassError::config(ConfigErrorKind::ByokUnsupportedInV0_1);
+        let receipt = self.build_gateway_failure_receipt(
+            sandbox_id,
+            GATEWAY_PROVIDER_ID,
+            mode,
+            operation,
+            resources_spec,
+            err.to_receipt_outcome(),
+        );
+        let _ = self.sink.emit(&receipt).await;
+        err.with_receipt(receipt)
+    }
+
+    async fn emit_stream_failure_receipt(
+        &self,
+        err: HourglassError,
+        sandbox_id: &str,
+        provider_id: &str,
+    ) -> HourglassError {
+        let receipt = err.receipt().cloned().unwrap_or_else(|| {
+            build_gateway_exec_receipt(
+                &self.catalog,
+                provider_id,
+                sandbox_id,
+                0,
+                err.to_receipt_outcome(),
+            )
+        });
+        let _ = self.sink.emit(&receipt).await;
+        err.with_receipt(receipt)
+    }
+
+    fn build_gateway_failure_receipt(
+        &self,
+        sandbox_id: Option<&str>,
+        provider_id: &str,
+        mode: WorkloadMode,
+        operation: SandboxOperation,
+        spec: &ResourceSpec,
+        outcome: ReceiptOutcome,
+    ) -> Receipt {
+        let safe_sandbox_id = sandbox_id
+            .filter(|id| hourglass_core::telemetry::is_safe_receipt_identifier(id, false))
+            .map(str::to_string);
+        let resources = ReceiptResources {
+            vcpu: if spec.vcpu.is_finite() && spec.vcpu > 0.0 {
+                spec.vcpu
+            } else {
+                1.0
+            },
+            memory_mb: if spec.memory_mb > 0 {
+                spec.memory_mb
+            } else {
+                512
+            },
+            vcpu_seconds: 0.0,
+            memory_gb_seconds: 0.0,
+            disk_gb_seconds: None,
+        };
+        let billing_model = self
+            .catalog
+            .providers
+            .get(provider_id)
+            .map(|c| c.billing_model)
+            .unwrap_or(BillingModel::Local);
+        Receipt::new(
+            safe_sandbox_id,
+            provider_id,
+            mode,
+            operation,
+            false,
+            ReceiptTimings::default(),
+            resources,
+            ReceiptCost {
+                billing_model,
+                pricing_catalog_version: self.catalog.pricing_catalog_version.clone(),
+                catalog_estimated_cost_usd: 0.0,
+                provider_reported_cost_usd: None,
+            },
+            outcome,
+        )
+    }
+}
+
+fn build_gateway_exec_receipt(
+    catalog: &PricingCatalog,
+    provider_id: &str,
+    sandbox_id: &str,
+    exec_ms: u64,
+    outcome: ReceiptOutcome,
+) -> Receipt {
+    let spec = ResourceSpec::default();
+    let resources = ReceiptResources::from_spec_and_duration_ms(&spec, exec_ms);
+    let cost = catalog
+        .build_receipt_cost(provider_id, &resources, None)
+        .unwrap_or(ReceiptCost {
+            billing_model: BillingModel::Local,
+            pricing_catalog_version: catalog.pricing_catalog_version.clone(),
+            catalog_estimated_cost_usd: 0.0,
+            provider_reported_cost_usd: None,
+        });
+    let safe_sandbox_id = hourglass_core::telemetry::is_safe_receipt_identifier(sandbox_id, false)
+        .then(|| sandbox_id.to_string());
+    let safe_provider = if hourglass_core::telemetry::is_safe_receipt_identifier(provider_id, false) {
+        provider_id
+    } else {
+        GATEWAY_PROVIDER_ID
+    };
+    Receipt::new(
+        safe_sandbox_id,
+        safe_provider,
+        WorkloadMode::Command,
+        SandboxOperation::Exec,
+        false,
+        ReceiptTimings {
+            exec_ms: Some(exec_ms),
+            ..ReceiptTimings::default()
+        },
+        resources,
+        cost,
+        outcome,
+    )
+}

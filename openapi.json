@@ -1,0 +1,1909 @@
+{
+  "components": {
+    "schemas": {
+      "ApiErrorResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "diagnostic_step": {
+            "$ref": "#/components/schemas/DiagnosticStep"
+          },
+          "error": {
+            "type": "string"
+          },
+          "failure_code": {
+            "$ref": "#/components/schemas/FailureCode"
+          },
+          "receipt": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Receipt"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "error",
+          "failure_code",
+          "diagnostic_step",
+          "receipt"
+        ],
+        "type": "object"
+      },
+      "BillingModel": {
+        "enum": [
+          "local",
+          "uptime",
+          "active_cpu"
+        ],
+        "type": "string"
+      },
+      "CapabilityDescriptor": {
+        "additionalProperties": false,
+        "properties": {
+          "command_mode": {
+            "type": "boolean"
+          },
+          "egress_modes": {
+            "items": {
+              "$ref": "#/components/schemas/EgressCapability"
+            },
+            "type": "array"
+          },
+          "isolation_tier": {
+            "$ref": "#/components/schemas/IsolationTier"
+          },
+          "os_environment": {
+            "$ref": "#/components/schemas/OsEnvironment"
+          },
+          "provider_id": {
+            "type": "string"
+          },
+          "secret_proxy_supported": {
+            "type": "boolean"
+          },
+          "snapshot_pause_supported": {
+            "type": "boolean"
+          },
+          "warm_pool_supported": {
+            "type": "boolean"
+          },
+          "worker_mode": {
+            "type": "boolean"
+          },
+          "zero_ambient_credentials": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "provider_id",
+          "os_environment",
+          "isolation_tier",
+          "egress_modes",
+          "secret_proxy_supported",
+          "zero_ambient_credentials",
+          "warm_pool_supported",
+          "snapshot_pause_supported",
+          "command_mode",
+          "worker_mode"
+        ],
+        "type": "object"
+      },
+      "CapabilityRequirements": {
+        "additionalProperties": false,
+        "properties": {
+          "min_isolation_tier": {
+            "$ref": "#/components/schemas/IsolationTier"
+          },
+          "min_resources": {
+            "$ref": "#/components/schemas/ResourceSpec"
+          },
+          "os_environment": {
+            "$ref": "#/components/schemas/OsEnvironment"
+          },
+          "require_secret_proxy": {
+            "type": "boolean"
+          },
+          "require_snapshot_pause": {
+            "type": "boolean"
+          },
+          "require_warm_pool": {
+            "type": "boolean"
+          },
+          "require_zero_ambient_credentials": {
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "CreateSandboxApiRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "capabilities": {
+            "$ref": "#/components/schemas/CapabilityRequirements"
+          },
+          "drain_grace_secs": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "egress": {
+            "$ref": "#/components/schemas/EgressPolicy"
+          },
+          "entrypoint": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "env": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Write-only guest environment variables (redacted in all logs, statuses, and receipts)",
+            "type": "object"
+          },
+          "image": {
+            "type": "string"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/WorkloadMode"
+          },
+          "resources": {
+            "$ref": "#/components/schemas/ResourceSpec"
+          },
+          "strategy": {
+            "$ref": "#/components/schemas/RoutingStrategySpec"
+          },
+          "ttl_secs": {
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "image"
+        ],
+        "type": "object"
+      },
+      "DestroyAck": {
+        "additionalProperties": false,
+        "properties": {
+          "destroyed": {
+            "type": "boolean"
+          },
+          "sandbox_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sandbox_id",
+          "destroyed"
+        ],
+        "type": "object"
+      },
+      "DestroyAckEnvelope": {
+        "additionalProperties": false,
+        "description": "OutcomeEnvelope<DestroyAck>",
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/DestroyAck"
+          },
+          "receipt": {
+            "$ref": "#/components/schemas/Receipt"
+          }
+        },
+        "required": [
+          "data",
+          "receipt"
+        ],
+        "type": "object"
+      },
+      "DiagnosticStep": {
+        "enum": [
+          "config",
+          "auth",
+          "capability_gate",
+          "route_select",
+          "provision",
+          "worker_boot",
+          "exec",
+          "file_io",
+          "status",
+          "drain",
+          "teardown",
+          "telemetry"
+        ],
+        "type": "string"
+      },
+      "EgressCapability": {
+        "enum": [
+          "none",
+          "allowlist",
+          "full"
+        ],
+        "type": "string"
+      },
+      "EgressPolicy": {
+        "oneOf": [
+          {
+            "enum": [
+              "none",
+              "full"
+            ],
+            "type": "string"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "allowlist": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "allowlist"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "ExecHttpRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "argv": {
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "cwd": {
+            "type": "string"
+          },
+          "env": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Write-only command environment variables",
+            "type": "object"
+          },
+          "stdin": {
+            "items": {
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "stdin_b64": {
+            "format": "byte",
+            "type": "string"
+          },
+          "timeout_ms": {
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "argv"
+        ],
+        "type": "object"
+      },
+      "ExecOutput": {
+        "additionalProperties": false,
+        "properties": {
+          "exit_code": {
+            "type": "integer"
+          },
+          "stderr": {
+            "items": {
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "stdout": {
+            "items": {
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "exit_code",
+          "stdout",
+          "stderr"
+        ],
+        "type": "object"
+      },
+      "ExecOutputEnvelope": {
+        "additionalProperties": false,
+        "description": "OutcomeEnvelope<ExecOutput>",
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/ExecOutput"
+          },
+          "receipt": {
+            "$ref": "#/components/schemas/Receipt"
+          }
+        },
+        "required": [
+          "data",
+          "receipt"
+        ],
+        "type": "object"
+      },
+      "FailureCode": {
+        "enum": [
+          "auth_failed",
+          "quota_exceeded",
+          "capability_unsatisfied",
+          "image_pull_failed",
+          "provision_timeout",
+          "oom_killed",
+          "network_blocked",
+          "provider_5xx",
+          "aborted",
+          "internal_error",
+          "exec_timeout",
+          "file_io_error",
+          "worker_never_ready",
+          "drain_deadline_exceeded",
+          "worker_entrypoint_failed"
+        ],
+        "type": "string"
+      },
+      "FileReadApiResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "contents_b64": {
+            "format": "byte",
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "size_bytes": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path",
+          "contents_b64",
+          "size_bytes"
+        ],
+        "type": "object"
+      },
+      "FileReadApiResponseEnvelope": {
+        "additionalProperties": false,
+        "description": "OutcomeEnvelope<FileReadApiResponse>",
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/FileReadApiResponse"
+          },
+          "receipt": {
+            "$ref": "#/components/schemas/Receipt"
+          }
+        },
+        "required": [
+          "data",
+          "receipt"
+        ],
+        "type": "object"
+      },
+      "FileWriteAck": {
+        "additionalProperties": false,
+        "properties": {
+          "bytes_written": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "bytes_written"
+        ],
+        "type": "object"
+      },
+      "FileWriteAckEnvelope": {
+        "additionalProperties": false,
+        "description": "OutcomeEnvelope<FileWriteAck>",
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/FileWriteAck"
+          },
+          "receipt": {
+            "$ref": "#/components/schemas/Receipt"
+          }
+        },
+        "required": [
+          "data",
+          "receipt"
+        ],
+        "type": "object"
+      },
+      "FileWriteHttpRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "contents": {
+            "items": {
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "contents_b64": {
+            "description": "Base64-encoded file bytes",
+            "format": "byte",
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "HealthResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ok",
+          "version"
+        ],
+        "type": "object"
+      },
+      "IsolationTier": {
+        "enum": [
+          "process",
+          "v8_isolate",
+          "container",
+          "gvisor",
+          "micro_vm"
+        ],
+        "type": "string"
+      },
+      "LatencyStats": {
+        "additionalProperties": false,
+        "properties": {
+          "count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mean_ms": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "p50_ms": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "p95_ms": {
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "count",
+          "p50_ms",
+          "p95_ms",
+          "mean_ms"
+        ],
+        "type": "object"
+      },
+      "MeasurementVantage": {
+        "enum": [
+          "in_path",
+          "out_of_band"
+        ],
+        "type": "string"
+      },
+      "OsEnvironment": {
+        "enum": [
+          "linux",
+          "isolate_runtime"
+        ],
+        "type": "string"
+      },
+      "ProviderBenchmarkSummary": {
+        "additionalProperties": false,
+        "properties": {
+          "cold_provision_ms": {
+            "$ref": "#/components/schemas/LatencyStats"
+          },
+          "drain_ms": {
+            "$ref": "#/components/schemas/LatencyStats"
+          },
+          "exec_ms": {
+            "$ref": "#/components/schemas/LatencyStats"
+          },
+          "failed_ops": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "failure_counts": {
+            "additionalProperties": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "object"
+          },
+          "file_io_ms": {
+            "$ref": "#/components/schemas/LatencyStats"
+          },
+          "measurement_vantage": {
+            "$ref": "#/components/schemas/MeasurementVantage"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/WorkloadMode"
+          },
+          "observed_cost_drift_usd": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "provider": {
+            "type": "string"
+          },
+          "reported_cost_receipt_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "succeeded_ops": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "success_rate": {
+            "type": "number"
+          },
+          "teardown_ms": {
+            "$ref": "#/components/schemas/LatencyStats"
+          },
+          "total_catalog_estimated_cost_usd": {
+            "type": "number"
+          },
+          "total_memory_gb_seconds": {
+            "type": "number"
+          },
+          "total_ops": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total_provider_reported_cost_usd": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "total_vcpu_seconds": {
+            "type": "number"
+          },
+          "warm_provision_ms": {
+            "$ref": "#/components/schemas/LatencyStats"
+          }
+        },
+        "required": [
+          "provider",
+          "mode",
+          "measurement_vantage",
+          "total_ops",
+          "succeeded_ops",
+          "failed_ops",
+          "success_rate",
+          "failure_counts",
+          "cold_provision_ms",
+          "warm_provision_ms",
+          "exec_ms",
+          "file_io_ms",
+          "drain_ms",
+          "teardown_ms",
+          "total_vcpu_seconds",
+          "total_memory_gb_seconds",
+          "total_catalog_estimated_cost_usd",
+          "total_provider_reported_cost_usd",
+          "reported_cost_receipt_count",
+          "observed_cost_drift_usd"
+        ],
+        "type": "object"
+      },
+      "ProviderInfo": {
+        "additionalProperties": false,
+        "properties": {
+          "capabilities": {
+            "$ref": "#/components/schemas/CapabilityDescriptor"
+          },
+          "provider_id": {
+            "type": "string"
+          },
+          "rate_card": {
+            "$ref": "#/components/schemas/ProviderRateCard"
+          }
+        },
+        "required": [
+          "provider_id",
+          "capabilities"
+        ],
+        "type": "object"
+      },
+      "ProviderRateCard": {
+        "additionalProperties": false,
+        "properties": {
+          "base_invocation_usd": {
+            "type": "number"
+          },
+          "billing_model": {
+            "$ref": "#/components/schemas/BillingModel"
+          },
+          "disk_gb_per_second_usd": {
+            "type": "number"
+          },
+          "display_name": {
+            "type": "string"
+          },
+          "memory_gb_per_second_usd": {
+            "type": "number"
+          },
+          "vcpu_per_second_usd": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "billing_model",
+          "vcpu_per_second_usd",
+          "memory_gb_per_second_usd",
+          "disk_gb_per_second_usd",
+          "base_invocation_usd"
+        ],
+        "type": "object"
+      },
+      "ProvidersListResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "default_strategy": {
+            "$ref": "#/components/schemas/RoutingStrategySpec"
+          },
+          "pricing_catalog_version": {
+            "type": "string"
+          },
+          "providers": {
+            "items": {
+              "$ref": "#/components/schemas/ProviderInfo"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "pricing_catalog_version",
+          "default_strategy",
+          "providers"
+        ],
+        "type": "object"
+      },
+      "Receipt": {
+        "additionalProperties": false,
+        "properties": {
+          "cold_start": {
+            "type": "boolean"
+          },
+          "cost": {
+            "$ref": "#/components/schemas/ReceiptCost"
+          },
+          "measurement_vantage": {
+            "$ref": "#/components/schemas/MeasurementVantage"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/WorkloadMode"
+          },
+          "operation": {
+            "$ref": "#/components/schemas/SandboxOperation"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/ReceiptOutcome"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "receipt_id": {
+            "type": "string"
+          },
+          "resources": {
+            "$ref": "#/components/schemas/ReceiptResources"
+          },
+          "sandbox_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "timings": {
+            "$ref": "#/components/schemas/ReceiptTimings"
+          }
+        },
+        "required": [
+          "receipt_id",
+          "sandbox_id",
+          "provider",
+          "mode",
+          "operation",
+          "measurement_vantage",
+          "cold_start",
+          "timings",
+          "resources",
+          "cost",
+          "outcome",
+          "timestamp"
+        ],
+        "type": "object"
+      },
+      "ReceiptCost": {
+        "additionalProperties": false,
+        "properties": {
+          "billing_model": {
+            "$ref": "#/components/schemas/BillingModel"
+          },
+          "catalog_estimated_cost_usd": {
+            "type": "number"
+          },
+          "pricing_catalog_version": {
+            "type": "string"
+          },
+          "provider_reported_cost_usd": {
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "billing_model",
+          "pricing_catalog_version",
+          "catalog_estimated_cost_usd",
+          "provider_reported_cost_usd"
+        ],
+        "type": "object"
+      },
+      "ReceiptOutcome": {
+        "additionalProperties": false,
+        "properties": {
+          "diagnostic_step": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DiagnosticStep"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "failure_code": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FailureCode"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok",
+          "failure_code",
+          "diagnostic_step"
+        ],
+        "type": "object"
+      },
+      "ReceiptResources": {
+        "additionalProperties": false,
+        "properties": {
+          "disk_gb_seconds": {
+            "type": "number"
+          },
+          "memory_gb_seconds": {
+            "type": "number"
+          },
+          "memory_mb": {
+            "type": "integer"
+          },
+          "vcpu": {
+            "type": "number"
+          },
+          "vcpu_seconds": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "vcpu",
+          "memory_mb",
+          "vcpu_seconds",
+          "memory_gb_seconds"
+        ],
+        "type": "object"
+      },
+      "ReceiptTimings": {
+        "additionalProperties": false,
+        "properties": {
+          "active_duration_ms": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "drain_ms": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "exec_ms": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "file_io_ms": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "provision_ms": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "teardown_ms": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "provision_ms",
+          "exec_ms",
+          "file_io_ms",
+          "active_duration_ms",
+          "drain_ms",
+          "teardown_ms"
+        ],
+        "type": "object"
+      },
+      "ResourceSpec": {
+        "additionalProperties": false,
+        "properties": {
+          "disk_mb": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "memory_mb": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "vcpu": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "vcpu",
+          "memory_mb"
+        ],
+        "type": "object"
+      },
+      "RoutingStrategySpec": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "provider": {
+                "type": "string"
+              },
+              "type": {
+                "enum": [
+                  "explicit"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "provider"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "providers": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "type": {
+                "enum": [
+                  "fallback_chain"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "providers"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "enum": [
+                  "weighted_split"
+                ],
+                "type": "string"
+              },
+              "weights": {
+                "additionalProperties": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "object"
+              }
+            },
+            "required": [
+              "type",
+              "weights"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "enum": [
+                  "cheapest"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "SandboxHandle": {
+        "additionalProperties": false,
+        "properties": {
+          "mode": {
+            "$ref": "#/components/schemas/WorkloadMode"
+          },
+          "provider_id": {
+            "type": "string"
+          },
+          "provider_instance_id": {
+            "type": "string"
+          },
+          "sandbox_id": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/SandboxState"
+          }
+        },
+        "required": [
+          "sandbox_id",
+          "provider_id",
+          "mode",
+          "state"
+        ],
+        "type": "object"
+      },
+      "SandboxHandleEnvelope": {
+        "additionalProperties": false,
+        "description": "OutcomeEnvelope<SandboxHandle>",
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/SandboxHandle"
+          },
+          "receipt": {
+            "$ref": "#/components/schemas/Receipt"
+          }
+        },
+        "required": [
+          "data",
+          "receipt"
+        ],
+        "type": "object"
+      },
+      "SandboxOperation": {
+        "enum": [
+          "create",
+          "spawn_worker",
+          "exec",
+          "write_file",
+          "read_file",
+          "status",
+          "drain",
+          "destroy",
+          "route_gate"
+        ],
+        "type": "string"
+      },
+      "SandboxState": {
+        "enum": [
+          "pending",
+          "running",
+          "draining",
+          "stopped",
+          "failed"
+        ],
+        "type": "string"
+      },
+      "SandboxStatus": {
+        "additionalProperties": false,
+        "properties": {
+          "active_duration_ms": {
+            "type": "integer"
+          },
+          "exit_code": {
+            "type": "integer"
+          },
+          "failure_code": {
+            "$ref": "#/components/schemas/FailureCode"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/WorkloadMode"
+          },
+          "provider_id": {
+            "type": "string"
+          },
+          "sandbox_id": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/SandboxState"
+          }
+        },
+        "required": [
+          "sandbox_id",
+          "provider_id",
+          "mode",
+          "state"
+        ],
+        "type": "object"
+      },
+      "SandboxStatusEnvelope": {
+        "additionalProperties": false,
+        "description": "OutcomeEnvelope<SandboxStatus>",
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/SandboxStatus"
+          },
+          "receipt": {
+            "$ref": "#/components/schemas/Receipt"
+          }
+        },
+        "required": [
+          "data",
+          "receipt"
+        ],
+        "type": "object"
+      },
+      "StatsResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "ledger_active": {
+            "type": "boolean"
+          },
+          "sink": {
+            "$ref": "#/components/schemas/TelemetrySinkKind"
+          },
+          "summaries": {
+            "items": {
+              "$ref": "#/components/schemas/ProviderBenchmarkSummary"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "sink",
+          "ledger_active",
+          "summaries"
+        ],
+        "type": "object"
+      },
+      "TelemetrySinkKind": {
+        "enum": [
+          "local_ledger",
+          "stdout_jsonl",
+          "otel",
+          "http"
+        ],
+        "type": "string"
+      },
+      "WorkloadMode": {
+        "enum": [
+          "command",
+          "worker"
+        ],
+        "type": "string"
+      }
+    },
+    "securitySchemes": {
+      "bearerAuth": {
+        "description": "Constant-time verified gateway token configured via HOURGLASS_API_KEY",
+        "scheme": "bearer",
+        "type": "http"
+      }
+    }
+  },
+  "info": {
+    "description": "Capability-gated HTTP/SSE gateway for AI agent sandboxes across Docker, Fly Machines, E2B, and Cloudflare Containers with scrubbed cost, latency, and reliability receipts.",
+    "license": {
+      "identifier": "Apache-2.0",
+      "name": "Apache-2.0"
+    },
+    "title": "Hourglass Sandbox Router API",
+    "version": "0.1.0"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/health": {
+      "get": {
+        "operationId": "getHealth",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                }
+              }
+            },
+            "description": "Gateway is healthy"
+          }
+        },
+        "summary": "Unauthenticated gateway liveness check"
+      }
+    },
+    "/openapi.json": {
+      "get": {
+        "operationId": "getOpenApiSpec",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "OpenAPI 3.1.0 JSON document"
+          }
+        },
+        "summary": "Retrieve the OpenAPI 3.1.0 specification document"
+      }
+    },
+    "/v1/providers": {
+      "get": {
+        "operationId": "listProviders",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProvidersListResponse"
+                }
+              }
+            },
+            "description": "Registered providers and pricing catalog metadata"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Missing/invalid Bearer token or unsupported per-request BYOK header"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {}
+        ],
+        "summary": "List registered sandbox providers, capability descriptors, and rate cards"
+      }
+    },
+    "/v1/sandboxes": {
+      "post": {
+        "operationId": "createSandbox",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateSandboxApiRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SandboxHandleEnvelope"
+                }
+              }
+            },
+            "description": "Sandbox provisioned with inline scrubbed receipt"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request payload, query parameter, or sandbox file path"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Missing/invalid Bearer token or unsupported per-request BYOK header"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Requested capability floor, mode, or image could not be satisfied"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Provider quota or rate limit exceeded"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Upstream sandbox provider error"
+          },
+          "504": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Sandbox provisioning, command execution, or worker drain timed out"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {}
+        ],
+        "summary": "Provision a Command or Worker sandbox through the Capability Gate and routing strategy"
+      }
+    },
+    "/v1/sandboxes/{id}": {
+      "delete": {
+        "operationId": "destroySandbox",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DestroyAckEnvelope"
+                }
+              }
+            },
+            "description": "Sandbox destroyed with teardown receipt"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Missing/invalid Bearer token or unsupported per-request BYOK header"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Sandbox not found"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Upstream sandbox provider error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {}
+        ],
+        "summary": "Tear down and destroy a sandbox instance"
+      },
+      "get": {
+        "operationId": "getSandboxStatus",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SandboxStatusEnvelope"
+                }
+              }
+            },
+            "description": "Observed sandbox status and receipt"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Missing/invalid Bearer token or unsupported per-request BYOK header"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Sandbox not found"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Upstream sandbox provider error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {}
+        ],
+        "summary": "Query sandbox lifecycle status"
+      }
+    },
+    "/v1/sandboxes/{id}/drain": {
+      "post": {
+        "operationId": "drainSandbox",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SandboxStatusEnvelope"
+                }
+              }
+            },
+            "description": "Worker drain status and out_of_band receipt"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Missing/invalid Bearer token or unsupported per-request BYOK header"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Sandbox not found"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Upstream sandbox provider error"
+          },
+          "504": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Sandbox provisioning, command execution, or worker drain timed out"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {}
+        ],
+        "summary": "Initiate graceful drain on a Worker-mode sandbox"
+      }
+    },
+    "/v1/sandboxes/{id}/exec": {
+      "post": {
+        "operationId": "execSandbox",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExecHttpRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExecOutputEnvelope"
+                }
+              },
+              "text/event-stream": {
+                "schema": {
+                  "description": "Unbuffered Server-Sent Events stream (`stdout`, `stderr`, `exit`, `receipt`, `error`)",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Completed command output envelope (`application/json`) or incremental SSE stream (`text/event-stream` emitting `stdout`, `stderr`, `exit`, `receipt`, and `error` events)"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request payload, query parameter, or sandbox file path"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Missing/invalid Bearer token or unsupported per-request BYOK header"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Sandbox not found"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Upstream sandbox provider error"
+          },
+          "504": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Sandbox provisioning, command execution, or worker drain timed out"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {}
+        ],
+        "summary": "Execute an in-path command inside a Command-mode sandbox (JSON or unbuffered SSE)"
+      }
+    },
+    "/v1/sandboxes/{id}/files": {
+      "get": {
+        "operationId": "readSandboxFile",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FileReadApiResponseEnvelope"
+                }
+              }
+            },
+            "description": "Base64-encoded file contents and receipt"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request payload, query parameter, or sandbox file path"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Missing/invalid Bearer token or unsupported per-request BYOK header"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Sandbox not found"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Upstream sandbox provider error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {}
+        ],
+        "summary": "Read binary-safe file contents from /workspace (base64-encoded)"
+      },
+      "put": {
+        "operationId": "writeSandboxFile",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FileWriteHttpRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FileWriteAckEnvelope"
+                }
+              }
+            },
+            "description": "File written with file_io receipt"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request payload, query parameter, or sandbox file path"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Missing/invalid Bearer token or unsupported per-request BYOK header"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Sandbox not found"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Upstream sandbox provider error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {}
+        ],
+        "summary": "Write binary-safe file contents inside /workspace"
+      }
+    },
+    "/v1/stats": {
+      "get": {
+        "operationId": "queryStats",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "provider",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "mode",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/WorkloadMode"
+            }
+          },
+          {
+            "in": "query",
+            "name": "measurement_vantage",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/MeasurementVantage"
+            }
+          },
+          {
+            "in": "query",
+            "name": "operation",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/SandboxOperation"
+            }
+          },
+          {
+            "in": "query",
+            "name": "sandbox_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StatsResponse"
+                }
+              }
+            },
+            "description": "Benchmark summaries grouped strictly by (provider, mode, measurement_vantage)"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request payload, query parameter, or sandbox file path"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            },
+            "description": "Missing/invalid Bearer token or unsupported per-request BYOK header"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {}
+        ],
+        "summary": "Query p50/p95 latency, cost, and reliability benchmark summaries from LocalLedgerSink"
+      }
+    }
+  },
+  "servers": [
+    {
+      "description": "Default local hourglass gateway",
+      "url": "http://127.0.0.1:8080"
+    }
+  ]
+}

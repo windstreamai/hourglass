@@ -1,0 +1,82 @@
+# Hourglass ("OpenRouter for Sandboxes") — Example Configuration
+#
+# Quickstart:
+#   cp hourglass.example.toml hourglass.toml
+#   hourglass providers
+#   hourglass bench --providers docker
+#
+# By default, only the local Docker Engine adapter is enabled (`providers.docker.enabled = true`)
+# and cloud providers are disabled (`enabled = false`) so any developer with Docker installed can
+# run `hourglass` out of the box with zero cloud API keys.
+
+# Post-Capability-Gate default routing strategy when a request omits a strategy override.
+# Supported strategies in v0.1.0:
+#   default_strategy = { type = "explicit", provider = "docker" }
+#   default_strategy = { type = "fallback_chain", providers = ["cloudflare", "fly", "docker"] }
+#   default_strategy = { type = "weighted_split", weights = { cloudflare = 90, e2b = 10 } }
+default_strategy = { type = "explicit", provider = "docker" }
+
+# Why `allow_byok = false`:
+# In v0.1.0, provider control-plane tokens (`FLY_API_TOKEN`, `E2B_API_KEY`,
+# `CLOUDFLARE_SANDBOX_API_KEY`) stay strictly server-side and are resolved from the host
+# environment via `CredentialSource` so control credentials never enter caller request headers
+# or guest sandbox `env`. Per-request multi-tenant BYOK header passthrough (`allow_byok = true`)
+# is scheduled for v0.1.1 after live scrubbing telemetry calibration; setting `true` in v0.1.0
+# fails closed at startup.
+allow_byok = false
+
+[server]
+# Bind address for `hourglass serve` (HTTP/SSE gateway + OpenAPI 3.1).
+# Gateway caller authentication reads `HOURGLASS_API_KEY` from the server environment and
+# verifies `Authorization: Bearer <token>` in constant time on all `/v1/*` routes.
+bind = "127.0.0.1:8080"
+
+[telemetry]
+# Why `sink = "local_ledger"`:
+# `"local_ledger"` is the OSS zero-setup bundled SQLite (WAL) default that persists scrubbed
+# operation receipts locally to power `hourglass bench` and `hourglass stats` with zero external
+# infrastructure.
+#
+# Alternative sink modes:
+# - `"stdout_jsonl"`: stateless structured single-line JSONL pipeline output (no SQLite disk writes).
+# - `"otel"`: stateless structured `tracing` event emission for OpenTelemetry collectors.
+# - `"http"`: streams scrubbed NDJSON receipts to a remote accounting webhook (`http_endpoint`)
+#   authenticated via `HOURGLASS_TELEMETRY_BEARER_TOKEN`, performing zero local disk writes.
+sink = "local_ledger"
+ledger_path = ".hourglass/receipts.db"
+# jsonl_path = ".hourglass/receipts.jsonl"
+# http_endpoint = "https://accounting.example.com/v1/receipts"
+
+[providers.docker]
+# Local Docker Engine (`Command` + `Worker` modes, `container` isolation tier, `local` $0 billing).
+# Enabled by default for zero-credential OSS usage. Optional `DOCKER_HOST` overrides the daemon socket.
+enabled = true
+
+[providers.fly]
+# Fly Machines Firecracker microVMs (`Command` + `Worker` modes, `micro_vm` isolation, `uptime` billing).
+# Disabled by default so copying `hourglass.example.toml -> hourglass.toml` requires no cloud keys.
+# Set `enabled = true` and export `FLY_API_TOKEN` in the server environment to enable.
+enabled = false
+org_slug = "personal"
+region = "sjc"
+# app_name = "hourglass-sandboxes"
+# api_base_url = "https://api.machines.dev/v1"
+
+[providers.e2b]
+# E2B Sandboxes Firecracker microVMs (`Command` mode, `micro_vm` isolation, `uptime` billing).
+# Disabled by default so copying `hourglass.example.toml -> hourglass.toml` requires no cloud keys.
+# Set `enabled = true` and export `E2B_API_KEY` in the server environment to enable.
+enabled = false
+default_template = "base"
+# api_base_url = "https://api.e2b.dev"
+
+[providers.cloudflare]
+# Cloudflare Containers (`Command` + `Worker` modes, `micro_vm` isolation, `active_cpu` billing).
+# Pairs with the companion `bridges/cloudflare-worker/` Wrangler Durable Object HTTP bridge
+# (`wrangler secret put SANDBOX_API_KEY && wrangler deploy`), configured via server-side
+# `CLOUDFLARE_SANDBOX_URL` and `CLOUDFLARE_SANDBOX_API_KEY` environment variables.
+#
+# Billing note: Unlike Fly Machines and E2B (`uptime` billing across full VM wall-clock lifetime),
+# Cloudflare Containers use `active_cpu` billing—charging vCPU-seconds strictly for active
+# execution cycles alongside lightweight memory and disk residency.
+enabled = false

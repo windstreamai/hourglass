@@ -1,0 +1,20 @@
+{
+  "name": "@hourglass/cloudflare-sandbox-bridge",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "description": "Cloudflare Containers + Durable Object HTTP bridge template for hourglass sandbox routing",
+  "scripts": {
+    "test": "node --test test/bridge.test.ts",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "engines": {
+    "node": ">=22.6.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.2",
+    "wrangler": "^4.14.0"
+  }
+}

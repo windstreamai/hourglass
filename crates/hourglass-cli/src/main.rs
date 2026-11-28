@@ -1,0 +1,1562 @@
+//! `hourglass` CLI entrypoint (`serve`, `bench`, `stats`, `providers`, `sandbox`, `mcp`).
+//!
+//! `hourglass mcp` lives in `crates/hourglass-cli/src/mcp.rs` as a subcommand projecting
+//! `hourglass-server` and `hourglass-core` operations over stdio JSON-RPC.
+
+pub mod bench;
+pub mod commands;
+pub mod format;
+pub mod mcp;
+pub mod stats;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{CommandFactory, Parser, Subcommand};
+use hourglass_core::{HourglassError, PricingCatalog};
+
+/// Top-level `hourglass` CLI parser.
+#[derive(Debug, Parser)]
+#[command(name = "hourglass", version, about = "OpenRouter for Sandboxes")]
+pub struct Cli {
+    /// Optional path to `hourglass.toml` (loads `./hourglass.toml` if present, else built-in defaults).
+    #[arg(long, global = true, value_name = "PATH")]
+    pub config: Option<PathBuf>,
+
+    #[command(subcommand)]
+    pub command: Option<Commands>,
+}
+
+/// Top-level `hourglass` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum Commands {
+    /// Start the HTTP/SSE gateway (`hourglass serve`).
+    Serve(commands::ServeCommandArgs),
+    /// Run reproducible cross-provider sandbox benchmarks.
+    Bench(bench::BenchCommandArgs),
+    /// Query latency, cost, and reliability statistics from the receipt ledger.
+    Stats(stats::StatsCommandArgs),
+    /// List configured sandbox providers, capability descriptors, and rate cards.
+    Providers(commands::ProvidersCommandArgs),
+    /// Imperative sandbox lifecycle commands (`create`, `exec`, `write-file`, `read-file`, `status`, `drain`, `destroy`).
+    Sandbox(commands::SandboxCommandArgs),
+    /// Start the thin stdio MCP JSON-RPC projection over `hourglass-server` / `hourglass-core`.
+    Mcp(mcp::McpCommandArgs),
+}
+
+fn init_stderr_tracing(default_directive: &str) {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_directive));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .try_init();
+}
+
+async fn run_cli(cli: Cli) -> Result<Option<String>, HourglassError> {
+    let Some(command) = cli.command else {
+        let mut cmd = Cli::command();
+        let _ = cmd.print_help();
+        println!();
+        return Ok(None);
+    };
+
+    match command {
+        Commands::Mcp(args) => {
+            init_stderr_tracing("warn");
+            let config = commands::load_runtime_config(cli.config.as_deref())?;
+            let catalog = PricingCatalog::builtin()?;
+            mcp::run_mcp_stdio_with_config(args, config, catalog).await?;
+            Ok(None)
+        }
+        Commands::Serve(args) => {
+            init_stderr_tracing("info");
+            let mut config = commands::load_runtime_config(cli.config.as_deref())?;
+            let catalog = PricingCatalog::builtin()?;
+            if let Some(bind) = args.bind {
+                config.server.bind = bind;
+            }
+            tracing::info!(
+                bind = %config.server.bind,
+                version = hourglass_server::server_version(),
+                "starting hourglass HTTP/SSE gateway"
+            );
+            hourglass_server::serve(config, catalog).await?;
+            Ok(None)
+        }
+        Commands::Providers(args) => {
+            let config = commands::load_runtime_config(cli.config.as_deref())?;
+            let catalog = PricingCatalog::builtin()?;
+            let out = commands::run_providers(&args, &config, &catalog)?;
+            Ok(Some(out))
+        }
+        Commands::Bench(args) => {
+            let config = commands::load_runtime_config(cli.config.as_deref())?;
+            let catalog = PricingCatalog::builtin()?;
+            let out = bench::run_bench(&args, &config, &catalog).await?;
+            Ok(Some(out))
+        }
+        Commands::Stats(args) => {
+            let config = commands::load_runtime_config(cli.config.as_deref())?;
+            let catalog = PricingCatalog::builtin()?;
+            let out = stats::run_stats(&args, &config, &catalog)?;
+            Ok(Some(out))
+        }
+        Commands::Sandbox(args) => {
+            let config = commands::load_runtime_config(cli.config.as_deref())?;
+            let catalog = PricingCatalog::builtin()?;
+            let out = commands::run_sandbox_command(&args, &config, &catalog).await?;
+            Ok(Some(out))
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run_cli(cli).await {
+        Ok(Some(output)) => {
+            println!("{output}");
+            ExitCode::SUCCESS
+        }
+        Ok(None) => ExitCode::SUCCESS,
+        Err(err) => {
+            if let Ok(scrubbed_json) = serde_json::to_string(&err) {
+                eprintln!("{scrubbed_json}");
+            } else {
+                eprintln!("{err}");
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::future::Future;
+    use std::path::Path;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use clap::{CommandFactory, Parser};
+    use hourglass_core::adapters::docker::{
+        DockerCommandFailure, DockerExecResult, DockerExecSpec, DockerInspectResult, DockerRunSpec,
+        DockerRuntime,
+    };
+    use hourglass_core::conformance::{
+        DEFAULT_CANARY_SECRET, assert_error_no_canary_leak, assert_no_canary_leak,
+    };
+    use hourglass_core::router::SandboxRouter;
+    use hourglass_core::telemetry::{LocalLedgerSink, ReceiptFilter};
+    use hourglass_core::{
+        BillingModel, CapabilityDescriptor, CreateSandboxRequest, CredentialSource,
+        DEFAULT_PRICING_CATALOG_VERSION, DiagnosticStep, EgressCapability,
+        EnvConfigCredentialSource, ExecOutput, ExecRequest, FailureCode, FileReadResponse,
+        FileWriteRequest, HourglassConfig, HourglassError, IsolationTier, MeasurementVantage,
+        OsEnvironment, OutcomeEnvelope, PricingCatalog, Receipt, ReceiptCost, ReceiptOutcome,
+        ReceiptResources, ReceiptSink, ReceiptTimings, ResourceSpec, SandboxHandle,
+        SandboxOperation, SandboxProvider, SandboxState, SandboxStatus, TelemetrySinkKind,
+        WorkloadMode,
+    };
+    use tempfile::TempDir;
+
+    use super::{Cli, Commands};
+    use crate::bench::{BenchCommandArgs, run_bench_with_providers};
+    use crate::commands::{
+        CliDestroyAck, CliExecOutputData, CliFileReadData, CliFileWriteAck, CliIsolationTier,
+        CliSandboxStateStore, SandboxCommandArgs, SandboxSubcommand, StatelessCliDockerProvider,
+        build_providers_report, run_sandbox_with_router,
+    };
+    use crate::format::{
+        BenchmarkReportJson, CliWorkloadMode, EnvelopeOutputFormat, TableOutputFormat,
+        format_benchmark_summaries, format_providers_report,
+    };
+    use crate::stats::{StatsCommandArgs, run_stats_from_ledger};
+
+    #[test]
+    fn cli_clap_parses_all_subcommands_and_global_flags_cleanly() {
+        Cli::command().debug_assert();
+
+        // 1. `mcp`
+        let parsed_mcp = Cli::try_parse_from(["hourglass", "mcp"]).expect("parse `hourglass mcp`");
+        assert!(matches!(parsed_mcp.command, Some(Commands::Mcp(_))));
+
+        // 2. `serve` with global `--config` and `--bind`
+        let parsed_serve = Cli::try_parse_from([
+            "hourglass",
+            "--config",
+            "hourglass.example.toml",
+            "serve",
+            "--bind",
+            "0.0.0.0:9090",
+        ])
+        .expect("parse `hourglass serve`");
+        assert_eq!(
+            parsed_serve.config.as_deref(),
+            Some(Path::new("hourglass.example.toml"))
+        );
+        match parsed_serve.command {
+            Some(Commands::Serve(args)) => assert_eq!(args.bind.as_deref(), Some("0.0.0.0:9090")),
+            other => panic!("expected Serve, got {other:?}"),
+        }
+
+        // 3. `providers`
+        let parsed_providers =
+            Cli::try_parse_from(["hourglass", "providers", "--format", "json"])
+                .expect("parse `hourglass providers`");
+        match parsed_providers.command {
+            Some(Commands::Providers(args)) => assert_eq!(args.format, TableOutputFormat::Json),
+            other => panic!("expected Providers, got {other:?}"),
+        }
+
+        // 4. `bench` with CSV `--providers`, `--iterations`, `--mode`, `--image`, `--ledger`, `--format`, `--output`
+        let parsed_bench = Cli::try_parse_from([
+            "hourglass",
+            "bench",
+            "--providers",
+            "docker,cloudflare,fly",
+            "--iterations",
+            "5",
+            "--mode",
+            "worker",
+            "--image",
+            "ubuntu:24.04",
+            "--ledger",
+            ":memory:",
+            "--format",
+            "markdown",
+            "--output",
+            "/tmp/bench-report.md",
+        ])
+        .expect("parse `hourglass bench`");
+        match parsed_bench.command {
+            Some(Commands::Bench(args)) => {
+                assert_eq!(
+                    args.providers,
+                    Some(vec![
+                        "docker".to_string(),
+                        "cloudflare".to_string(),
+                        "fly".to_string()
+                    ])
+                );
+                assert_eq!(args.iterations, 5);
+                assert_eq!(args.mode, CliWorkloadMode::Worker);
+                assert_eq!(args.image, "ubuntu:24.04");
+                assert_eq!(args.ledger.as_deref(), Some(":memory:"));
+                assert_eq!(args.format, TableOutputFormat::Markdown);
+                assert_eq!(
+                    args.output.as_deref(),
+                    Some(Path::new("/tmp/bench-report.md"))
+                );
+            }
+            other => panic!("expected Bench, got {other:?}"),
+        }
+
+        // 5. `stats`
+        let parsed_stats = Cli::try_parse_from([
+            "hourglass",
+            "stats",
+            "--ledger",
+            ".hourglass/receipts.db",
+            "--provider",
+            "cloudflare",
+            "--mode",
+            "command",
+            "--format",
+            "json",
+        ])
+        .expect("parse `hourglass stats`");
+        match parsed_stats.command {
+            Some(Commands::Stats(args)) => {
+                assert_eq!(args.ledger.as_deref(), Some(".hourglass/receipts.db"));
+                assert_eq!(args.provider.as_deref(), Some("cloudflare"));
+                assert_eq!(args.mode, Some(CliWorkloadMode::Command));
+                assert_eq!(args.format, TableOutputFormat::Json);
+            }
+            other => panic!("expected Stats, got {other:?}"),
+        }
+
+        // 6. `sandbox create|exec|write-file|read-file|status|drain|destroy`
+        let parsed_create = Cli::try_parse_from([
+            "hourglass",
+            "sandbox",
+            "--format",
+            "json",
+            "create",
+            "--provider",
+            "docker",
+            "--mode",
+            "command",
+            "--image",
+            "alpine:3.20",
+            "--env",
+            "WORKLOAD_KEY=val1",
+            "--min-isolation",
+            "container",
+        ])
+        .expect("parse `sandbox create`");
+        match parsed_create.command {
+            Some(Commands::Sandbox(sbx)) => {
+                assert_eq!(sbx.format, EnvelopeOutputFormat::Json);
+                match sbx.action {
+                    SandboxSubcommand::Create(c) => {
+                        assert_eq!(c.provider.as_deref(), Some("docker"));
+                        assert_eq!(c.min_isolation, Some(CliIsolationTier::Container));
+                        assert_eq!(c.env_vars, vec!["WORKLOAD_KEY=val1".to_string()]);
+                    }
+                    other => panic!("expected SandboxSubcommand::Create, got {other:?}"),
+                }
+            }
+            other => panic!("expected Sandbox, got {other:?}"),
+        }
+
+        let parsed_exec = Cli::try_parse_from([
+            "hourglass",
+            "sandbox",
+            "exec",
+            "--provider",
+            "docker",
+            "sbx_01jtest",
+            "--",
+            "sh",
+            "-lc",
+            "echo ok",
+        ])
+        .expect("parse `sandbox exec`");
+        match parsed_exec.command {
+            Some(Commands::Sandbox(SandboxCommandArgs {
+                action: SandboxSubcommand::Exec(exec_args),
+                ..
+            })) => {
+                assert_eq!(exec_args.sandbox_id, "sbx_01jtest");
+                assert_eq!(exec_args.provider.as_deref(), Some("docker"));
+                assert_eq!(exec_args.argv, vec!["sh", "-lc", "echo ok"]);
+            }
+            other => panic!("expected Sandbox Exec, got {other:?}"),
+        }
+
+        let parsed_write = Cli::try_parse_from([
+            "hourglass",
+            "sandbox",
+            "write-file",
+            "--provider",
+            "cloudflare",
+            "sbx_01jtest",
+            "--path",
+            "/workspace/hello.txt",
+            "--contents",
+            "hello world",
+        ])
+        .expect("parse `sandbox write-file`");
+        assert!(matches!(
+            parsed_write.command,
+            Some(Commands::Sandbox(SandboxCommandArgs {
+                action: SandboxSubcommand::WriteFile(_),
+                ..
+            }))
+        ));
+
+        let parsed_read = Cli::try_parse_from([
+            "hourglass",
+            "sandbox",
+            "read-file",
+            "sbx_01jtest",
+            "--path",
+            "/workspace/hello.txt",
+        ])
+        .expect("parse `sandbox read-file`");
+        assert!(matches!(
+            parsed_read.command,
+            Some(Commands::Sandbox(SandboxCommandArgs {
+                action: SandboxSubcommand::ReadFile(_),
+                ..
+            }))
+        ));
+
+        for sub in ["status", "drain", "destroy"] {
+            let parsed = Cli::try_parse_from([
+                "hourglass",
+                "sandbox",
+                sub,
+                "--provider",
+                "docker",
+                "sbx_01jtest",
+            ])
+            .unwrap_or_else(|e| panic!("failed to parse `sandbox {sub}`: {e}"));
+            assert!(matches!(parsed.command, Some(Commands::Sandbox(_))));
+        }
+    }
+
+    #[test]
+    fn hourglass_example_toml_parses_validates_and_runs_zero_cloud_key_by_default() {
+        let cfg = HourglassConfig::from_path("../../hourglass.example.toml")
+            .expect("`hourglass.example.toml` must parse and validate cleanly");
+
+        assert!(!cfg.allow_byok);
+        assert!(cfg.is_provider_enabled("docker"));
+        assert!(!cfg.is_provider_enabled("fly"));
+        assert!(!cfg.is_provider_enabled("e2b"));
+        assert!(!cfg.is_provider_enabled("cloudflare"));
+        assert_eq!(cfg.server.bind, "127.0.0.1:8080");
+        assert_eq!(cfg.telemetry.sink, TelemetrySinkKind::LocalLedger);
+        assert_eq!(
+            cfg.telemetry.ledger_path,
+            Path::new(".hourglass/receipts.db")
+        );
+
+        // Verify required plain-English explanatory notes exist and zero internal coupling appears.
+        let raw = std::fs::read_to_string("../../hourglass.example.toml")
+            .expect("read hourglass.example.toml");
+        for expected_doc in [
+            "allow_byok = false",
+            "v0.1.1",
+            "local_ledger",
+            "stdout_jsonl",
+            "HOURGLASS_TELEMETRY_BEARER_TOKEN",
+            "bridges/cloudflare-worker/",
+            "CLOUDFLARE_SANDBOX_URL",
+            "CLOUDFLARE_SANDBOX_API_KEY",
+            "active_cpu",
+        ] {
+            assert!(
+                raw.contains(expected_doc),
+                "hourglass.example.toml missing expected comment/setting `{expected_doc}`"
+            );
+        }
+    }
+
+    #[test]
+    fn providers_command_formats_all_four_providers_and_never_leaks_credentials() {
+        let cfg = HourglassConfig::from_path("../../hourglass.example.toml").unwrap();
+        let catalog = PricingCatalog::builtin().unwrap();
+        let canary = DEFAULT_CANARY_SECRET;
+
+        let env_map = BTreeMap::from([
+            ("FLY_API_TOKEN".to_string(), canary.to_string()),
+            (
+                "CLOUDFLARE_SANDBOX_URL".to_string(),
+                "https://bridge.example.workers.dev".to_string(),
+            ),
+            ("CLOUDFLARE_SANDBOX_API_KEY".to_string(), canary.to_string()),
+        ]);
+
+        let report = build_providers_report(&cfg, &catalog, Some(env_map)).unwrap();
+        assert_eq!(report.providers.len(), 4);
+        assert_eq!(report.providers[0].provider_id, "docker");
+        assert!(report.providers[0].enabled);
+        assert!(report.providers[0].configured);
+
+        assert_eq!(report.providers[1].provider_id, "fly");
+        assert!(!report.providers[1].enabled);
+        assert!(report.providers[1].configured);
+
+        assert_eq!(report.providers[2].provider_id, "e2b");
+        assert!(!report.providers[2].enabled);
+        assert!(!report.providers[2].configured);
+        assert!(!report.providers[2].capabilities.worker_mode);
+
+        assert_eq!(report.providers[3].provider_id, "cloudflare");
+        assert!(!report.providers[3].enabled);
+        assert!(report.providers[3].configured);
+        assert!(report.providers[3].capabilities.secret_proxy_supported);
+        assert_eq!(report.providers[3].billing_model, BillingModel::ActiveCpu);
+
+        let md = format_providers_report(&report, TableOutputFormat::Markdown).unwrap();
+        let json = format_providers_report(&report, TableOutputFormat::Json).unwrap();
+        assert!(!md.contains(canary));
+        assert!(!json.contains(canary));
+        assert!(md.contains("docker"));
+        assert!(md.contains("cloudflare"));
+        assert!(md.contains("active_cpu"));
+        assert!(md.contains("micro_vm"));
+    }
+
+    /// Deterministic benchmark provider producing predictable cold/warm latencies, dual costs,
+    /// optional failure injection, and canary-tainted simulated upstream diagnostics.
+    struct DeterministicBenchProvider {
+        capabilities: CapabilityDescriptor,
+        billing_model: BillingModel,
+        cold_provision_ms: u64,
+        warm_provision_ms: u64,
+        exec_ms: u64,
+        file_io_ms: u64,
+        drain_ms: u64,
+        teardown_ms: u64,
+        reported_cost_per_op: Option<f64>,
+        fail_exec_on_call: Option<usize>,
+        canary: String,
+        provision_calls: AtomicUsize,
+        exec_calls: AtomicUsize,
+        files: Mutex<BTreeMap<(String, String), Vec<u8>>>,
+        modes: Mutex<BTreeMap<String, WorkloadMode>>,
+    }
+
+    impl DeterministicBenchProvider {
+        #[allow(clippy::too_many_arguments)]
+        fn new(
+            capabilities: CapabilityDescriptor,
+            billing_model: BillingModel,
+            cold_provision_ms: u64,
+            warm_provision_ms: u64,
+            exec_ms: u64,
+            file_io_ms: u64,
+            drain_ms: u64,
+            teardown_ms: u64,
+            reported_cost_per_op: Option<f64>,
+            fail_exec_on_call: Option<usize>,
+            canary: &str,
+        ) -> Self {
+            Self {
+                capabilities,
+                billing_model,
+                cold_provision_ms,
+                warm_provision_ms,
+                exec_ms,
+                file_io_ms,
+                drain_ms,
+                teardown_ms,
+                reported_cost_per_op,
+                fail_exec_on_call,
+                canary: canary.to_string(),
+                provision_calls: AtomicUsize::new(0),
+                exec_calls: AtomicUsize::new(0),
+                files: Mutex::new(BTreeMap::new()),
+                modes: Mutex::new(BTreeMap::new()),
+            }
+        }
+
+        fn make_receipt(
+            &self,
+            sandbox_id: Option<String>,
+            mode: WorkloadMode,
+            op: SandboxOperation,
+            cold_start: bool,
+            duration_ms: u64,
+            timings: ReceiptTimings,
+            outcome: ReceiptOutcome,
+        ) -> Receipt {
+            let spec = ResourceSpec::new(1.0, 1024);
+            let resources = ReceiptResources::from_spec_and_duration_ms(&spec, duration_ms);
+            Receipt::new(
+                sandbox_id,
+                self.capabilities.provider_id.clone(),
+                mode,
+                op,
+                cold_start,
+                timings,
+                resources,
+                ReceiptCost {
+                    billing_model: self.billing_model,
+                    pricing_catalog_version: DEFAULT_PRICING_CATALOG_VERSION.to_string(),
+                    catalog_estimated_cost_usd: 0.0,
+                    provider_reported_cost_usd: self.reported_cost_per_op,
+                },
+                outcome,
+            )
+        }
+    }
+
+    type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+    impl SandboxProvider for DeterministicBenchProvider {
+        fn capabilities(&self) -> &CapabilityDescriptor {
+            &self.capabilities
+        }
+
+        fn create<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            req: &'life1 CreateSandboxRequest,
+        ) -> BoxFut<'async_trait, Result<OutcomeEnvelope<SandboxHandle>, HourglassError>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                let _guest_env = req.env.expose_for_guest_injection();
+                let call_idx = self.provision_calls.fetch_add(1, Ordering::SeqCst);
+                let cold_start = call_idx == 0;
+                let prov_ms = if cold_start {
+                    self.cold_provision_ms
+                } else {
+                    self.warm_provision_ms
+                };
+                let op = match req.mode {
+                    WorkloadMode::Command => SandboxOperation::Create,
+                    WorkloadMode::Worker => SandboxOperation::SpawnWorker,
+                };
+
+                let sandbox_id = CreateSandboxRequest::new_sandbox_id();
+                self.modes
+                    .lock()
+                    .unwrap()
+                    .insert(sandbox_id.clone(), req.mode);
+
+                let handle = SandboxHandle {
+                    sandbox_id: sandbox_id.clone(),
+                    provider_id: self.capabilities.provider_id.clone(),
+                    mode: req.mode,
+                    state: SandboxState::Running,
+                    provider_instance_id: Some(format!("inst_{call_idx}")),
+                };
+                let rcpt = self.make_receipt(
+                    Some(sandbox_id),
+                    req.mode,
+                    op,
+                    cold_start,
+                    prov_ms,
+                    ReceiptTimings {
+                        provision_ms: Some(prov_ms),
+                        ..ReceiptTimings::default()
+                    },
+                    ReceiptOutcome::success(),
+                );
+                Ok(OutcomeEnvelope::new(handle, rcpt))
+            })
+        }
+
+        fn exec<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            sandbox_id: &'life1 str,
+            _req: &'life2 ExecRequest,
+        ) -> BoxFut<'async_trait, Result<OutcomeEnvelope<ExecOutput>, HourglassError>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                let call_num = self.exec_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if self.fail_exec_on_call == Some(call_num) {
+                    let _tainted_upstream_body = format!("exec timed out with env={}", self.canary);
+                    let err = HourglassError::from_upstream_status(
+                        &self.capabilities.provider_id,
+                        504,
+                        DiagnosticStep::Exec,
+                    );
+                    let rcpt = self.make_receipt(
+                        Some(sandbox_id.to_string()),
+                        WorkloadMode::Command,
+                        SandboxOperation::Exec,
+                        false,
+                        self.exec_ms,
+                        ReceiptTimings {
+                            exec_ms: Some(self.exec_ms),
+                            ..ReceiptTimings::default()
+                        },
+                        err.to_receipt_outcome(),
+                    );
+                    return Err(err.with_receipt(rcpt));
+                }
+
+                let out = ExecOutput {
+                    exit_code: 0,
+                    stdout: b"ok\n".to_vec(),
+                    stderr: Vec::new(),
+                };
+                let rcpt = self.make_receipt(
+                    Some(sandbox_id.to_string()),
+                    WorkloadMode::Command,
+                    SandboxOperation::Exec,
+                    false,
+                    self.exec_ms,
+                    ReceiptTimings {
+                        exec_ms: Some(self.exec_ms),
+                        ..ReceiptTimings::default()
+                    },
+                    ReceiptOutcome::success(),
+                );
+                Ok(OutcomeEnvelope::new(out, rcpt))
+            })
+        }
+
+        fn write_file<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            sandbox_id: &'life1 str,
+            req: &'life2 FileWriteRequest,
+        ) -> BoxFut<'async_trait, Result<OutcomeEnvelope<()>, HourglassError>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                self.files
+                    .lock()
+                    .unwrap()
+                    .insert((sandbox_id.to_string(), req.path.clone()), req.contents.clone());
+                let rcpt = self.make_receipt(
+                    Some(sandbox_id.to_string()),
+                    WorkloadMode::Command,
+                    SandboxOperation::WriteFile,
+                    false,
+                    self.file_io_ms,
+                    ReceiptTimings {
+                        file_io_ms: Some(self.file_io_ms),
+                        ..ReceiptTimings::default()
+                    },
+                    ReceiptOutcome::success(),
+                );
+                Ok(OutcomeEnvelope::new((), rcpt))
+            })
+        }
+
+        fn read_file<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            sandbox_id: &'life1 str,
+            path: &'life2 str,
+        ) -> BoxFut<'async_trait, Result<OutcomeEnvelope<FileReadResponse>, HourglassError>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                let contents = self
+                    .files
+                    .lock()
+                    .unwrap()
+                    .get(&(sandbox_id.to_string(), path.to_string()))
+                    .cloned()
+                    .unwrap_or_default();
+                let rcpt = self.make_receipt(
+                    Some(sandbox_id.to_string()),
+                    WorkloadMode::Command,
+                    SandboxOperation::ReadFile,
+                    false,
+                    self.file_io_ms,
+                    ReceiptTimings {
+                        file_io_ms: Some(self.file_io_ms),
+                        ..ReceiptTimings::default()
+                    },
+                    ReceiptOutcome::success(),
+                );
+                Ok(OutcomeEnvelope::new(
+                    FileReadResponse {
+                        path: path.to_string(),
+                        contents,
+                    },
+                    rcpt,
+                ))
+            })
+        }
+
+        fn status<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            sandbox_id: &'life1 str,
+        ) -> BoxFut<'async_trait, Result<OutcomeEnvelope<SandboxStatus>, HourglassError>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                let mode = self
+                    .modes
+                    .lock()
+                    .unwrap()
+                    .get(sandbox_id)
+                    .copied()
+                    .unwrap_or(WorkloadMode::Command);
+                let status = SandboxStatus {
+                    sandbox_id: sandbox_id.to_string(),
+                    provider_id: self.capabilities.provider_id.clone(),
+                    mode,
+                    state: SandboxState::Running,
+                    exit_code: None,
+                    active_duration_ms: Some(100),
+                    failure_code: None,
+                };
+                let rcpt = self.make_receipt(
+                    Some(sandbox_id.to_string()),
+                    mode,
+                    SandboxOperation::Status,
+                    false,
+                    100,
+                    ReceiptTimings {
+                        active_duration_ms: Some(100),
+                        ..ReceiptTimings::default()
+                    },
+                    ReceiptOutcome::success(),
+                );
+                Ok(OutcomeEnvelope::new(status, rcpt))
+            })
+        }
+
+        fn drain<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            sandbox_id: &'life1 str,
+        ) -> BoxFut<'async_trait, Result<OutcomeEnvelope<SandboxStatus>, HourglassError>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                let status = SandboxStatus {
+                    sandbox_id: sandbox_id.to_string(),
+                    provider_id: self.capabilities.provider_id.clone(),
+                    mode: WorkloadMode::Worker,
+                    state: SandboxState::Draining,
+                    exit_code: None,
+                    active_duration_ms: Some(120),
+                    failure_code: None,
+                };
+                let rcpt = self.make_receipt(
+                    Some(sandbox_id.to_string()),
+                    WorkloadMode::Worker,
+                    SandboxOperation::Drain,
+                    false,
+                    self.drain_ms,
+                    ReceiptTimings {
+                        drain_ms: Some(self.drain_ms),
+                        ..ReceiptTimings::default()
+                    },
+                    ReceiptOutcome::success(),
+                );
+                Ok(OutcomeEnvelope::new(status, rcpt))
+            })
+        }
+
+        fn destroy<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            sandbox_id: &'life1 str,
+        ) -> BoxFut<'async_trait, Result<OutcomeEnvelope<()>, HourglassError>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                let mode = self
+                    .modes
+                    .lock()
+                    .unwrap()
+                    .remove(sandbox_id)
+                    .unwrap_or(WorkloadMode::Command);
+                let rcpt = self.make_receipt(
+                    Some(sandbox_id.to_string()),
+                    mode,
+                    SandboxOperation::Destroy,
+                    false,
+                    self.teardown_ms,
+                    ReceiptTimings {
+                        teardown_ms: Some(self.teardown_ms),
+                        ..ReceiptTimings::default()
+                    },
+                    ReceiptOutcome::success(),
+                );
+                Ok(OutcomeEnvelope::new((), rcpt))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn bench_and_stats_render_identically_from_provider_benchmark_summary_with_strict_vantage_separation()
+    {
+        let tmp = TempDir::new().expect("tempdir");
+        let ledger_path = tmp.path().join("bench.db");
+        let md_out_path = tmp.path().join("reports/bench.md");
+        let canary = DEFAULT_CANARY_SECRET;
+        let catalog = PricingCatalog::builtin().expect("builtin catalog");
+
+        let docker_mock = Arc::new(DeterministicBenchProvider::new(
+            CapabilityDescriptor {
+                provider_id: "docker".to_string(),
+                os_environment: OsEnvironment::Linux,
+                isolation_tier: IsolationTier::Container,
+                egress_modes: vec![EgressCapability::None, EgressCapability::Full],
+                secret_proxy_supported: false,
+                zero_ambient_credentials: true,
+                warm_pool_supported: false,
+                snapshot_pause_supported: false,
+                command_mode: true,
+                worker_mode: true,
+            },
+            BillingModel::Local,
+            45,
+            18,
+            6,
+            3,
+            12,
+            8,
+            None,
+            None,
+            canary,
+        ));
+
+        let cloudflare_mock = Arc::new(DeterministicBenchProvider::new(
+            CapabilityDescriptor {
+                provider_id: "cloudflare".to_string(),
+                os_environment: OsEnvironment::Linux,
+                isolation_tier: IsolationTier::MicroVm,
+                egress_modes: vec![EgressCapability::None, EgressCapability::Full],
+                secret_proxy_supported: true,
+                zero_ambient_credentials: true,
+                warm_pool_supported: true,
+                snapshot_pause_supported: false,
+                command_mode: true,
+                worker_mode: true,
+            },
+            BillingModel::ActiveCpu,
+            280,
+            35,
+            22,
+            9,
+            95,
+            30,
+            Some(0.000012),
+            Some(2), // Inject one ExecTimeout with canary on iteration #2!
+            canary,
+        ));
+
+        let fly_mock = Arc::new(DeterministicBenchProvider::new(
+            CapabilityDescriptor {
+                provider_id: "fly".to_string(),
+                os_environment: OsEnvironment::Linux,
+                isolation_tier: IsolationTier::MicroVm,
+                egress_modes: vec![EgressCapability::Full], // Tests EgressCapability::Full auto-selection!
+                secret_proxy_supported: false,
+                zero_ambient_credentials: true,
+                warm_pool_supported: true,
+                snapshot_pause_supported: true,
+                command_mode: true,
+                worker_mode: true,
+            },
+            BillingModel::Uptime,
+            620,
+            190,
+            38,
+            15,
+            210,
+            75,
+            None,
+            None,
+            canary,
+        ));
+
+        let providers: Vec<Arc<dyn SandboxProvider>> = vec![docker_mock, cloudflare_mock, fly_mock];
+        let ledger = Arc::new(LocalLedgerSink::open(&ledger_path).expect("open sqlite ledger"));
+
+        // 1. Run `bench` in `Command` (`InPath`) mode across all 3 providers (3 iterations each)
+        let cmd_bench_md = run_bench_with_providers(
+            &BenchCommandArgs {
+                providers: Some(vec![
+                    "docker".into(),
+                    "cloudflare".into(),
+                    "fly".into(),
+                ]),
+                iterations: 3,
+                mode: CliWorkloadMode::Command,
+                image: "alpine:3.20".into(),
+                ledger: None,
+                format: TableOutputFormat::Markdown,
+                output: Some(md_out_path.clone()),
+            },
+            &catalog,
+            Arc::clone(&ledger),
+            providers.clone(),
+        )
+        .await
+        .expect("run command bench");
+
+        let written_md = std::fs::read_to_string(&md_out_path).expect("read --output file");
+        assert_eq!(written_md.trim_end_matches('\n'), cmd_bench_md);
+
+        // 2. Run `bench` in `Worker` (`OutOfBand`) mode into the SAME SQLite ledger with huge drain/teardown!
+        let worker_bench_json = run_bench_with_providers(
+            &BenchCommandArgs {
+                providers: Some(vec!["cloudflare".into(), "fly".into()]),
+                iterations: 2,
+                mode: CliWorkloadMode::Worker,
+                image: "alpine:3.20".into(),
+                ledger: None,
+                format: TableOutputFormat::Json,
+                output: None,
+            },
+            &catalog,
+            Arc::clone(&ledger),
+            providers,
+        )
+        .await
+        .expect("run worker bench");
+
+        // 3. Re-open ledger from disk via `stats` and verify 100% identical rendering to
+        //    `LocalLedgerSink::summarize_by_provider` across BOTH Markdown and JSON!
+        let reopened = LocalLedgerSink::open(&ledger_path).expect("reopen sqlite ledger");
+
+        let stats_cmd_md = run_stats_from_ledger(
+            &StatsCommandArgs {
+                ledger: None,
+                provider: None,
+                mode: Some(CliWorkloadMode::Command),
+                format: TableOutputFormat::Markdown,
+            },
+            &reopened,
+            &catalog,
+        )
+        .expect("stats command markdown");
+        assert_eq!(stats_cmd_md, cmd_bench_md);
+
+        let stats_worker_json = run_stats_from_ledger(
+            &StatsCommandArgs {
+                ledger: None,
+                provider: None,
+                mode: Some(CliWorkloadMode::Worker),
+                format: TableOutputFormat::Json,
+            },
+            &reopened,
+            &catalog,
+        )
+        .expect("stats worker json");
+        assert_eq!(stats_worker_json, worker_bench_json);
+
+        // 4. Unfiltered `stats` across the whole ledger MUST keep `InPath` and `OutOfBand` strictly separated!
+        let raw_summaries = reopened
+            .summarize_by_provider(&ReceiptFilter::new())
+            .expect("raw summarize_by_provider");
+        // Expected 5 cohorts:
+        // (cloudflare, command, in_path), (cloudflare, worker, out_of_band),
+        // (docker, command, in_path),
+        // (fly, command, in_path), (fly, worker, out_of_band)
+        assert_eq!(raw_summaries.len(), 5);
+
+        let all_md = run_stats_from_ledger(
+            &StatsCommandArgs {
+                ledger: None,
+                provider: None,
+                mode: None,
+                format: TableOutputFormat::Markdown,
+            },
+            &reopened,
+            &catalog,
+        )
+        .expect("all stats markdown");
+        let all_json = run_stats_from_ledger(
+            &StatsCommandArgs {
+                ledger: None,
+                provider: None,
+                mode: None,
+                format: TableOutputFormat::Json,
+            },
+            &reopened,
+            &catalog,
+        )
+        .expect("all stats json");
+
+        assert_eq!(
+            all_md,
+            format_benchmark_summaries(&raw_summaries, &catalog, TableOutputFormat::Markdown)
+                .unwrap()
+        );
+        assert_eq!(
+            all_json,
+            format_benchmark_summaries(&raw_summaries, &catalog, TableOutputFormat::Json).unwrap()
+        );
+
+        let parsed_report: BenchmarkReportJson =
+            serde_json::from_str(&all_json).expect("parse BenchmarkReportJson");
+        assert_eq!(parsed_report.pricing_catalog_version, "2026.11.1");
+        assert_eq!(parsed_report.summaries.len(), 5);
+
+        // Verify strict `(provider, mode, measurement_vantage)` separation on `cloudflare`:
+        let cf_cmd = parsed_report
+            .summaries
+            .iter()
+            .find(|r| r.summary.provider == "cloudflare" && r.summary.mode == WorkloadMode::Command)
+            .expect("cloudflare command cohort");
+        let cf_worker = parsed_report
+            .summaries
+            .iter()
+            .find(|r| r.summary.provider == "cloudflare" && r.summary.mode == WorkloadMode::Worker)
+            .expect("cloudflare worker cohort");
+
+        assert_eq!(
+            cf_cmd.summary.measurement_vantage,
+            MeasurementVantage::InPath
+        );
+        assert_eq!(cf_cmd.billing_model, Some(BillingModel::ActiveCpu));
+        assert_eq!(cf_cmd.summary.total_ops, 15);
+        assert_eq!(cf_cmd.summary.succeeded_ops, 14);
+        assert_eq!(cf_cmd.summary.failed_ops, 1);
+        assert_eq!(cf_cmd.summary.failure_count(FailureCode::ExecTimeout), 1);
+        // Cold start #1 = 280ms; Warm starts #2 & #3 = 35ms (uncontaminated by Worker!)
+        assert_eq!(cf_cmd.summary.cold_provision_ms.p50_ms, Some(280.0));
+        assert_eq!(cf_cmd.summary.warm_provision_ms.p50_ms, Some(35.0));
+        assert_eq!(cf_cmd.summary.exec_ms.p50_ms, Some(22.0));
+        assert_eq!(cf_cmd.summary.file_io_ms.p50_ms, Some(9.0));
+        assert_eq!(cf_cmd.summary.drain_ms.count, 0);
+        assert_eq!(cf_cmd.summary.teardown_ms.p50_ms, Some(30.0));
+        assert!(cf_cmd.catalog_estimated_cost_usd > 0.0);
+        assert!(cf_cmd.provider_reported_cost_usd.unwrap() > 0.0);
+
+        assert_eq!(
+            cf_worker.summary.measurement_vantage,
+            MeasurementVantage::OutOfBand
+        );
+        assert_eq!(cf_worker.summary.total_ops, 8); // 2 trials * (spawn + status + drain + destroy)
+        assert_eq!(cf_worker.summary.exec_ms.count, 0);
+        assert_eq!(cf_worker.summary.drain_ms.p50_ms, Some(95.0));
+
+        // Zero canary secret leakage across Markdown, JSON, and every persisted ledger receipt!
+        assert!(!all_md.contains(canary));
+        assert!(!all_json.contains(canary));
+        println!("\n--- SAMPLE BENCHMARK MARKDOWN ---\n{all_md}\n---------------------------------");
+        for rcpt in reopened.list_receipts(&ReceiptFilter::new()).unwrap() {
+            assert_no_canary_leak(&rcpt, canary, "persisted benchmark receipt");
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_ledger_stats_byok_config_rejection_and_unknown_provider_bench_errors_behave_cleanly()
+    {
+        let tmp = TempDir::new().expect("tempdir");
+        let catalog = PricingCatalog::builtin().unwrap();
+
+        // 1. Empty `:memory:` ledger renders clean Markdown and empty JSON summaries array.
+        let empty_ledger = LocalLedgerSink::in_memory().unwrap();
+        let empty_md = run_stats_from_ledger(
+            &StatsCommandArgs {
+                ledger: Some(":memory:".into()),
+                provider: None,
+                mode: None,
+                format: TableOutputFormat::Markdown,
+            },
+            &empty_ledger,
+            &catalog,
+        )
+        .expect("empty stats markdown");
+        assert!(empty_md.contains("| Provider"));
+        assert!(empty_md.contains("No receipts matched"));
+
+        let empty_json = run_stats_from_ledger(
+            &StatsCommandArgs {
+                ledger: Some(":memory:".into()),
+                provider: None,
+                mode: None,
+                format: TableOutputFormat::Json,
+            },
+            &empty_ledger,
+            &catalog,
+        )
+        .expect("empty stats json");
+        let parsed_empty: BenchmarkReportJson = serde_json::from_str(&empty_json).unwrap();
+        assert!(parsed_empty.summaries.is_empty());
+
+        // 2. `load_runtime_config` rejects `allow_byok = true`.
+        let byok_path = tmp.path().join("bad-byok.toml");
+        std::fs::write(&byok_path, "allow_byok = true\n").unwrap();
+        let byok_err = crate::commands::load_runtime_config(Some(&byok_path))
+            .expect_err("allow_byok = true must fail closed");
+        assert_eq!(byok_err.failure_code(), FailureCode::AuthFailed);
+
+        // 3. `bench` rejects unknown provider IDs cleanly.
+        let mem_arc = Arc::new(LocalLedgerSink::in_memory().unwrap());
+        let unknown_err = run_bench_with_providers(
+            &BenchCommandArgs {
+                providers: Some(vec!["nonexistent_provider".into()]),
+                iterations: 1,
+                ..BenchCommandArgs::default()
+            },
+            &catalog,
+            mem_arc,
+            Vec::new(),
+        )
+        .await
+        .expect_err("unknown provider must fail");
+        assert_eq!(
+            unknown_err.failure_code(),
+            FailureCode::CapabilityUnsatisfied
+        );
+    }
+
+    #[derive(Default)]
+    struct SharedMockDockerEngine {
+        containers: Mutex<BTreeMap<String, BTreeMap<String, Vec<u8>>>>,
+        next_id: AtomicUsize,
+    }
+
+    impl DockerRuntime for SharedMockDockerEngine {
+        fn run_container<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _spec: &'life1 DockerRunSpec,
+        ) -> BoxFut<'async_trait, Result<(String, u64), DockerCommandFailure>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                let id = format!(
+                    "cid_{:04}",
+                    self.next_id.fetch_add(1, Ordering::SeqCst) + 1
+                );
+                self.containers
+                    .lock()
+                    .unwrap()
+                    .insert(id.clone(), BTreeMap::new());
+                Ok((id, 7))
+            })
+        }
+
+        fn exec_container<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            spec: &'life1 DockerExecSpec,
+        ) -> BoxFut<'async_trait, Result<DockerExecResult, DockerCommandFailure>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                if !self.containers.lock().unwrap().contains_key(&spec.container_id) {
+                    return Err(DockerCommandFailure::new(Some(1), "No such container"));
+                }
+                Ok(DockerExecResult {
+                    output: ExecOutput {
+                        exit_code: 0,
+                        stdout: b"stateless-cli-ok\n".to_vec(),
+                        stderr: Vec::new(),
+                    },
+                    elapsed_ms: 4,
+                })
+            })
+        }
+
+        fn write_file<'life0, 'life1, 'life2, 'life3, 'life4, 'async_trait>(
+            &'life0 self,
+            _docker_host: &'life1 Option<String>,
+            container_id: &'life2 str,
+            validated_workspace_path: &'life3 str,
+            contents: &'life4 [u8],
+            _timeout: Duration,
+        ) -> BoxFut<'async_trait, Result<u64, DockerCommandFailure>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            'life3: 'async_trait,
+            'life4: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                let mut guard = self.containers.lock().unwrap();
+                let files = guard
+                    .get_mut(container_id)
+                    .ok_or_else(|| DockerCommandFailure::new(Some(1), "No such container"))?;
+                files.insert(validated_workspace_path.to_string(), contents.to_vec());
+                Ok(2)
+            })
+        }
+
+        fn read_file<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+            &'life0 self,
+            _docker_host: &'life1 Option<String>,
+            container_id: &'life2 str,
+            validated_workspace_path: &'life3 str,
+            _timeout: Duration,
+        ) -> BoxFut<'async_trait, Result<(Vec<u8>, u64), DockerCommandFailure>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            'life3: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                let guard = self.containers.lock().unwrap();
+                let files = guard
+                    .get(container_id)
+                    .ok_or_else(|| DockerCommandFailure::new(Some(1), "No such container"))?;
+                let data = files
+                    .get(validated_workspace_path)
+                    .cloned()
+                    .ok_or_else(|| DockerCommandFailure::new(Some(1), "file not found"))?;
+                Ok((data, 2))
+            })
+        }
+
+        fn inspect_container<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            _docker_host: &'life1 Option<String>,
+            container_id: &'life2 str,
+            _timeout: Duration,
+        ) -> BoxFut<'async_trait, Result<DockerInspectResult, DockerCommandFailure>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                let exists = self.containers.lock().unwrap().contains_key(container_id);
+                if !exists {
+                    return Err(DockerCommandFailure::new(Some(1), "No such container"));
+                }
+                Ok(DockerInspectResult {
+                    running: true,
+                    status: "running".to_string(),
+                    oom_killed: false,
+                    dead: false,
+                    exit_code: 0,
+                    active_duration_ms: Some(50),
+                })
+            })
+        }
+
+        fn stop_container<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            _docker_host: &'life1 Option<String>,
+            container_id: &'life2 str,
+            _drain_grace_secs: u64,
+            _timeout: Duration,
+        ) -> BoxFut<'async_trait, Result<(SandboxState, u64), DockerCommandFailure>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                if !self.containers.lock().unwrap().contains_key(container_id) {
+                    return Err(DockerCommandFailure::new(Some(1), "No such container"));
+                }
+                Ok((SandboxState::Stopped, 5))
+            })
+        }
+
+        fn remove_container<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            _docker_host: &'life1 Option<String>,
+            container_id: &'life2 str,
+            _timeout: Duration,
+        ) -> BoxFut<'async_trait, Result<u64, DockerCommandFailure>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                self.containers.lock().unwrap().remove(container_id);
+                Ok(3)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn stateless_sandbox_cli_subcommands_work_across_separate_router_invocations_without_leaking_secrets()
+    {
+        let tmp = TempDir::new().expect("tempdir");
+        let ledger_path = tmp.path().join("cli.db");
+        let state_store =
+            CliSandboxStateStore::from_ledger_path(&ledger_path).expect("file state store");
+        let engine: Arc<dyn DockerRuntime> = Arc::new(SharedMockDockerEngine::default());
+        let catalog = PricingCatalog::builtin().unwrap();
+        let canary = DEFAULT_CANARY_SECRET;
+
+        let build_fresh_cli_router = || {
+            let creds: Arc<dyn CredentialSource> =
+                Arc::new(EnvConfigCredentialSource::from_config(HourglassConfig::default()).unwrap());
+            let provider: Arc<dyn SandboxProvider> =
+                Arc::new(StatelessCliDockerProvider::with_runtime(
+                    creds,
+                    Arc::clone(&engine),
+                    Some(catalog.clone()),
+                    Some(state_store.clone()),
+                ));
+            let ledger: Arc<dyn ReceiptSink> =
+                Arc::new(LocalLedgerSink::open(&ledger_path).unwrap());
+            SandboxRouter::builder()
+                .provider(provider)
+                .receipt_sink(ledger)
+                .pricing_catalog(catalog.clone())
+                .build()
+        };
+
+        // Invocation #1: `hourglass sandbox --format json create --provider docker --env SECRET=<canary>`
+        let create_cli = Cli::try_parse_from([
+            "hourglass",
+            "sandbox",
+            "--format",
+            "json",
+            "create",
+            "--provider",
+            "docker",
+            "--env",
+            &format!("GUEST_SECRET={canary}"),
+        ])
+        .unwrap();
+        let Some(Commands::Sandbox(create_args)) = create_cli.command else {
+            panic!("expected sandbox create");
+        };
+        let create_out =
+            run_sandbox_with_router(&create_args, &build_fresh_cli_router(), Some(&state_store))
+                .await
+                .expect("stateless create");
+        assert!(!create_out.contains(canary));
+        // Also ensure state store file on disk contains zero secrets!
+        let state_disk =
+            std::fs::read_to_string(tmp.path().join("cli_sandboxes.json")).expect("state file");
+        assert!(!state_disk.contains(canary));
+
+        let created_env: OutcomeEnvelope<SandboxHandle> =
+            serde_json::from_str(&create_out).expect("parse create OutcomeEnvelope");
+        let sandbox_id = created_env.data.sandbox_id;
+
+        // Invocation #2 (brand-new router & provider instance!): `write-file --provider docker`
+        let Some(Commands::Sandbox(write_args)) = Cli::try_parse_from([
+            "hourglass",
+            "sandbox",
+            "--format",
+            "pretty",
+            "write-file",
+            "--provider",
+            "docker",
+            &sandbox_id,
+            "--path",
+            "/workspace/note.txt",
+            "--contents",
+            "cross-process-payload",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected write-file");
+        };
+        let write_out =
+            run_sandbox_with_router(&write_args, &build_fresh_cli_router(), Some(&state_store))
+                .await
+                .expect("stateless write-file");
+        let write_env: OutcomeEnvelope<CliFileWriteAck> = serde_json::from_str(&write_out).unwrap();
+        assert_eq!(write_env.data.bytes_written, "cross-process-payload".len());
+
+        // Invocation #3 (brand-new router!): `read-file` (without even passing `--provider`, resolved from state_store!)
+        let Some(Commands::Sandbox(read_args)) = Cli::try_parse_from([
+            "hourglass",
+            "sandbox",
+            "read-file",
+            &sandbox_id,
+            "--path",
+            "/workspace/note.txt",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected read-file");
+        };
+        let read_out =
+            run_sandbox_with_router(&read_args, &build_fresh_cli_router(), Some(&state_store))
+                .await
+                .expect("stateless read-file");
+        let read_env: OutcomeEnvelope<CliFileReadData> = serde_json::from_str(&read_out).unwrap();
+        assert_eq!(
+            read_env.data.contents_utf8.as_deref(),
+            Some("cross-process-payload")
+        );
+
+        // Invocation #4 (brand-new router!): `exec --provider docker <id> -- sh -lc "echo ok"`
+        let Some(Commands::Sandbox(exec_args)) = Cli::try_parse_from([
+            "hourglass",
+            "sandbox",
+            "exec",
+            "--provider",
+            "docker",
+            &sandbox_id,
+            "--",
+            "sh",
+            "-lc",
+            "echo ok",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected exec");
+        };
+        let exec_out =
+            run_sandbox_with_router(&exec_args, &build_fresh_cli_router(), Some(&state_store))
+                .await
+                .expect("stateless exec");
+        let exec_env: OutcomeEnvelope<CliExecOutputData> = serde_json::from_str(&exec_out).unwrap();
+        assert_eq!(exec_env.data.exit_code, 0);
+        assert_eq!(exec_env.data.stdout_utf8, "stateless-cli-ok\n");
+
+        // Invocation #5 (brand-new router!): `status`
+        let Some(Commands::Sandbox(status_args)) = Cli::try_parse_from([
+            "hourglass",
+            "sandbox",
+            "status",
+            "--provider",
+            "docker",
+            &sandbox_id,
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected status");
+        };
+        let status_out =
+            run_sandbox_with_router(&status_args, &build_fresh_cli_router(), Some(&state_store))
+                .await
+                .expect("stateless status");
+        let status_env: OutcomeEnvelope<SandboxStatus> = serde_json::from_str(&status_out).unwrap();
+        assert_eq!(status_env.data.state, SandboxState::Running);
+
+        // Path traversal on stateless CLI must fail closed without leaking canary!
+        let Some(Commands::Sandbox(bad_path_args)) = Cli::try_parse_from([
+            "hourglass",
+            "sandbox",
+            "read-file",
+            "--provider",
+            "docker",
+            &sandbox_id,
+            "--path",
+            "../../etc/passwd",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected read-file");
+        };
+        let traversal_err = run_sandbox_with_router(
+            &bad_path_args,
+            &build_fresh_cli_router(),
+            Some(&state_store),
+        )
+        .await
+        .expect_err("path traversal must fail");
+        assert_eq!(traversal_err.failure_code(), FailureCode::FileIoError);
+        assert_error_no_canary_leak(&traversal_err, canary, "stateless path traversal rejection");
+
+        // Invocation #6 (brand-new router!): `destroy`
+        let Some(Commands::Sandbox(destroy_args)) = Cli::try_parse_from([
+            "hourglass",
+            "sandbox",
+            "--format",
+            "json",
+            "destroy",
+            "--provider",
+            "docker",
+            &sandbox_id,
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected destroy");
+        };
+        let destroy_out =
+            run_sandbox_with_router(&destroy_args, &build_fresh_cli_router(), Some(&state_store))
+                .await
+                .expect("stateless destroy");
+        let destroy_env: OutcomeEnvelope<CliDestroyAck> =
+            serde_json::from_str(&destroy_out).unwrap();
+        assert!(destroy_env.data.destroyed);
+        assert!(state_store.get(&sandbox_id).is_none());
+    }
+}

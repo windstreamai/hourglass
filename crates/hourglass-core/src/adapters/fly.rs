@@ -1,0 +1,2786 @@
+//! Fly Machines Firecracker microVM provider adapter (`https://api.machines.dev/v1`).
+//!
+//! Supports both imperative `Command` mode (`InPath` telemetry vantage) and long-lived outbound
+//! `Worker` mode (`OutOfBand` telemetry vantage) with `BillingModel::Uptime` resource accounting
+//! and strict upstream error scrubbing so Fly `config.env` values and control-plane tokens never
+//! leak into [`HourglassError`] or [`Receipt`].
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use reqwest::{Client, Method, Response};
+use serde::{Deserialize, Serialize};
+
+use crate::config::{DEFAULT_PRICING_CATALOG_VERSION, FlyProviderConfig, PricingCatalog};
+use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError};
+use crate::traits::{
+    CredentialSource, ProviderCredentials, RequestAuthContext, SandboxProvider,
+};
+use crate::types::{
+    BillingModel, CapabilityDescriptor, CreateSandboxRequest, EgressCapability, ExecOutput,
+    ExecRequest, FileReadResponse, FileWriteRequest, IsolationTier, OsEnvironment,
+    OutcomeEnvelope, Receipt, ReceiptCost, ReceiptOutcome, ReceiptResources, ReceiptTimings,
+    ResourceSpec, SandboxHandle, SandboxOperation, SandboxState, SandboxStatus, WorkloadMode,
+};
+
+/// Canonical provider identifier for the Fly Machines adapter.
+pub const PROVIDER_ID: &str = "fly";
+
+/// Default Fly Machines REST API v1 base URL.
+pub const DEFAULT_FLY_API_BASE_URL: &str = "https://api.machines.dev/v1";
+
+/// Default Fly placement region when none is configured.
+pub const DEFAULT_FLY_REGION: &str = "sjc";
+
+/// Default Fly organization slug used when creating ephemeral per-sandbox apps.
+pub const DEFAULT_FLY_ORG_SLUG: &str = "personal";
+
+const DEFAULT_EXEC_TIMEOUT_SECS: u64 = 30;
+const DEFAULT_DRAIN_GRACE_SECS: u64 = 15;
+const MAX_SCRUB_CLASSIFY_BYTES: usize = 512;
+
+/// Fly Machine vCPU class (`"shared"` vs `"performance"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlyCpuKind {
+    #[default]
+    Shared,
+    Performance,
+}
+
+impl FlyCpuKind {
+    /// Wire value expected by Fly Machines `config.guest.cpu_kind`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Shared => "shared",
+            Self::Performance => "performance",
+        }
+    }
+}
+
+/// Normalized Fly Machine guest hardware configuration (`config.guest`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlyGuestSpec {
+    pub cpu_kind: String,
+    pub cpus: u32,
+    pub memory_mb: u64,
+}
+
+/// Normalizes a generic [`ResourceSpec`] to valid Fly Machines Firecracker guest dimensions.
+///
+/// - Shared vCPUs support `{1, 2, 4, 8}` with memory in `256 MiB` increments (`>= 256 MiB`).
+/// - Performance vCPUs support `{1, 2, 4, 8, 16}` with memory in `1024 MiB` increments (`>= 1024 MiB`).
+/// - Requests above `8` vCPUs automatically promote to `performance` class.
+pub fn normalize_fly_guest(spec: &ResourceSpec, preferred_kind: FlyCpuKind) -> FlyGuestSpec {
+    let raw_cpus = if spec.vcpu.is_finite() && spec.vcpu > 0.0 {
+        spec.vcpu.ceil() as u32
+    } else {
+        1
+    };
+
+    let effective_kind = if raw_cpus > 8 {
+        FlyCpuKind::Performance
+    } else {
+        preferred_kind
+    };
+
+    let cpus = match raw_cpus {
+        0 | 1 => 1,
+        2 => 2,
+        3 | 4 => 4,
+        5..=8 => 8,
+        _ => 16,
+    };
+
+    let memory_mb = match effective_kind {
+        FlyCpuKind::Shared => {
+            let min_mb = 256_u64;
+            let max_mb = (cpus as u64) * 2048;
+            let clamped = spec.memory_mb.max(min_mb);
+            let rounded = clamped.div_ceil(256) * 256;
+            rounded.min(max_mb).max(min_mb)
+        }
+        FlyCpuKind::Performance => {
+            let min_mb = ((cpus as u64) * 1024).max(1024);
+            let max_mb = (cpus as u64) * 8192;
+            let clamped = spec.memory_mb.max(min_mb);
+            let rounded = clamped.div_ceil(1024) * 1024;
+            rounded.min(max_mb).max(min_mb)
+        }
+    };
+
+    FlyGuestSpec {
+        cpu_kind: effective_kind.as_str().to_string(),
+        cpus,
+        memory_mb,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct FlySandboxSession {
+    app_name: String,
+    ephemeral_app: bool,
+    machine_id: String,
+    mode: WorkloadMode,
+    resources: ResourceSpec,
+    drain_grace_secs: u64,
+    created_at: Instant,
+    last_billed_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedFlyTarget {
+    api_token: String,
+    org_slug: String,
+    region: String,
+    api_base_url: String,
+}
+
+#[derive(Serialize)]
+struct CreateFlyAppPayload<'a> {
+    app_name: &'a str,
+    org_slug: &'a str,
+}
+
+#[derive(Serialize)]
+struct CreateFlyMachinePayload<'a> {
+    name: &'a str,
+    region: &'a str,
+    config: FlyMachineConfigPayload<'a>,
+}
+
+#[derive(Serialize)]
+struct FlyMachineConfigPayload<'a> {
+    image: &'a str,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    env: &'a BTreeMap<String, String>,
+    init: FlyMachineInitPayload,
+    guest: FlyGuestSpec,
+    restart: FlyRestartPolicyPayload,
+    auto_destroy: bool,
+}
+
+#[derive(Serialize)]
+struct FlyMachineInitPayload {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    entrypoint: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cmd: Option<Vec<String>>,
+}
+
+#[derive(Serialize)]
+struct FlyRestartPolicyPayload {
+    policy: &'static str,
+}
+
+#[derive(Serialize)]
+struct FlyExecPayload {
+    command: Vec<String>,
+    timeout: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stdin: Option<String>,
+}
+
+#[derive(Serialize)]
+struct FlyStopPayload {
+    signal: &'static str,
+    timeout: String,
+}
+
+/// Intentionally omits `config` (which in Fly's API echoes `config.env`!) so secrets from
+/// upstream `200 OK` responses are discarded during JSON deserialization.
+#[derive(Deserialize)]
+struct FlyMachineWireResponse {
+    id: String,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    events: Vec<FlyMachineEventWire>,
+}
+
+#[derive(Deserialize)]
+struct FlyMachineEventWire {
+    #[serde(default, rename = "type")]
+    event_type: String,
+    #[serde(default)]
+    request: Option<FlyMachineEventRequestWire>,
+}
+
+#[derive(Deserialize)]
+struct FlyMachineEventRequestWire {
+    #[serde(default)]
+    exit_event: Option<FlyMachineExitEventWire>,
+}
+
+#[derive(Deserialize)]
+struct FlyMachineExitEventWire {
+    #[serde(default)]
+    exit_code: Option<i32>,
+    #[serde(default)]
+    oom_killed: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct FlyExecWireResponse {
+    #[serde(default)]
+    stdout: Option<String>,
+    #[serde(default)]
+    stderr: Option<String>,
+    #[serde(default)]
+    stdout_b64: Option<String>,
+    #[serde(default)]
+    stderr_b64: Option<String>,
+    #[serde(default)]
+    exit_code: i32,
+}
+
+/// Fly Machines [`SandboxProvider`] implementation.
+pub struct FlyProvider {
+    credential_source: Arc<dyn CredentialSource>,
+    config: FlyProviderConfig,
+    capabilities: CapabilityDescriptor,
+    pricing_catalog: Option<PricingCatalog>,
+    client: Client,
+    cpu_kind: FlyCpuKind,
+    wait_timeout_secs: Option<u64>,
+    max_resources: Option<ResourceSpec>,
+    sessions: RwLock<HashMap<String, FlySandboxSession>>,
+}
+
+impl fmt::Debug for FlyProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let active_sessions = self.sessions.read().map(|g| g.len()).unwrap_or(0);
+        f.debug_struct("FlyProvider")
+            .field("provider_id", &PROVIDER_ID)
+            .field("app_name", &self.config.app_name)
+            .field("region", &self.config.region)
+            .field("org_slug", &self.config.org_slug)
+            .field("cpu_kind", &self.cpu_kind)
+            .field("active_sessions", &active_sessions)
+            .finish()
+    }
+}
+
+impl FlyProvider {
+    /// Creates a [`FlyProvider`] resolving `FLY_API_TOKEN` via `credential_source` on every call.
+    pub fn new(credential_source: Arc<dyn CredentialSource>, config: FlyProviderConfig) -> Self {
+        let client = Client::builder()
+            .timeout(Duration::from_secs(90))
+            .build()
+            .unwrap_or_else(|_| Client::new());
+
+        Self {
+            credential_source,
+            config,
+            capabilities: Self::default_capabilities(),
+            pricing_catalog: PricingCatalog::builtin().ok(),
+            client,
+            cpu_kind: FlyCpuKind::Shared,
+            wait_timeout_secs: None,
+            max_resources: None,
+            sessions: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// Creates a [`FlyProvider`] with default [`FlyProviderConfig`] settings.
+    pub fn from_credential_source(credential_source: Arc<dyn CredentialSource>) -> Self {
+        Self::new(credential_source, FlyProviderConfig::default())
+    }
+
+    /// Canonical default [`CapabilityDescriptor`] for Fly Machines Firecracker microVMs.
+    pub fn default_capabilities() -> CapabilityDescriptor {
+        CapabilityDescriptor {
+            provider_id: PROVIDER_ID.to_string(),
+            os_environment: OsEnvironment::Linux,
+            isolation_tier: IsolationTier::MicroVm,
+            egress_modes: vec![EgressCapability::Full],
+            secret_proxy_supported: false,
+            zero_ambient_credentials: true,
+            warm_pool_supported: true,
+            snapshot_pause_supported: true,
+            command_mode: true,
+            worker_mode: true,
+        }
+    }
+
+    /// Overrides the [`PricingCatalog`] used to stamp `catalog_estimated_cost_usd` on receipts.
+    pub fn with_pricing_catalog(mut self, catalog: PricingCatalog) -> Self {
+        self.pricing_catalog = Some(catalog);
+        self
+    }
+
+    /// Sets or clears the optional [`PricingCatalog`].
+    pub fn with_optional_pricing_catalog(mut self, catalog: Option<PricingCatalog>) -> Self {
+        self.pricing_catalog = catalog;
+        self
+    }
+
+    /// Overrides the underlying `reqwest::Client`.
+    pub fn with_http_client(mut self, client: Client) -> Self {
+        self.client = client;
+        self
+    }
+
+    /// Configures advertised [`EgressCapability`] modes (e.g. `vec![EgressCapability::None, EgressCapability::Full]`
+    /// when targeting an isolated private Fly network).
+    pub fn with_egress_modes(mut self, egress_modes: Vec<EgressCapability>) -> Self {
+        self.capabilities.egress_modes = egress_modes;
+        self
+    }
+
+    /// Sets the preferred Fly vCPU class (`Shared` vs `Performance`).
+    pub fn with_cpu_kind(mut self, cpu_kind: FlyCpuKind) -> Self {
+        self.cpu_kind = cpu_kind;
+        self
+    }
+
+    /// Configures an explicit `timeout` query parameter (clamped to Fly's `[1, 60]` second bound)
+    /// for `GET /apps/{app}/machines/{id}/wait?state=started`.
+    pub fn with_wait_timeout_secs(mut self, secs: u64) -> Self {
+        self.wait_timeout_secs = Some(secs.clamp(1, 60));
+        self
+    }
+
+    /// Sets an optional per-sandbox resource ceiling enforced by the router's Capability Gate.
+    pub fn with_max_resources(mut self, max_resources: ResourceSpec) -> Self {
+        self.max_resources = Some(max_resources);
+        self
+    }
+
+    fn resolve_target(
+        &self,
+        sandbox_id: Option<&str>,
+        mode: WorkloadMode,
+        operation: SandboxOperation,
+        resources: &ResourceSpec,
+    ) -> Result<ResolvedFlyTarget, HourglassError> {
+        let creds = self
+            .credential_source
+            .resolve(PROVIDER_ID, &RequestAuthContext::default())
+            .map_err(|err| {
+                self.attach_failure_receipt_if_missing(
+                    err,
+                    sandbox_id.map(str::to_string),
+                    mode,
+                    operation,
+                    resources,
+                    ReceiptTimings::default(),
+                )
+            })?;
+
+        match creds {
+            ProviderCredentials::Fly {
+                api_token,
+                org_slug,
+                region,
+                api_base_url,
+            } => {
+                let token = api_token.trim().to_string();
+                if token.is_empty() {
+                    let err = HourglassError::provider(
+                        PROVIDER_ID,
+                        FailureCode::AuthFailed,
+                        DiagnosticStep::Auth,
+                    );
+                    return Err(self.attach_failure_receipt(
+                        err,
+                        sandbox_id.map(str::to_string),
+                        mode,
+                        operation,
+                        resources,
+                        ReceiptTimings::default(),
+                    ));
+                }
+
+                let resolved_base = if !api_base_url.trim().is_empty() {
+                    api_base_url.trim().trim_end_matches('/').to_string()
+                } else if let Some(cfg_url) = &self.config.api_base_url {
+                    cfg_url.trim().trim_end_matches('/').to_string()
+                } else {
+                    DEFAULT_FLY_API_BASE_URL.to_string()
+                };
+
+                let resolved_region = region
+                    .or_else(|| self.config.region.clone())
+                    .map(|r| r.trim().to_string())
+                    .filter(|r| !r.is_empty())
+                    .unwrap_or_else(|| DEFAULT_FLY_REGION.to_string());
+
+                let resolved_org = org_slug
+                    .or_else(|| self.config.org_slug.clone())
+                    .map(|o| o.trim().to_string())
+                    .filter(|o| !o.is_empty())
+                    .unwrap_or_else(|| DEFAULT_FLY_ORG_SLUG.to_string());
+
+                Ok(ResolvedFlyTarget {
+                    api_token: token,
+                    org_slug: resolved_org,
+                    region: resolved_region,
+                    api_base_url: resolved_base,
+                })
+            }
+            _ => {
+                let err = HourglassError::provider(
+                    PROVIDER_ID,
+                    FailureCode::AuthFailed,
+                    DiagnosticStep::Auth,
+                );
+                Err(self.attach_failure_receipt(
+                    err,
+                    sandbox_id.map(str::to_string),
+                    mode,
+                    operation,
+                    resources,
+                    ReceiptTimings::default(),
+                ))
+            }
+        }
+    }
+
+    fn format_auth_header_value(api_token: &str) -> String {
+        let trimmed = api_token.trim();
+        if trimmed.starts_with("FlyV1 ") || trimmed.starts_with("Bearer ") {
+            trimmed.to_string()
+        } else {
+            format!("Bearer {trimmed}")
+        }
+    }
+
+    fn build_receipt_cost(&self, resources: &ReceiptResources) -> ReceiptCost {
+        if let Some(catalog) = &self.pricing_catalog {
+            if let Ok(cost) = catalog.build_receipt_cost(PROVIDER_ID, resources, None) {
+                return cost;
+            }
+        }
+        ReceiptCost {
+            billing_model: BillingModel::Uptime,
+            pricing_catalog_version: DEFAULT_PRICING_CATALOG_VERSION.to_string(),
+            catalog_estimated_cost_usd: 0.0,
+            provider_reported_cost_usd: None,
+        }
+    }
+
+    fn make_receipt(
+        &self,
+        sandbox_id: Option<String>,
+        mode: WorkloadMode,
+        operation: SandboxOperation,
+        resources_spec: &ResourceSpec,
+        metered_duration_ms: u64,
+        timings: ReceiptTimings,
+        outcome: ReceiptOutcome,
+    ) -> Receipt {
+        let resources =
+            ReceiptResources::from_spec_and_duration_ms(resources_spec, metered_duration_ms);
+        let cost = self.build_receipt_cost(&resources);
+        Receipt::new(
+            sandbox_id,
+            PROVIDER_ID,
+            mode,
+            operation,
+            matches!(
+                operation,
+                SandboxOperation::Create | SandboxOperation::SpawnWorker
+            ),
+            timings,
+            resources,
+            cost,
+            outcome,
+        )
+    }
+
+    fn attach_failure_receipt(
+        &self,
+        err: HourglassError,
+        sandbox_id: Option<String>,
+        mode: WorkloadMode,
+        operation: SandboxOperation,
+        resources_spec: &ResourceSpec,
+        timings: ReceiptTimings,
+    ) -> HourglassError {
+        let metered_ms = timings
+            .provision_ms
+            .or(timings.exec_ms)
+            .or(timings.file_io_ms)
+            .or(timings.drain_ms)
+            .or(timings.teardown_ms)
+            .unwrap_or(0);
+        let receipt = self.make_receipt(
+            sandbox_id,
+            mode,
+            operation,
+            resources_spec,
+            metered_ms,
+            timings,
+            err.to_receipt_outcome(),
+        );
+        err.with_receipt(receipt)
+    }
+
+    fn attach_failure_receipt_if_missing(
+        &self,
+        err: HourglassError,
+        sandbox_id: Option<String>,
+        mode: WorkloadMode,
+        operation: SandboxOperation,
+        resources_spec: &ResourceSpec,
+        timings: ReceiptTimings,
+    ) -> HourglassError {
+        if err.receipt().is_some() {
+            return err;
+        }
+        self.attach_failure_receipt(err, sandbox_id, mode, operation, resources_spec, timings)
+    }
+
+    fn take_incremental_uptime_ms(&self, sandbox_id: &str, fallback_ms: u64) -> u64 {
+        let now = Instant::now();
+        if let Ok(mut guard) = self.sessions.write() {
+            if let Some(session) = guard.get_mut(sandbox_id) {
+                let delta = elapsed_ms_at_least_one(session.last_billed_at, now);
+                session.last_billed_at = now;
+                return delta.max(fallback_ms);
+            }
+        }
+        fallback_ms.max(1)
+    }
+
+    fn lookup_session(&self, sandbox_id: &str) -> Result<FlySandboxSession, HourglassError> {
+        let guard = self.sessions.read().map_err(|_| {
+            HourglassError::provider(PROVIDER_ID, FailureCode::InternalError, DiagnosticStep::Status)
+        })?;
+        guard.get(sandbox_id).cloned().ok_or_else(|| {
+            let err = HourglassError::config(ConfigErrorKind::SandboxNotFound {
+                provider_id: PROVIDER_ID.to_string(),
+                sandbox_id: sandbox_id.to_string(),
+            });
+            self.attach_failure_receipt(
+                err,
+                Some(sandbox_id.to_string()),
+                WorkloadMode::Command,
+                SandboxOperation::Status,
+                &ResourceSpec::default(),
+                ReceiptTimings::default(),
+            )
+        })
+    }
+
+    async fn send_fly_request<B: Serialize + ?Sized>(
+        &self,
+        target: &ResolvedFlyTarget,
+        method: Method,
+        url: &str,
+        body: Option<&B>,
+        timeout_override: Option<Duration>,
+        step: DiagnosticStep,
+    ) -> Result<Response, HourglassError> {
+        let mut builder = self
+            .client
+            .request(method, url)
+            .header(
+                reqwest::header::AUTHORIZATION,
+                Self::format_auth_header_value(&target.api_token),
+            )
+            .header(reqwest::header::ACCEPT, "application/json");
+
+        if let Some(timeout) = timeout_override {
+            builder = builder.timeout(timeout);
+        }
+        if let Some(json_body) = body {
+            builder = builder.json(json_body);
+        }
+
+        let resp = builder
+            .send()
+            .await
+            .map_err(|err| classify_reqwest_transport_error(&err, step))?;
+
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(resp);
+        }
+
+        let status_u16 = status.as_u16();
+        let bounded_snippet = read_bounded_snippet(resp, MAX_SCRUB_CLASSIFY_BYTES).await;
+        let code = classify_fly_upstream_failure(status_u16, step, &bounded_snippet);
+        drop(bounded_snippet);
+
+        let mut err = HourglassError::from_upstream_status(PROVIDER_ID, status_u16, step);
+        err.code = code;
+        Err(err)
+    }
+
+    async fn best_effort_cleanup(
+        &self,
+        target: &ResolvedFlyTarget,
+        app_name: &str,
+        ephemeral_app: bool,
+        machine_id: Option<&str>,
+    ) {
+        if let Some(mid) = machine_id {
+            if is_safe_url_segment(app_name) && is_safe_url_segment(mid) {
+                let delete_machine_url = format!(
+                    "{}/apps/{}/machines/{}?force=true",
+                    target.api_base_url, app_name, mid
+                );
+                let _ = self
+                    .client
+                    .delete(&delete_machine_url)
+                    .header(
+                        reqwest::header::AUTHORIZATION,
+                        Self::format_auth_header_value(&target.api_token),
+                    )
+                    .send()
+                    .await;
+            }
+        }
+
+        if ephemeral_app && is_safe_url_segment(app_name) {
+            let delete_app_url = format!("{}/apps/{}", target.api_base_url, app_name);
+            let _ = self
+                .client
+                .delete(&delete_app_url)
+                .header(
+                    reqwest::header::AUTHORIZATION,
+                    Self::format_auth_header_value(&target.api_token),
+                )
+                .send()
+                .await;
+        }
+    }
+
+    async fn run_raw_fly_exec(
+        &self,
+        target: &ResolvedFlyTarget,
+        session: &FlySandboxSession,
+        payload: &FlyExecPayload,
+        http_timeout: Duration,
+        step: DiagnosticStep,
+    ) -> Result<FlyExecWireResponse, HourglassError> {
+        let exec_url = format!(
+            "{}/apps/{}/machines/{}/exec",
+            target.api_base_url, session.app_name, session.machine_id
+        );
+        let resp = self
+            .send_fly_request(
+                target,
+                Method::POST,
+                &exec_url,
+                Some(payload),
+                Some(http_timeout),
+                step,
+            )
+            .await?;
+
+        let parsed: FlyExecWireResponse = resp.json().await.map_err(|_| {
+            HourglassError::provider(PROVIDER_ID, FailureCode::InternalError, step)
+        })?;
+        Ok(parsed)
+    }
+}
+
+#[async_trait]
+impl SandboxProvider for FlyProvider {
+    fn capabilities(&self) -> &CapabilityDescriptor {
+        &self.capabilities
+    }
+
+    fn max_resources(&self) -> Option<ResourceSpec> {
+        self.max_resources.clone()
+    }
+
+    async fn create(
+        &self,
+        req: &CreateSandboxRequest,
+    ) -> Result<OutcomeEnvelope<SandboxHandle>, HourglassError> {
+        if !self.capabilities.supports_mode(req.mode) {
+            return Err(HourglassError::config(
+                ConfigErrorKind::UnsupportedWorkloadMode {
+                    provider_id: PROVIDER_ID.to_string(),
+                    mode: req.mode,
+                },
+            ));
+        }
+
+        let op = match req.mode {
+            WorkloadMode::Command => SandboxOperation::Create,
+            WorkloadMode::Worker => SandboxOperation::SpawnWorker,
+        };
+        let provision_step = match req.mode {
+            WorkloadMode::Command => DiagnosticStep::Provision,
+            WorkloadMode::Worker => DiagnosticStep::WorkerBoot,
+        };
+
+        if req.image.trim().is_empty() {
+            let err = HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::ImagePullFailed,
+                provision_step,
+            );
+            return Err(self.attach_failure_receipt(
+                err,
+                None,
+                req.mode,
+                op,
+                &req.resources,
+                ReceiptTimings::default(),
+            ));
+        }
+
+        let init = match req.mode {
+            WorkloadMode::Command => FlyMachineInitPayload {
+                entrypoint: if req.entrypoint.is_empty() {
+                    None
+                } else {
+                    Some(req.entrypoint.clone())
+                },
+                cmd: Some(vec!["sleep".to_string(), "infinity".to_string()]),
+            },
+            WorkloadMode::Worker => {
+                if req.entrypoint.is_empty() {
+                    let err = HourglassError::provider(
+                        PROVIDER_ID,
+                        FailureCode::WorkerEntrypointFailed,
+                        DiagnosticStep::WorkerBoot,
+                    );
+                    return Err(self.attach_failure_receipt(
+                        err,
+                        None,
+                        req.mode,
+                        op,
+                        &req.resources,
+                        ReceiptTimings::default(),
+                    ));
+                }
+                FlyMachineInitPayload {
+                    entrypoint: Some(req.entrypoint.clone()),
+                    cmd: None,
+                }
+            }
+        };
+
+        let guest = normalize_fly_guest(&req.resources, self.cpu_kind);
+        let provisioned_resources = ResourceSpec {
+            vcpu: f64::from(guest.cpus),
+            memory_mb: guest.memory_mb,
+            disk_mb: req.resources.disk_mb,
+        };
+
+        let target = self.resolve_target(None, req.mode, op, &provisioned_resources)?;
+        let sandbox_id = CreateSandboxRequest::new_sandbox_id();
+        let short_suffix = sandbox_id
+            .strip_prefix("sbx_")
+            .unwrap_or(&sandbox_id)
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(16)
+            .collect::<String>()
+            .to_ascii_lowercase();
+
+        let (app_name, ephemeral_app) = match self
+            .config
+            .app_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(configured) => {
+                if !is_safe_url_segment(configured) {
+                    let err = HourglassError::provider(
+                        PROVIDER_ID,
+                        FailureCode::InternalError,
+                        DiagnosticStep::Config,
+                    );
+                    return Err(self.attach_failure_receipt(
+                        err,
+                        Some(sandbox_id),
+                        req.mode,
+                        op,
+                        &provisioned_resources,
+                        ReceiptTimings::default(),
+                    ));
+                }
+                (configured.to_string(), false)
+            }
+            None => (format!("hg-sbx-{short_suffix}"), true),
+        };
+
+        let machine_name = format!("hg-vm-{short_suffix}");
+        let started_at = Instant::now();
+
+        if ephemeral_app {
+            let apps_url = format!("{}/apps", target.api_base_url);
+            let app_payload = CreateFlyAppPayload {
+                app_name: &app_name,
+                org_slug: &target.org_slug,
+            };
+            if let Err(err) = self
+                .send_fly_request(
+                    &target,
+                    Method::POST,
+                    &apps_url,
+                    Some(&app_payload),
+                    None,
+                    provision_step,
+                )
+                .await
+            {
+                let elapsed_ms = elapsed_ms_at_least_one(started_at, Instant::now());
+                return Err(self.attach_failure_receipt(
+                    err,
+                    Some(sandbox_id),
+                    req.mode,
+                    op,
+                    &provisioned_resources,
+                    ReceiptTimings {
+                        provision_ms: Some(elapsed_ms),
+                        ..ReceiptTimings::default()
+                    },
+                ));
+            }
+        }
+
+        // Two-plane isolation: populate `config.env` strictly from `expose_for_guest_injection()`.
+        // `target.api_token` is never inserted into guest `env`.
+        let guest_env = req.env.expose_for_guest_injection();
+        let create_payload = CreateFlyMachinePayload {
+            name: &machine_name,
+            region: &target.region,
+            config: FlyMachineConfigPayload {
+                image: req.image.trim(),
+                env: guest_env,
+                init,
+                guest,
+                restart: FlyRestartPolicyPayload { policy: "no" },
+                auto_destroy: true,
+            },
+        };
+
+        let machines_url = format!("{}/apps/{}/machines", target.api_base_url, app_name);
+        let create_resp = match self
+            .send_fly_request(
+                &target,
+                Method::POST,
+                &machines_url,
+                Some(&create_payload),
+                None,
+                provision_step,
+            )
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                self.best_effort_cleanup(&target, &app_name, ephemeral_app, None)
+                    .await;
+                let elapsed_ms = elapsed_ms_at_least_one(started_at, Instant::now());
+                return Err(self.attach_failure_receipt(
+                    err,
+                    Some(sandbox_id),
+                    req.mode,
+                    op,
+                    &provisioned_resources,
+                    ReceiptTimings {
+                        provision_ms: Some(elapsed_ms),
+                        ..ReceiptTimings::default()
+                    },
+                ));
+            }
+        };
+
+        let created_machine: FlyMachineWireResponse = match create_resp.json().await {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                self.best_effort_cleanup(&target, &app_name, ephemeral_app, None)
+                    .await;
+                let elapsed_ms = elapsed_ms_at_least_one(started_at, Instant::now());
+                let err = HourglassError::provider(
+                    PROVIDER_ID,
+                    FailureCode::InternalError,
+                    provision_step,
+                );
+                return Err(self.attach_failure_receipt(
+                    err,
+                    Some(sandbox_id),
+                    req.mode,
+                    op,
+                    &provisioned_resources,
+                    ReceiptTimings {
+                        provision_ms: Some(elapsed_ms),
+                        ..ReceiptTimings::default()
+                    },
+                ));
+            }
+        };
+
+        if !is_safe_url_segment(&created_machine.id) {
+            self.best_effort_cleanup(&target, &app_name, ephemeral_app, None)
+                .await;
+            let elapsed_ms = elapsed_ms_at_least_one(started_at, Instant::now());
+            let err =
+                HourglassError::provider(PROVIDER_ID, FailureCode::InternalError, provision_step);
+            return Err(self.attach_failure_receipt(
+                err,
+                Some(sandbox_id),
+                req.mode,
+                op,
+                &provisioned_resources,
+                ReceiptTimings {
+                    provision_ms: Some(elapsed_ms),
+                    ..ReceiptTimings::default()
+                },
+            ));
+        }
+
+        let wait_url = match self.wait_timeout_secs {
+            Some(secs) => format!(
+                "{}/apps/{}/machines/{}/wait?state=started&timeout={}",
+                target.api_base_url, app_name, created_machine.id, secs
+            ),
+            None => format!(
+                "{}/apps/{}/machines/{}/wait?state=started",
+                target.api_base_url, app_name, created_machine.id
+            ),
+        };
+
+        if let Err(err) = self
+            .send_fly_request::<()>(
+                &target,
+                Method::GET,
+                &wait_url,
+                None,
+                self.wait_timeout_secs
+                    .map(|s| Duration::from_secs(s.saturating_add(5))),
+                provision_step,
+            )
+            .await
+        {
+            self.best_effort_cleanup(
+                &target,
+                &app_name,
+                ephemeral_app,
+                Some(&created_machine.id),
+            )
+            .await;
+            let elapsed_ms = elapsed_ms_at_least_one(started_at, Instant::now());
+            return Err(self.attach_failure_receipt(
+                err,
+                Some(sandbox_id),
+                req.mode,
+                op,
+                &provisioned_resources,
+                ReceiptTimings {
+                    provision_ms: Some(elapsed_ms),
+                    ..ReceiptTimings::default()
+                },
+            ));
+        }
+
+        let ready_at = Instant::now();
+        let provision_ms = elapsed_ms_at_least_one(started_at, ready_at);
+        let machine_id = created_machine.id;
+
+        let session = FlySandboxSession {
+            app_name,
+            ephemeral_app,
+            machine_id: machine_id.clone(),
+            mode: req.mode,
+            resources: provisioned_resources.clone(),
+            drain_grace_secs: req.drain_grace_secs.unwrap_or(DEFAULT_DRAIN_GRACE_SECS),
+            created_at: ready_at,
+            last_billed_at: ready_at,
+        };
+
+        {
+            let mut guard = self.sessions.write().map_err(|_| {
+                HourglassError::provider(PROVIDER_ID, FailureCode::InternalError, provision_step)
+            })?;
+            guard.insert(sandbox_id.clone(), session);
+        }
+
+        let handle = SandboxHandle {
+            sandbox_id: sandbox_id.clone(),
+            provider_id: PROVIDER_ID.to_string(),
+            mode: req.mode,
+            state: SandboxState::Running,
+            provider_instance_id: Some(machine_id),
+        };
+
+        let receipt = self.make_receipt(
+            Some(sandbox_id),
+            req.mode,
+            op,
+            &provisioned_resources,
+            provision_ms,
+            ReceiptTimings {
+                provision_ms: Some(provision_ms),
+                ..ReceiptTimings::default()
+            },
+            ReceiptOutcome::success(),
+        );
+
+        Ok(OutcomeEnvelope::new(handle, receipt))
+    }
+
+    async fn exec(
+        &self,
+        sandbox_id: &str,
+        req: &ExecRequest,
+    ) -> Result<OutcomeEnvelope<ExecOutput>, HourglassError> {
+        let session = self.lookup_session(sandbox_id)?;
+        if session.mode != WorkloadMode::Command {
+            let err = HourglassError::config(ConfigErrorKind::UnsupportedWorkloadMode {
+                provider_id: PROVIDER_ID.to_string(),
+                mode: WorkloadMode::Command,
+            });
+            return Err(self.attach_failure_receipt(
+                err,
+                Some(sandbox_id.to_string()),
+                session.mode,
+                SandboxOperation::Exec,
+                &session.resources,
+                ReceiptTimings::default(),
+            ));
+        }
+
+        let command = build_fly_exec_command(req).map_err(|err| {
+            self.attach_failure_receipt(
+                err,
+                Some(sandbox_id.to_string()),
+                session.mode,
+                SandboxOperation::Exec,
+                &session.resources,
+                ReceiptTimings::default(),
+            )
+        })?;
+
+        let target = self.resolve_target(
+            Some(sandbox_id),
+            session.mode,
+            SandboxOperation::Exec,
+            &session.resources,
+        )?;
+
+        let timeout_secs = req
+            .timeout_ms
+            .map(|ms| ms.div_ceil(1000).max(1))
+            .unwrap_or(DEFAULT_EXEC_TIMEOUT_SECS);
+        let http_timeout = req
+            .timeout_ms
+            .map(|ms| Duration::from_millis(ms.max(50)))
+            .unwrap_or_else(|| Duration::from_secs(DEFAULT_EXEC_TIMEOUT_SECS + 5));
+
+        let stdin_str = req
+            .stdin
+            .as_ref()
+            .map(|bytes| String::from_utf8_lossy(bytes).into_owned());
+
+        let payload = FlyExecPayload {
+            command,
+            timeout: timeout_secs,
+            stdin: stdin_str,
+        };
+
+        let started_at = Instant::now();
+        let wire = match self
+            .run_raw_fly_exec(&target, &session, &payload, http_timeout, DiagnosticStep::Exec)
+            .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                let exec_ms = elapsed_ms_at_least_one(started_at, Instant::now());
+                return Err(self.attach_failure_receipt(
+                    err,
+                    Some(sandbox_id.to_string()),
+                    session.mode,
+                    SandboxOperation::Exec,
+                    &session.resources,
+                    ReceiptTimings {
+                        exec_ms: Some(exec_ms),
+                        ..ReceiptTimings::default()
+                    },
+                ));
+            }
+        };
+
+        let exec_ms = elapsed_ms_at_least_one(started_at, Instant::now());
+        let metered_ms = self.take_incremental_uptime_ms(sandbox_id, exec_ms);
+
+        let stdout = decode_exec_stream_field(wire.stdout_b64, wire.stdout);
+        let stderr = decode_exec_stream_field(wire.stderr_b64, wire.stderr);
+
+        let output = ExecOutput {
+            exit_code: wire.exit_code,
+            stdout,
+            stderr,
+        };
+
+        let receipt = self.make_receipt(
+            Some(sandbox_id.to_string()),
+            WorkloadMode::Command,
+            SandboxOperation::Exec,
+            &session.resources,
+            metered_ms,
+            ReceiptTimings {
+                exec_ms: Some(exec_ms),
+                ..ReceiptTimings::default()
+            },
+            ReceiptOutcome::success(),
+        );
+
+        Ok(OutcomeEnvelope::new(output, receipt))
+    }
+
+    async fn write_file(
+        &self,
+        sandbox_id: &str,
+        req: &FileWriteRequest,
+    ) -> Result<OutcomeEnvelope<()>, HourglassError> {
+        let session = self.lookup_session(sandbox_id)?;
+        if session.mode != WorkloadMode::Command {
+            let err = HourglassError::config(ConfigErrorKind::UnsupportedWorkloadMode {
+                provider_id: PROVIDER_ID.to_string(),
+                mode: WorkloadMode::Command,
+            });
+            return Err(self.attach_failure_receipt(
+                err,
+                Some(sandbox_id.to_string()),
+                session.mode,
+                SandboxOperation::WriteFile,
+                &session.resources,
+                ReceiptTimings::default(),
+            ));
+        }
+
+        let validated_path = validate_workspace_path(&req.path).map_err(|err| {
+            self.attach_failure_receipt(
+                err,
+                Some(sandbox_id.to_string()),
+                session.mode,
+                SandboxOperation::WriteFile,
+                &session.resources,
+                ReceiptTimings::default(),
+            )
+        })?;
+
+        let target = self.resolve_target(
+            Some(sandbox_id),
+            session.mode,
+            SandboxOperation::WriteFile,
+            &session.resources,
+        )?;
+
+        let encoded = BASE64_STANDARD.encode(&req.contents);
+        let payload = FlyExecPayload {
+            command: vec![
+                "sh".to_string(),
+                "-lc".to_string(),
+                "mkdir -p -- \"$(dirname -- \"$1\")\" && printf '%s' \"$2\" | base64 -d > \"$1\""
+                    .to_string(),
+                "sh".to_string(),
+                validated_path,
+                encoded,
+            ],
+            timeout: DEFAULT_EXEC_TIMEOUT_SECS,
+            stdin: None,
+        };
+
+        let started_at = Instant::now();
+        let wire = match self
+            .run_raw_fly_exec(
+                &target,
+                &session,
+                &payload,
+                Duration::from_secs(DEFAULT_EXEC_TIMEOUT_SECS + 5),
+                DiagnosticStep::FileIo,
+            )
+            .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                let file_io_ms = elapsed_ms_at_least_one(started_at, Instant::now());
+                return Err(self.attach_failure_receipt(
+                    err,
+                    Some(sandbox_id.to_string()),
+                    session.mode,
+                    SandboxOperation::WriteFile,
+                    &session.resources,
+                    ReceiptTimings {
+                        file_io_ms: Some(file_io_ms),
+                        ..ReceiptTimings::default()
+                    },
+                ));
+            }
+        };
+
+        let file_io_ms = elapsed_ms_at_least_one(started_at, Instant::now());
+        if wire.exit_code != 0 {
+            let err = HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::FileIoError,
+                DiagnosticStep::FileIo,
+            );
+            return Err(self.attach_failure_receipt(
+                err,
+                Some(sandbox_id.to_string()),
+                session.mode,
+                SandboxOperation::WriteFile,
+                &session.resources,
+                ReceiptTimings {
+                    file_io_ms: Some(file_io_ms),
+                    ..ReceiptTimings::default()
+                },
+            ));
+        }
+
+        let metered_ms = self.take_incremental_uptime_ms(sandbox_id, file_io_ms);
+        let receipt = self.make_receipt(
+            Some(sandbox_id.to_string()),
+            WorkloadMode::Command,
+            SandboxOperation::WriteFile,
+            &session.resources,
+            metered_ms,
+            ReceiptTimings {
+                file_io_ms: Some(file_io_ms),
+                ..ReceiptTimings::default()
+            },
+            ReceiptOutcome::success(),
+        );
+
+        Ok(OutcomeEnvelope::new((), receipt))
+    }
+
+    async fn read_file(
+        &self,
+        sandbox_id: &str,
+        path: &str,
+    ) -> Result<OutcomeEnvelope<FileReadResponse>, HourglassError> {
+        let session = self.lookup_session(sandbox_id)?;
+        if session.mode != WorkloadMode::Command {
+            let err = HourglassError::config(ConfigErrorKind::UnsupportedWorkloadMode {
+                provider_id: PROVIDER_ID.to_string(),
+                mode: WorkloadMode::Command,
+            });
+            return Err(self.attach_failure_receipt(
+                err,
+                Some(sandbox_id.to_string()),
+                session.mode,
+                SandboxOperation::ReadFile,
+                &session.resources,
+                ReceiptTimings::default(),
+            ));
+        }
+
+        let validated_path = validate_workspace_path(path).map_err(|err| {
+            self.attach_failure_receipt(
+                err,
+                Some(sandbox_id.to_string()),
+                session.mode,
+                SandboxOperation::ReadFile,
+                &session.resources,
+                ReceiptTimings::default(),
+            )
+        })?;
+
+        let target = self.resolve_target(
+            Some(sandbox_id),
+            session.mode,
+            SandboxOperation::ReadFile,
+            &session.resources,
+        )?;
+
+        let payload = FlyExecPayload {
+            command: vec![
+                "sh".to_string(),
+                "-lc".to_string(),
+                "test -f \"$1\" && base64 < \"$1\" | tr -d '\\r\\n'".to_string(),
+                "sh".to_string(),
+                validated_path,
+            ],
+            timeout: DEFAULT_EXEC_TIMEOUT_SECS,
+            stdin: None,
+        };
+
+        let started_at = Instant::now();
+        let wire = match self
+            .run_raw_fly_exec(
+                &target,
+                &session,
+                &payload,
+                Duration::from_secs(DEFAULT_EXEC_TIMEOUT_SECS + 5),
+                DiagnosticStep::FileIo,
+            )
+            .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                let file_io_ms = elapsed_ms_at_least_one(started_at, Instant::now());
+                return Err(self.attach_failure_receipt(
+                    err,
+                    Some(sandbox_id.to_string()),
+                    session.mode,
+                    SandboxOperation::ReadFile,
+                    &session.resources,
+                    ReceiptTimings {
+                        file_io_ms: Some(file_io_ms),
+                        ..ReceiptTimings::default()
+                    },
+                ));
+            }
+        };
+
+        let file_io_ms = elapsed_ms_at_least_one(started_at, Instant::now());
+        if wire.exit_code != 0 {
+            let err = HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::FileIoError,
+                DiagnosticStep::FileIo,
+            );
+            return Err(self.attach_failure_receipt(
+                err,
+                Some(sandbox_id.to_string()),
+                session.mode,
+                SandboxOperation::ReadFile,
+                &session.resources,
+                ReceiptTimings {
+                    file_io_ms: Some(file_io_ms),
+                    ..ReceiptTimings::default()
+                },
+            ));
+        }
+
+        let raw_b64 = wire.stdout_b64.or(wire.stdout).unwrap_or_default();
+        let compact_b64: String = raw_b64
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+
+        let contents = BASE64_STANDARD.decode(&compact_b64).map_err(|_| {
+            let err = HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::FileIoError,
+                DiagnosticStep::FileIo,
+            );
+            self.attach_failure_receipt(
+                err,
+                Some(sandbox_id.to_string()),
+                session.mode,
+                SandboxOperation::ReadFile,
+                &session.resources,
+                ReceiptTimings {
+                    file_io_ms: Some(file_io_ms),
+                    ..ReceiptTimings::default()
+                },
+            )
+        })?;
+
+        let metered_ms = self.take_incremental_uptime_ms(sandbox_id, file_io_ms);
+        let response = FileReadResponse {
+            path: path.to_string(),
+            contents,
+        };
+        let receipt = self.make_receipt(
+            Some(sandbox_id.to_string()),
+            WorkloadMode::Command,
+            SandboxOperation::ReadFile,
+            &session.resources,
+            metered_ms,
+            ReceiptTimings {
+                file_io_ms: Some(file_io_ms),
+                ..ReceiptTimings::default()
+            },
+            ReceiptOutcome::success(),
+        );
+
+        Ok(OutcomeEnvelope::new(response, receipt))
+    }
+
+    async fn status(
+        &self,
+        sandbox_id: &str,
+    ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError> {
+        let session = self.lookup_session(sandbox_id)?;
+        let target = self.resolve_target(
+            Some(sandbox_id),
+            session.mode,
+            SandboxOperation::Status,
+            &session.resources,
+        )?;
+
+        let status_url = format!(
+            "{}/apps/{}/machines/{}",
+            target.api_base_url, session.app_name, session.machine_id
+        );
+        let resp = match self
+            .send_fly_request::<()>(
+                &target,
+                Method::GET,
+                &status_url,
+                None,
+                None,
+                DiagnosticStep::Status,
+            )
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                return Err(self.attach_failure_receipt(
+                    err,
+                    Some(sandbox_id.to_string()),
+                    session.mode,
+                    SandboxOperation::Status,
+                    &session.resources,
+                    ReceiptTimings::default(),
+                ));
+            }
+        };
+
+        let machine: FlyMachineWireResponse = resp.json().await.map_err(|_| {
+            let err = HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::InternalError,
+                DiagnosticStep::Status,
+            );
+            self.attach_failure_receipt(
+                err,
+                Some(sandbox_id.to_string()),
+                session.mode,
+                SandboxOperation::Status,
+                &session.resources,
+                ReceiptTimings::default(),
+            )
+        })?;
+
+        let state = map_fly_machine_state(&machine.state);
+        let (exit_code, oom_killed) = extract_latest_exit_metadata(&machine.events);
+        let failure_code = if oom_killed {
+            Some(FailureCode::OomKilled)
+        } else if state == SandboxState::Failed {
+            Some(match session.mode {
+                WorkloadMode::Worker => FailureCode::WorkerEntrypointFailed,
+                WorkloadMode::Command => FailureCode::InternalError,
+            })
+        } else {
+            None
+        };
+
+        let now = Instant::now();
+        let active_duration_ms = elapsed_ms_at_least_one(session.created_at, now);
+        let metered_ms = self.take_incremental_uptime_ms(sandbox_id, 1);
+
+        let status_snapshot = SandboxStatus {
+            sandbox_id: sandbox_id.to_string(),
+            provider_id: PROVIDER_ID.to_string(),
+            mode: session.mode,
+            state,
+            exit_code,
+            active_duration_ms: Some(active_duration_ms),
+            failure_code,
+        };
+
+        let receipt = self.make_receipt(
+            Some(sandbox_id.to_string()),
+            session.mode,
+            SandboxOperation::Status,
+            &session.resources,
+            metered_ms,
+            ReceiptTimings {
+                active_duration_ms: Some(active_duration_ms),
+                ..ReceiptTimings::default()
+            },
+            ReceiptOutcome::success(),
+        );
+
+        Ok(OutcomeEnvelope::new(status_snapshot, receipt))
+    }
+
+    async fn drain(
+        &self,
+        sandbox_id: &str,
+    ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError> {
+        let session = self.lookup_session(sandbox_id)?;
+        if session.mode != WorkloadMode::Worker {
+            let err = HourglassError::config(ConfigErrorKind::UnsupportedWorkloadMode {
+                provider_id: PROVIDER_ID.to_string(),
+                mode: WorkloadMode::Worker,
+            });
+            return Err(self.attach_failure_receipt(
+                err,
+                Some(sandbox_id.to_string()),
+                session.mode,
+                SandboxOperation::Drain,
+                &session.resources,
+                ReceiptTimings::default(),
+            ));
+        }
+
+        let target = self.resolve_target(
+            Some(sandbox_id),
+            session.mode,
+            SandboxOperation::Drain,
+            &session.resources,
+        )?;
+
+        let stop_url = format!(
+            "{}/apps/{}/machines/{}/stop",
+            target.api_base_url, session.app_name, session.machine_id
+        );
+        let payload = FlyStopPayload {
+            signal: "SIGTERM",
+            timeout: format!("{}s", session.drain_grace_secs),
+        };
+
+        let started_at = Instant::now();
+        if let Err(err) = self
+            .send_fly_request(
+                &target,
+                Method::POST,
+                &stop_url,
+                Some(&payload),
+                Some(Duration::from_secs(session.drain_grace_secs.saturating_add(10))),
+                DiagnosticStep::Drain,
+            )
+            .await
+        {
+            let drain_ms = elapsed_ms_at_least_one(started_at, Instant::now());
+            return Err(self.attach_failure_receipt(
+                err,
+                Some(sandbox_id.to_string()),
+                session.mode,
+                SandboxOperation::Drain,
+                &session.resources,
+                ReceiptTimings {
+                    drain_ms: Some(drain_ms),
+                    ..ReceiptTimings::default()
+                },
+            ));
+        }
+
+        let now = Instant::now();
+        let drain_ms = elapsed_ms_at_least_one(started_at, now);
+        let active_duration_ms = elapsed_ms_at_least_one(session.created_at, now);
+        let metered_ms = self.take_incremental_uptime_ms(sandbox_id, drain_ms);
+
+        let status_snapshot = SandboxStatus {
+            sandbox_id: sandbox_id.to_string(),
+            provider_id: PROVIDER_ID.to_string(),
+            mode: WorkloadMode::Worker,
+            state: SandboxState::Draining,
+            exit_code: None,
+            active_duration_ms: Some(active_duration_ms),
+            failure_code: None,
+        };
+
+        let receipt = self.make_receipt(
+            Some(sandbox_id.to_string()),
+            WorkloadMode::Worker,
+            SandboxOperation::Drain,
+            &session.resources,
+            metered_ms,
+            ReceiptTimings {
+                active_duration_ms: Some(active_duration_ms),
+                drain_ms: Some(drain_ms),
+                ..ReceiptTimings::default()
+            },
+            ReceiptOutcome::success(),
+        );
+
+        Ok(OutcomeEnvelope::new(status_snapshot, receipt))
+    }
+
+    async fn destroy(&self, sandbox_id: &str) -> Result<OutcomeEnvelope<()>, HourglassError> {
+        let session = self.lookup_session(sandbox_id)?;
+        let target = self.resolve_target(
+            Some(sandbox_id),
+            session.mode,
+            SandboxOperation::Destroy,
+            &session.resources,
+        )?;
+
+        let started_at = Instant::now();
+        let delete_machine_url = format!(
+            "{}/apps/{}/machines/{}?force=true",
+            target.api_base_url, session.app_name, session.machine_id
+        );
+
+        if let Err(err) = self
+            .send_fly_request::<()>(
+                &target,
+                Method::DELETE,
+                &delete_machine_url,
+                None,
+                None,
+                DiagnosticStep::Teardown,
+            )
+            .await
+        {
+            if err.upstream_status != Some(404) {
+                let teardown_ms = elapsed_ms_at_least_one(started_at, Instant::now());
+                return Err(self.attach_failure_receipt(
+                    err,
+                    Some(sandbox_id.to_string()),
+                    session.mode,
+                    SandboxOperation::Destroy,
+                    &session.resources,
+                    ReceiptTimings {
+                        teardown_ms: Some(teardown_ms),
+                        ..ReceiptTimings::default()
+                    },
+                ));
+            }
+        }
+
+        if session.ephemeral_app {
+            let delete_app_url = format!("{}/apps/{}", target.api_base_url, session.app_name);
+            if let Err(err) = self
+                .send_fly_request::<()>(
+                    &target,
+                    Method::DELETE,
+                    &delete_app_url,
+                    None,
+                    None,
+                    DiagnosticStep::Teardown,
+                )
+                .await
+            {
+                if err.upstream_status != Some(404) {
+                    let teardown_ms = elapsed_ms_at_least_one(started_at, Instant::now());
+                    return Err(self.attach_failure_receipt(
+                        err,
+                        Some(sandbox_id.to_string()),
+                        session.mode,
+                        SandboxOperation::Destroy,
+                        &session.resources,
+                        ReceiptTimings {
+                            teardown_ms: Some(teardown_ms),
+                            ..ReceiptTimings::default()
+                        },
+                    ));
+                }
+            }
+        }
+
+        let now = Instant::now();
+        let teardown_ms = elapsed_ms_at_least_one(started_at, now);
+        let active_duration_ms = elapsed_ms_at_least_one(session.created_at, now);
+        let metered_ms = {
+            let mut guard = self.sessions.write().map_err(|_| {
+                HourglassError::provider(
+                    PROVIDER_ID,
+                    FailureCode::InternalError,
+                    DiagnosticStep::Teardown,
+                )
+            })?;
+            if let Some(removed) = guard.remove(sandbox_id) {
+                elapsed_ms_at_least_one(removed.last_billed_at, now).max(teardown_ms)
+            } else {
+                teardown_ms
+            }
+        };
+
+        let receipt = self.make_receipt(
+            Some(sandbox_id.to_string()),
+            session.mode,
+            SandboxOperation::Destroy,
+            &session.resources,
+            metered_ms,
+            ReceiptTimings {
+                active_duration_ms: Some(active_duration_ms),
+                teardown_ms: Some(teardown_ms),
+                ..ReceiptTimings::default()
+            },
+            ReceiptOutcome::success(),
+        );
+
+        Ok(OutcomeEnvelope::new((), receipt))
+    }
+}
+
+fn elapsed_ms_at_least_one(start: Instant, end: Instant) -> u64 {
+    end.checked_duration_since(start)
+        .map(|d| (d.as_millis() as u64).max(1))
+        .unwrap_or(1)
+}
+
+fn is_safe_url_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment.len() <= 128
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn validate_workspace_path(path: &str) -> Result<String, HourglassError> {
+    if path.is_empty() || path.contains('\0') || path.contains('\\') {
+        return Err(HourglassError::provider(
+            PROVIDER_ID,
+            FailureCode::FileIoError,
+            DiagnosticStep::FileIo,
+        ));
+    }
+
+    let rel = path.strip_prefix("/workspace/").ok_or_else(|| {
+        HourglassError::provider(
+            PROVIDER_ID,
+            FailureCode::FileIoError,
+            DiagnosticStep::FileIo,
+        )
+    })?;
+
+    let mut clean_segments = Vec::new();
+    for seg in rel.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::FileIoError,
+                DiagnosticStep::FileIo,
+            ));
+        }
+        clean_segments.push(seg);
+    }
+
+    if clean_segments.is_empty() {
+        return Err(HourglassError::provider(
+            PROVIDER_ID,
+            FailureCode::FileIoError,
+            DiagnosticStep::FileIo,
+        ));
+    }
+
+    Ok(format!("/workspace/{}", clean_segments.join("/")))
+}
+
+fn build_fly_exec_command(req: &ExecRequest) -> Result<Vec<String>, HourglassError> {
+    if req.argv.is_empty() || req.argv.iter().any(|arg| arg.contains('\0')) {
+        return Err(HourglassError::provider(
+            PROVIDER_ID,
+            FailureCode::InternalError,
+            DiagnosticStep::Exec,
+        ));
+    }
+
+    let guest_env = req.env.expose_for_guest_injection();
+    for (k, v) in guest_env {
+        if k.is_empty() || k.contains('=') || k.contains('\0') || v.contains('\0') {
+            return Err(HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::InternalError,
+                DiagnosticStep::Exec,
+            ));
+        }
+    }
+
+    if let Some(cwd) = &req.cwd {
+        if cwd.is_empty() || cwd.contains('\0') {
+            return Err(HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::InternalError,
+                DiagnosticStep::Exec,
+            ));
+        }
+        let mut cmd = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "cd -- \"$1\" && shift && exec \"$@\"".to_string(),
+            "sh".to_string(),
+            cwd.clone(),
+        ];
+        if !guest_env.is_empty() {
+            cmd.push("env".to_string());
+            for (k, v) in guest_env {
+                cmd.push(format!("{k}={v}"));
+            }
+        }
+        cmd.extend(req.argv.iter().cloned());
+        return Ok(cmd);
+    }
+
+    if !guest_env.is_empty() {
+        let mut cmd = Vec::with_capacity(1 + guest_env.len() + req.argv.len());
+        cmd.push("env".to_string());
+        for (k, v) in guest_env {
+            cmd.push(format!("{k}={v}"));
+        }
+        cmd.extend(req.argv.iter().cloned());
+        return Ok(cmd);
+    }
+
+    Ok(req.argv.clone())
+}
+
+fn decode_exec_stream_field(b64_field: Option<String>, raw_field: Option<String>) -> Vec<u8> {
+    if let Some(b64) = b64_field {
+        let trimmed: String = b64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        if let Ok(decoded) = BASE64_STANDARD.decode(&trimmed) {
+            return decoded;
+        }
+    }
+    raw_field.map(String::into_bytes).unwrap_or_default()
+}
+
+fn map_fly_machine_state(raw_state: &str) -> SandboxState {
+    match raw_state.trim().to_ascii_lowercase().as_str() {
+        "created" | "starting" | "replacing" => SandboxState::Pending,
+        "started" => SandboxState::Running,
+        "stopping" | "suspending" => SandboxState::Draining,
+        "stopped" | "suspended" | "destroyed" | "destroying" => SandboxState::Stopped,
+        "failed" => SandboxState::Failed,
+        _ => SandboxState::Failed,
+    }
+}
+
+fn extract_latest_exit_metadata(events: &[FlyMachineEventWire]) -> (Option<i32>, bool) {
+    for ev in events.iter().rev() {
+        if ev.event_type.eq_ignore_ascii_case("exit") {
+            if let Some(req) = &ev.request {
+                if let Some(exit_ev) = &req.exit_event {
+                    return (exit_ev.exit_code, exit_ev.oom_killed.unwrap_or(false));
+                }
+            }
+        }
+    }
+    (None, false)
+}
+
+async fn read_bounded_snippet(mut resp: Response, max_bytes: usize) -> Vec<u8> {
+    let mut snippet = Vec::with_capacity(max_bytes.min(256));
+    while snippet.len() < max_bytes {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let remaining = max_bytes - snippet.len();
+                let take = chunk.len().min(remaining);
+                snippet.extend_from_slice(&chunk[..take]);
+                if take < chunk.len() {
+                    break;
+                }
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    snippet
+}
+
+/// Classifies an upstream Fly HTTP status and bounded response snippet into a closed [`FailureCode`]
+/// without retaining, formatting, or logging any portion of `bounded_snippet`.
+fn classify_fly_upstream_failure(
+    status: u16,
+    step: DiagnosticStep,
+    bounded_snippet: &[u8],
+) -> FailureCode {
+    match status {
+        401 | 403 => return FailureCode::AuthFailed,
+        429 => return FailureCode::QuotaExceeded,
+        408 | 504 => {
+            return match step {
+                DiagnosticStep::Exec => FailureCode::ExecTimeout,
+                DiagnosticStep::FileIo => FailureCode::FileIoError,
+                DiagnosticStep::WorkerBoot => FailureCode::WorkerNeverReady,
+                DiagnosticStep::Drain => FailureCode::DrainDeadlineExceeded,
+                _ => FailureCode::ProvisionTimeout,
+            };
+        }
+        _ => {}
+    }
+
+    if matches!(step, DiagnosticStep::Provision | DiagnosticStep::WorkerBoot) {
+        let lower = String::from_utf8_lossy(bounded_snippet).to_ascii_lowercase();
+        let has_explicit_pull_signal = lower.contains("manifest")
+            || lower.contains("pull")
+            || lower.contains("registry")
+            || lower.contains("image not found")
+            || lower.contains("invalid image")
+            || lower.contains("unable to fetch image");
+        let has_4xx_image_signal = (400..500).contains(&status) && lower.contains("image");
+        drop(lower);
+
+        if has_explicit_pull_signal || has_4xx_image_signal {
+            return FailureCode::ImagePullFailed;
+        }
+    }
+
+    HourglassError::from_upstream_status(PROVIDER_ID, status, step).code
+}
+
+fn classify_reqwest_transport_error(err: &reqwest::Error, step: DiagnosticStep) -> HourglassError {
+    let code = if err.is_timeout() {
+        match step {
+            DiagnosticStep::Exec => FailureCode::ExecTimeout,
+            DiagnosticStep::FileIo => FailureCode::FileIoError,
+            DiagnosticStep::WorkerBoot => FailureCode::WorkerNeverReady,
+            DiagnosticStep::Drain => FailureCode::DrainDeadlineExceeded,
+            _ => FailureCode::ProvisionTimeout,
+        }
+    } else if err.is_connect() {
+        FailureCode::NetworkBlocked
+    } else {
+        FailureCode::InternalError
+    };
+    HourglassError::provider(PROVIDER_ID, code, step)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use serde_json::{Value, json};
+    use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+    use super::*;
+    use crate::config::HourglassConfig;
+    use crate::conformance::{
+        DEFAULT_CANARY_SECRET, assert_error_no_canary_leak, assert_no_canary_leak,
+        run_canary_scrubbing_conformance, run_mode_aware_conformance,
+    };
+    use crate::traits::EnvConfigCredentialSource;
+
+    const TEST_FLY_CTRL_TOKEN: &str = "fm2_ctrl_secret_token_a1b2c3d4";
+
+    #[derive(Debug, Clone)]
+    struct RecordedFlyRequest {
+        method: String,
+        path: String,
+        query: Option<String>,
+        authorization: Option<String>,
+        body_json: Option<Value>,
+    }
+
+    #[derive(Debug, Clone)]
+    struct MockFlyMachineRecord {
+        id: String,
+        state: String,
+        image: String,
+        env: BTreeMap<String, String>,
+        files: BTreeMap<String, Vec<u8>>,
+        last_stop_signal: Option<String>,
+        last_stop_timeout: Option<String>,
+    }
+
+    #[derive(Debug, Clone)]
+    struct FaultRule {
+        method: &'static str,
+        path_contains: &'static str,
+        status: u16,
+        body: String,
+    }
+
+    #[derive(Clone, Default)]
+    struct StatefulMockFlyServer {
+        state: Arc<Mutex<MockFlyServerState>>,
+    }
+
+    #[derive(Default)]
+    struct MockFlyServerState {
+        next_id: u64,
+        apps: BTreeMap<String, String>,
+        machines: BTreeMap<(String, String), MockFlyMachineRecord>,
+        requests: Vec<RecordedFlyRequest>,
+        faults: Vec<FaultRule>,
+    }
+
+    impl StatefulMockFlyServer {
+        fn new_with_preexisting_app(app_name: &str) -> Self {
+            let srv = Self::default();
+            srv.state
+                .lock()
+                .expect("mock state lock")
+                .apps
+                .insert(app_name.to_string(), "personal".to_string());
+            srv
+        }
+
+        fn add_fault(&self, rule: FaultRule) {
+            self.state
+                .lock()
+                .expect("mock state lock")
+                .faults
+                .push(rule);
+        }
+
+        fn recorded_requests(&self) -> Vec<RecordedFlyRequest> {
+            self.state
+                .lock()
+                .expect("mock state lock")
+                .requests
+                .clone()
+        }
+    }
+
+    impl Respond for StatefulMockFlyServer {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let method_str = request.method.as_str().to_string();
+            let path = request.url.path().to_string();
+            let query = request.url.query().map(str::to_string);
+            let auth_hdr = request
+                .headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let body_json: Option<Value> = serde_json::from_slice(&request.body).ok();
+
+            let mut state = self.state.lock().expect("mock state lock");
+            state.requests.push(RecordedFlyRequest {
+                method: method_str.clone(),
+                path: path.clone(),
+                query: query.clone(),
+                authorization: auth_hdr.clone(),
+                body_json: body_json.clone(),
+            });
+
+            // Check auth header presence on all Fly v1 routes.
+            let Some(auth) = auth_hdr.as_deref() else {
+                return ResponseTemplate::new(401).set_body_json(json!({
+                    "error": "missing Authorization header"
+                }));
+            };
+            if !auth.starts_with("Bearer ") && !auth.starts_with("FlyV1 ") {
+                return ResponseTemplate::new(401).set_body_json(json!({
+                    "error": "invalid Authorization scheme"
+                }));
+            }
+
+            for fault in &state.faults {
+                if fault.method == method_str && path.contains(fault.path_contains) {
+                    return ResponseTemplate::new(fault.status)
+                        .set_body_string(fault.body.clone());
+                }
+            }
+
+            let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+            match (method_str.as_str(), segments.as_slice()) {
+                // POST /v1/apps
+                ("POST", ["v1", "apps"]) => {
+                    let Some(payload) = &body_json else {
+                        return ResponseTemplate::new(400);
+                    };
+                    let app_name = payload["app_name"].as_str().unwrap_or_default().to_string();
+                    let org_slug = payload["org_slug"].as_str().unwrap_or("personal").to_string();
+                    state.apps.insert(app_name.clone(), org_slug);
+                    ResponseTemplate::new(201).set_body_json(json!({
+                        "id": app_name,
+                        "created_at": 1700000000
+                    }))
+                }
+                // DELETE /v1/apps/{app}
+                ("DELETE", ["v1", "apps", app]) => {
+                    if state.apps.remove(*app).is_some() {
+                        ResponseTemplate::new(202)
+                    } else {
+                        ResponseTemplate::new(404)
+                    }
+                }
+                // POST /v1/apps/{app}/machines
+                ("POST", ["v1", "apps", app, "machines"]) => {
+                    let Some(payload) = &body_json else {
+                        return ResponseTemplate::new(400);
+                    };
+                    state.next_id += 1;
+                    let machine_id = format!("148ed72a9c{:04x}", state.next_id);
+                    let image = payload["config"]["image"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    let env: BTreeMap<String, String> = payload["config"]
+                        .get("env")
+                        .and_then(|e| serde_json::from_value(e.clone()).ok())
+                        .unwrap_or_default();
+
+                    let record = MockFlyMachineRecord {
+                        id: machine_id.clone(),
+                        state: "created".to_string(),
+                        image: image.clone(),
+                        env: env.clone(),
+                        files: BTreeMap::new(),
+                        last_stop_signal: None,
+                        last_stop_timeout: None,
+                    };
+                    state
+                        .machines
+                        .insert(((*app).to_string(), machine_id.clone()), record);
+
+                    // Real Fly API echoes `config.env` in Machine responses!
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "id": machine_id,
+                        "state": "created",
+                        "region": payload["region"],
+                        "config": {
+                            "image": image,
+                            "env": env
+                        }
+                    }))
+                }
+                // GET /v1/apps/{app}/machines/{id}/wait
+                ("GET", ["v1", "apps", app, "machines", id, "wait"]) => {
+                    let wanted_state = query
+                        .as_deref()
+                        .unwrap_or_default()
+                        .split('&')
+                        .find_map(|kv| kv.strip_prefix("state="))
+                        .unwrap_or("started");
+                    let Some(machine) = state
+                        .machines
+                        .get_mut(&((*app).to_string(), (*id).to_string()))
+                    else {
+                        return ResponseTemplate::new(404);
+                    };
+                    machine.state = wanted_state.to_string();
+                    ResponseTemplate::new(200).set_body_json(json!({ "ok": true }))
+                }
+                // GET /v1/apps/{app}/machines/{id}
+                ("GET", ["v1", "apps", app, "machines", id]) => {
+                    let Some(machine) = state
+                        .machines
+                        .get(&((*app).to_string(), (*id).to_string()))
+                    else {
+                        return ResponseTemplate::new(404);
+                    };
+                    // Echo `config.env` just like Fly's real GET machine endpoint to verify scrubbing!
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "id": machine.id,
+                        "state": machine.state,
+                        "config": {
+                            "image": machine.image,
+                            "env": machine.env
+                        },
+                        "events": [
+                            { "type": "start", "status": "started" }
+                        ]
+                    }))
+                }
+                // POST /v1/apps/{app}/machines/{id}/exec
+                ("POST", ["v1", "apps", app, "machines", id, "exec"]) => {
+                    let Some(machine) = state
+                        .machines
+                        .get_mut(&((*app).to_string(), (*id).to_string()))
+                    else {
+                        return ResponseTemplate::new(404);
+                    };
+                    let cmd: Vec<String> = body_json
+                        .as_ref()
+                        .and_then(|b| b.get("command"))
+                        .and_then(|c| serde_json::from_value(c.clone()).ok())
+                        .unwrap_or_default();
+
+                    let (exit_code, stdout, stderr) = simulate_mock_fly_exec(machine, &cmd);
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "exit_code": exit_code,
+                        "stdout": stdout,
+                        "stderr": stderr
+                    }))
+                }
+                // POST /v1/apps/{app}/machines/{id}/stop
+                ("POST", ["v1", "apps", app, "machines", id, "stop"]) => {
+                    let Some(machine) = state
+                        .machines
+                        .get_mut(&((*app).to_string(), (*id).to_string()))
+                    else {
+                        return ResponseTemplate::new(404);
+                    };
+                    machine.state = "stopping".to_string();
+                    machine.last_stop_signal = body_json
+                        .as_ref()
+                        .and_then(|b| b["signal"].as_str())
+                        .map(str::to_string);
+                    machine.last_stop_timeout = body_json
+                        .as_ref()
+                        .and_then(|b| b["timeout"].as_str())
+                        .map(str::to_string);
+                    ResponseTemplate::new(200).set_body_json(json!({ "ok": true }))
+                }
+                // DELETE /v1/apps/{app}/machines/{id}
+                ("DELETE", ["v1", "apps", app, "machines", id]) => {
+                    if !query.as_deref().unwrap_or_default().contains("force=true") {
+                        return ResponseTemplate::new(400).set_body_json(json!({
+                            "error": "expected force=true"
+                        }));
+                    }
+                    if state
+                        .machines
+                        .remove(&((*app).to_string(), (*id).to_string()))
+                        .is_some()
+                    {
+                        ResponseTemplate::new(200).set_body_json(json!({ "ok": true }))
+                    } else {
+                        ResponseTemplate::new(404)
+                    }
+                }
+                _ => ResponseTemplate::new(404),
+            }
+        }
+    }
+
+    fn simulate_mock_fly_exec(
+        machine: &mut MockFlyMachineRecord,
+        cmd: &[String],
+    ) -> (i32, String, String) {
+        // Base64 write_file via `/exec`:
+        // ["sh", "-lc", "mkdir -p ... | base64 -d > \"$1\"", "sh", path, b64]
+        if cmd.len() == 6 && cmd[0] == "sh" && cmd[1] == "-lc" && cmd[2].contains("base64 -d") {
+            let target_path = &cmd[4];
+            let encoded = &cmd[5];
+            return match BASE64_STANDARD.decode(encoded) {
+                Ok(bytes) => {
+                    machine.files.insert(target_path.clone(), bytes);
+                    (0, String::new(), String::new())
+                }
+                Err(_) => (1, String::new(), "base64 decode error".to_string()),
+            };
+        }
+
+        // Base64 read_file via `/exec`:
+        // ["sh", "-lc", "test -f \"$1\" && base64 < \"$1\" | tr -d '\\r\\n'", "sh", path]
+        if cmd.len() == 5 && cmd[0] == "sh" && cmd[1] == "-lc" && cmd[2].contains("base64 <") {
+            let target_path = &cmd[4];
+            return match machine.files.get(target_path) {
+                Some(bytes) => {
+                    // Insert line wraps at 76 chars to verify whitespace-tolerant decoding too.
+                    let raw = BASE64_STANDARD.encode(bytes);
+                    let wrapped = raw
+                        .as_bytes()
+                        .chunks(76)
+                        .map(|c| std::str::from_utf8(c).unwrap_or_default())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    (0, wrapped, String::new())
+                }
+                None => (1, String::new(), String::new()),
+            };
+        }
+
+        // Strip `cwd` / `env` wrapper prefixes if present.
+        let mut idx = 0;
+        if cmd.len() >= 5 && cmd[0] == "sh" && cmd[1] == "-c" && cmd[2].starts_with("cd -- ") {
+            idx = 5;
+        }
+        if idx < cmd.len() && cmd[idx] == "env" {
+            idx += 1;
+            while idx < cmd.len() && cmd[idx].contains('=') {
+                idx += 1;
+            }
+        }
+        let inner = &cmd[idx..];
+        if inner.len() >= 3 && inner[1] == "-c" {
+            let script = inner[2].trim();
+            if let Some(rest) = script.strip_prefix("printf ") {
+                let text = rest.trim_matches('\'').trim_matches('"').to_string();
+                return (0, text, String::new());
+            }
+            if let Some(rest) = script.strip_prefix("echo ") {
+                let mut text = rest.trim_matches('\'').trim_matches('"').to_string();
+                text.push('\n');
+                return (0, text, String::new());
+            }
+        }
+        (0, String::new(), String::new())
+    }
+
+    fn make_fly_provider(
+        base_url: &str,
+        token: &str,
+        app_name: Option<&str>,
+    ) -> FlyProvider {
+        let mut cfg = HourglassConfig::default();
+        cfg.providers.fly.enabled = true;
+        cfg.providers.fly.org_slug = Some("acme-org".to_string());
+        cfg.providers.fly.region = Some("sjc".to_string());
+        cfg.providers.fly.app_name = app_name.map(str::to_string);
+        cfg.providers.fly.api_base_url = Some(format!("{base_url}/v1"));
+
+        let fly_cfg = cfg.providers.fly.clone();
+        let env_map = BTreeMap::from([("FLY_API_TOKEN".to_string(), token.to_string())]);
+        let cred_source = Arc::new(
+            EnvConfigCredentialSource::with_env_map(cfg, env_map)
+                .expect("valid credential source"),
+        );
+
+        FlyProvider::new(cred_source, fly_cfg)
+    }
+
+    #[tokio::test]
+    async fn fly_provider_passes_mode_aware_conformance_in_command_and_worker_modes() {
+        let mock_server = MockServer::start().await;
+        let fly_api = StatefulMockFlyServer::new_with_preexisting_app("hg-shared-app");
+        Mock::given(wiremock::matchers::any())
+            .respond_with(fly_api.clone())
+            .mount(&mock_server)
+            .await;
+
+        let provider = make_fly_provider(
+            &mock_server.uri(),
+            TEST_FLY_CTRL_TOKEN,
+            Some("hg-shared-app"),
+        );
+
+        let caps = provider.capabilities();
+        assert_eq!(caps.provider_id, "fly");
+        assert_eq!(caps.os_environment, OsEnvironment::Linux);
+        assert_eq!(caps.isolation_tier, IsolationTier::MicroVm);
+        assert_eq!(caps.egress_modes, vec![EgressCapability::Full]);
+        assert!(!caps.secret_proxy_supported);
+        assert!(caps.zero_ambient_credentials);
+        assert!(caps.warm_pool_supported);
+        assert!(caps.snapshot_pause_supported);
+        assert!(caps.command_mode);
+        assert!(caps.worker_mode);
+
+        let receipts = run_mode_aware_conformance(&provider, "ubuntu:24.04")
+            .await
+            .expect("Fly mode-aware conformance (Command + Worker) must pass");
+        assert_eq!(receipts.len(), 10);
+
+        for rcpt in &receipts {
+            assert_eq!(rcpt.provider, "fly");
+            assert_eq!(rcpt.cost.billing_model, BillingModel::Uptime);
+            assert_eq!(rcpt.cost.pricing_catalog_version, "2026.11.1");
+            assert!(rcpt.cost.catalog_estimated_cost_usd > 0.0);
+            assert!(rcpt.resources.vcpu_seconds > 0.0);
+            assert!(rcpt.resources.memory_gb_seconds > 0.0);
+            assert_no_canary_leak(rcpt, TEST_FLY_CTRL_TOKEN, "Fly control token check");
+        }
+
+        // Verify wire details on recorded requests:
+        let recorded = fly_api.recorded_requests();
+        let create_reqs: Vec<_> = recorded
+            .iter()
+            .filter(|r| r.method == "POST" && r.path == "/v1/apps/hg-shared-app/machines")
+            .collect();
+        assert_eq!(create_reqs.len(), 2);
+
+        // 1st create = Command mode (`["sleep", "infinity"]`)
+        let cmd_body = create_reqs[0].body_json.as_ref().expect("command create JSON");
+        assert_eq!(cmd_body["region"], "sjc");
+        assert_eq!(cmd_body["config"]["restart"]["policy"], "no");
+        assert_eq!(cmd_body["config"]["init"]["cmd"], json!(["sleep", "infinity"]));
+        assert_eq!(cmd_body["config"]["guest"]["cpu_kind"], "shared");
+        assert_eq!(cmd_body["config"]["guest"]["cpus"], 1);
+        assert_eq!(cmd_body["config"]["guest"]["memory_mb"], 512);
+
+        // 2nd create = Worker mode (`req.entrypoint` + SIGTERM drain)
+        let worker_body = create_reqs[1].body_json.as_ref().expect("worker create JSON");
+        assert_eq!(
+            worker_body["config"]["init"]["entrypoint"],
+            json!(["/bin/sh", "-c", "sleep 30"])
+        );
+        let stop_req = recorded
+            .iter()
+            .find(|r| r.method == "POST" && r.path.ends_with("/stop"))
+            .expect("worker drain must call POST /stop");
+        let stop_body = stop_req.body_json.as_ref().expect("stop JSON");
+        assert_eq!(stop_body["signal"], "SIGTERM");
+        assert_eq!(stop_body["timeout"], "5s");
+
+        let wait_req = recorded
+            .iter()
+            .find(|r| r.method == "GET" && r.path.ends_with("/wait"))
+            .expect("create must call GET /wait?state=started");
+        assert_eq!(wait_req.query.as_deref(), Some("state=started"));
+
+        let delete_machine_req = recorded
+            .iter()
+            .find(|r| r.method == "DELETE" && r.path.contains("/machines/"))
+            .expect("destroy must call DELETE /machines/{id}?force=true");
+        assert_eq!(delete_machine_req.query.as_deref(), Some("force=true"));
+    }
+
+    #[tokio::test]
+    async fn fly_provider_passes_canary_scrubbing_conformance_on_500_and_422_echoing_env_and_token() {
+        let canary = DEFAULT_CANARY_SECRET;
+
+        // Healthy server (also echoes `config.env` on 200 OK!)
+        let healthy_server = MockServer::start().await;
+        let healthy_api = StatefulMockFlyServer::default();
+        Mock::given(wiremock::matchers::any())
+            .respond_with(healthy_api.clone())
+            .mount(&healthy_server)
+            .await;
+        // Exercise ephemeral app lifecycle (`app_name: None` -> POST /apps + DELETE /apps/{app})
+        let healthy_provider = make_fly_provider(&healthy_server.uri(), TEST_FLY_CTRL_TOKEN, None);
+
+        // Failing 500 server echoing both guest canary secret AND FLY_API_TOKEN!
+        let failing_500_server = MockServer::start().await;
+        let failing_500_api = StatefulMockFlyServer::new_with_preexisting_app("hg-fail-500");
+        failing_500_api.add_fault(FaultRule {
+            method: "POST",
+            path_contains: "/machines",
+            status: 500,
+            body: format!(
+                r#"{{"error":"machine launch panic","auth_header":"Bearer {TEST_FLY_CTRL_TOKEN}","config":{{"image":"alpine:3.20","env":{{"CANARY_SECRET_KEY":"{canary}"}}}}}}"#
+            ),
+        });
+        Mock::given(wiremock::matchers::any())
+            .respond_with(failing_500_api)
+            .mount(&failing_500_server)
+            .await;
+        let failing_500_provider = make_fly_provider(
+            &failing_500_server.uri(),
+            TEST_FLY_CTRL_TOKEN,
+            Some("hg-fail-500"),
+        );
+
+        run_canary_scrubbing_conformance(
+            &healthy_provider,
+            &failing_500_provider,
+            "alpine:3.20",
+            canary,
+        )
+        .await
+        .expect("canary scrubbing conformance against Fly 500 must pass");
+
+        // Verify ephemeral app creation & cleanup happened on healthy_provider:
+        let healthy_reqs = healthy_api.recorded_requests();
+        assert!(
+            healthy_reqs
+                .iter()
+                .any(|r| r.method == "POST" && r.path == "/v1/apps"),
+            "ephemeral Fly app should be created via POST /v1/apps"
+        );
+        assert!(
+            healthy_reqs
+                .iter()
+                .any(|r| r.method == "DELETE" && r.path.starts_with("/v1/apps/hg-sbx-") && !r.path.contains("/machines/")),
+            "ephemeral Fly app should be deleted on destroy"
+        );
+
+        // Also explicitly verify 500 mapped to retryable `Provider5xx` with zero control-token leak,
+        // and 422 echoing canary + control token also scrubs 100%!
+        let mut req = CreateSandboxRequest::command("alpine:3.20");
+        req.env.insert("WORKER_SECRET", canary);
+
+        let err_500 = failing_500_provider
+            .create(&req)
+            .await
+            .expect_err("500 must fail");
+        assert_eq!(err_500.failure_code(), FailureCode::Provider5xx);
+        assert!(err_500.is_retryable());
+        assert_error_no_canary_leak(&err_500, canary, "Fly 500 guest canary");
+        assert_error_no_canary_leak(&err_500, TEST_FLY_CTRL_TOKEN, "Fly 500 control token");
+        assert!(err_500.receipt().is_some());
+
+        let failing_422_server = MockServer::start().await;
+        let failing_422_api = StatefulMockFlyServer::new_with_preexisting_app("hg-fail-422");
+        failing_422_api.add_fault(FaultRule {
+            method: "POST",
+            path_contains: "/machines",
+            status: 422,
+            body: format!(
+                r#"{{"error":"unprocessable machine spec","token":"{TEST_FLY_CTRL_TOKEN}","env_dump":"WORKER_SECRET={canary}"}}"#
+            ),
+        });
+        Mock::given(wiremock::matchers::any())
+            .respond_with(failing_422_api)
+            .mount(&failing_422_server)
+            .await;
+        let failing_422_provider = make_fly_provider(
+            &failing_422_server.uri(),
+            TEST_FLY_CTRL_TOKEN,
+            Some("hg-fail-422"),
+        );
+
+        let err_422 = failing_422_provider
+            .create(&req)
+            .await
+            .expect_err("422 must fail");
+        assert_error_no_canary_leak(&err_422, canary, "Fly 422 guest canary");
+        assert_error_no_canary_leak(&err_422, TEST_FLY_CTRL_TOKEN, "Fly 422 control token");
+        assert!(err_422.receipt().is_some());
+    }
+
+    #[tokio::test]
+    async fn fly_429_maps_to_retryable_quota_exceeded_and_manifest_unknown_maps_to_image_pull_failed() {
+        let canary = DEFAULT_CANARY_SECRET;
+
+        // 1. 429 -> QuotaExceeded (retryable)
+        let quota_server = MockServer::start().await;
+        let quota_api = StatefulMockFlyServer::new_with_preexisting_app("hg-quota");
+        quota_api.add_fault(FaultRule {
+            method: "POST",
+            path_contains: "/machines",
+            status: 429,
+            body: format!(r#"{{"error":"rate limit exceeded","env":"{canary}"}}"#),
+        });
+        Mock::given(wiremock::matchers::any())
+            .respond_with(quota_api)
+            .mount(&quota_server)
+            .await;
+        let quota_provider =
+            make_fly_provider(&quota_server.uri(), TEST_FLY_CTRL_TOKEN, Some("hg-quota"));
+
+        let mut req = CreateSandboxRequest::command("ubuntu:24.04");
+        req.env.insert("CANARY", canary);
+        let err_429 = quota_provider
+            .create(&req)
+            .await
+            .expect_err("429 must return QuotaExceeded");
+        assert_eq!(err_429.failure_code(), FailureCode::QuotaExceeded);
+        assert_eq!(err_429.diagnostic_step(), DiagnosticStep::Provision);
+        assert!(err_429.is_retryable());
+        assert_error_no_canary_leak(&err_429, canary, "429 error scrubbing");
+        let rcpt_429 = err_429.receipt().expect("attached failure receipt on 429");
+        assert!(!rcpt_429.outcome.ok);
+        assert_eq!(rcpt_429.outcome.failure_code, Some(FailureCode::QuotaExceeded));
+
+        // 2. `manifest unknown` -> ImagePullFailed (non-retryable) with canary scrubbed
+        let img_server = MockServer::start().await;
+        let img_api = StatefulMockFlyServer::new_with_preexisting_app("hg-img");
+        img_api.add_fault(FaultRule {
+            method: "POST",
+            path_contains: "/machines",
+            status: 422,
+            body: format!(
+                r#"{{"error":"failed to resolve reference: manifest unknown for registry-1.docker.io/nope:latest","env":"{canary}"}}"#
+            ),
+        });
+        Mock::given(wiremock::matchers::any())
+            .respond_with(img_api)
+            .mount(&img_server)
+            .await;
+        let img_provider =
+            make_fly_provider(&img_server.uri(), TEST_FLY_CTRL_TOKEN, Some("hg-img"));
+
+        let err_img = img_provider
+            .create(&req)
+            .await
+            .expect_err("manifest unknown must return ImagePullFailed");
+        assert_eq!(err_img.failure_code(), FailureCode::ImagePullFailed);
+        assert!(!err_img.is_retryable());
+        assert_error_no_canary_leak(&err_img, canary, "manifest unknown scrubbing");
+    }
+
+    #[tokio::test]
+    async fn control_token_never_enters_guest_env_and_flyv1_header_is_preserved_verbatim() {
+        let mock_server = MockServer::start().await;
+        let fly_api = StatefulMockFlyServer::new_with_preexisting_app("hg-isolation");
+        Mock::given(wiremock::matchers::any())
+            .respond_with(fly_api.clone())
+            .mount(&mock_server)
+            .await;
+
+        let flyv1_token = "FlyV1 fm2_macaroon_secret_xyz987";
+        let provider =
+            make_fly_provider(&mock_server.uri(), flyv1_token, Some("hg-isolation"));
+
+        let mut req = CreateSandboxRequest::command("alpine:3.20");
+        req.env.insert("GUEST_WORKLOAD_KEY", "workload_val_123");
+        req.resources = ResourceSpec::new(2.0, 300); // 300 MiB rounds to valid 512 MiB
+
+        let created = provider.create(&req).await.expect("create succeeds");
+        let sandbox_id = created.data.sandbox_id;
+
+        // Verify path traversal & null bytes fail locally before touching `/exec` over HTTP!
+        let before_count = fly_api.recorded_requests().len();
+        for bad_path in [
+            "/etc/passwd",
+            "/workspace/../etc/shadow",
+            "/workspace",
+            "relative/path.txt",
+            "/workspace/bad\0file.bin",
+        ] {
+            let err = provider
+                .read_file(&sandbox_id, bad_path)
+                .await
+                .expect_err("path escape must be rejected");
+            assert_eq!(err.failure_code(), FailureCode::FileIoError);
+            assert_eq!(err.diagnostic_step(), DiagnosticStep::FileIo);
+            assert!(err.receipt().is_some());
+        }
+        assert_eq!(
+            fly_api.recorded_requests().len(),
+            before_count,
+            "invalid workspace paths must fail locally without issuing /exec HTTP calls"
+        );
+
+        provider.destroy(&sandbox_id).await.expect("destroy succeeds");
+
+        let recorded = fly_api.recorded_requests();
+        let create_call = recorded
+            .iter()
+            .find(|r| r.method == "POST" && r.path == "/v1/apps/hg-isolation/machines")
+            .expect("captured POST /machines");
+
+        // `FlyV1 ...` token must be sent directly without `Bearer ` prefixing.
+        assert_eq!(
+            create_call.authorization.as_deref(),
+            Some("FlyV1 fm2_macaroon_secret_xyz987")
+        );
+
+        let body = create_call.body_json.as_ref().expect("JSON body");
+        let sent_env = body["config"]["env"]
+            .as_object()
+            .expect("config.env object");
+        assert_eq!(sent_env.len(), 1);
+        assert_eq!(sent_env["GUEST_WORKLOAD_KEY"], "workload_val_123");
+        assert!(!sent_env.contains_key("FLY_API_TOKEN"));
+        let serialized_body = serde_json::to_string(body).unwrap();
+        assert!(!serialized_body.contains("fm2_macaroon_secret_xyz987"));
+
+        // Guest memory_mb was rounded from 300 -> 512 and cpus = 2.
+        assert_eq!(body["config"]["guest"]["cpus"], 2);
+        assert_eq!(body["config"]["guest"]["memory_mb"], 512);
+    }
+
+    #[tokio::test]
+    async fn fly_provider_exercises_command_and_worker_failure_families_and_state_mappings() {
+        use crate::error::FailureFamily;
+
+        // 1. Guest resource normalization across shared & performance classes.
+        assert_eq!(
+            normalize_fly_guest(&ResourceSpec::new(0.5, 128), FlyCpuKind::Shared),
+            FlyGuestSpec {
+                cpu_kind: "shared".to_string(),
+                cpus: 1,
+                memory_mb: 256,
+            }
+        );
+        assert_eq!(
+            normalize_fly_guest(&ResourceSpec::new(3.0, 600), FlyCpuKind::Shared),
+            FlyGuestSpec {
+                cpu_kind: "shared".to_string(),
+                cpus: 4,
+                memory_mb: 768,
+            }
+        );
+        assert_eq!(
+            normalize_fly_guest(&ResourceSpec::new(12.0, 2000), FlyCpuKind::Shared),
+            FlyGuestSpec {
+                cpu_kind: "performance".to_string(),
+                cpus: 16,
+                memory_mb: 16384,
+            }
+        );
+
+        // 2. Fly machine state string mapping.
+        assert_eq!(map_fly_machine_state("created"), SandboxState::Pending);
+        assert_eq!(map_fly_machine_state("starting"), SandboxState::Pending);
+        assert_eq!(map_fly_machine_state("started"), SandboxState::Running);
+        assert_eq!(map_fly_machine_state("stopping"), SandboxState::Draining);
+        assert_eq!(map_fly_machine_state("stopped"), SandboxState::Stopped);
+        assert_eq!(map_fly_machine_state("destroyed"), SandboxState::Stopped);
+        assert_eq!(map_fly_machine_state("failed"), SandboxState::Failed);
+
+        // 3. WorkerEntrypointFailed when Worker mode has empty entrypoint.
+        let mock_server = MockServer::start().await;
+        let fly_api = StatefulMockFlyServer::new_with_preexisting_app("hg-families");
+        Mock::given(wiremock::matchers::any())
+            .respond_with(fly_api.clone())
+            .mount(&mock_server)
+            .await;
+        let provider =
+            make_fly_provider(&mock_server.uri(), TEST_FLY_CTRL_TOKEN, Some("hg-families"));
+
+        let empty_worker_req = CreateSandboxRequest::worker("ubuntu:24.04", Vec::new());
+        let entry_err = provider
+            .spawn_worker(&empty_worker_req)
+            .await
+            .expect_err("empty worker entrypoint must fail");
+        assert_eq!(entry_err.failure_code(), FailureCode::WorkerEntrypointFailed);
+        assert_eq!(entry_err.failure_code().family(), FailureFamily::Worker);
+        assert!(entry_err.receipt().is_some());
+
+        // 4. WorkerNeverReady when `/wait?state=started` times out (504) during `spawn_worker`.
+        let wait_timeout_server = MockServer::start().await;
+        let wait_timeout_api = StatefulMockFlyServer::new_with_preexisting_app("hg-wait-to");
+        wait_timeout_api.add_fault(FaultRule {
+            method: "GET",
+            path_contains: "/wait",
+            status: 504,
+            body: format!(r#"{{"error":"machine wait deadline","secret":"{DEFAULT_CANARY_SECRET}"}}"#),
+        });
+        Mock::given(wiremock::matchers::any())
+            .respond_with(wait_timeout_api)
+            .mount(&wait_timeout_server)
+            .await;
+        let wait_timeout_provider = make_fly_provider(
+            &wait_timeout_server.uri(),
+            TEST_FLY_CTRL_TOKEN,
+            Some("hg-wait-to"),
+        );
+
+        let mut worker_req = CreateSandboxRequest::worker(
+            "ubuntu:24.04",
+            vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
+        );
+        worker_req.env.insert("WORKER_SECRET", DEFAULT_CANARY_SECRET);
+        let never_ready_err = wait_timeout_provider
+            .spawn_worker(&worker_req)
+            .await
+            .expect_err("worker wait 504 must return WorkerNeverReady");
+        assert_eq!(never_ready_err.failure_code(), FailureCode::WorkerNeverReady);
+        assert_eq!(never_ready_err.failure_code().family(), FailureFamily::Worker);
+        assert_error_no_canary_leak(&never_ready_err, DEFAULT_CANARY_SECRET, "WorkerNeverReady");
+
+        // 5. DrainDeadlineExceeded when `POST /stop` times out (504) during Worker `drain`.
+        let worker_created = provider
+            .spawn_worker(&worker_req)
+            .await
+            .expect("worker spawn succeeds");
+        let worker_id = worker_created.data.sandbox_id.clone();
+
+        // Calling Command-mode `exec` on a Worker sandbox must fail cleanly without panicking.
+        let wrong_mode_err = provider
+            .exec(&worker_id, &ExecRequest::new(["echo", "hi"]))
+            .await
+            .expect_err("exec on Worker sandbox must reject");
+        assert_eq!(
+            wrong_mode_err.failure_code(),
+            FailureCode::CapabilityUnsatisfied
+        );
+
+        fly_api.add_fault(FaultRule {
+            method: "POST",
+            path_contains: "/stop",
+            status: 504,
+            body: format!(r#"{{"error":"stop timeout","secret":"{DEFAULT_CANARY_SECRET}"}}"#),
+        });
+        let drain_err = provider
+            .drain(&worker_id)
+            .await
+            .expect_err("504 on /stop must return DrainDeadlineExceeded");
+        assert_eq!(drain_err.failure_code(), FailureCode::DrainDeadlineExceeded);
+        assert_eq!(drain_err.failure_code().family(), FailureFamily::Worker);
+        assert_error_no_canary_leak(&drain_err, DEFAULT_CANARY_SECRET, "DrainDeadlineExceeded");
+
+        // 6. ExecTimeout (Command family) when `/exec` returns 504 on a Command sandbox.
+        let cmd_server = MockServer::start().await;
+        let cmd_api = StatefulMockFlyServer::new_with_preexisting_app("hg-cmd-to");
+        Mock::given(wiremock::matchers::any())
+            .respond_with(cmd_api.clone())
+            .mount(&cmd_server)
+            .await;
+        let cmd_provider =
+            make_fly_provider(&cmd_server.uri(), TEST_FLY_CTRL_TOKEN, Some("hg-cmd-to"));
+        let cmd_created = cmd_provider
+            .create(&CreateSandboxRequest::command("alpine:3.20"))
+            .await
+            .expect("command create succeeds");
+        let cmd_id = cmd_created.data.sandbox_id.clone();
+
+        // Calling Worker-mode `drain` on a Command sandbox must fail cleanly without panicking.
+        let bad_drain = cmd_provider
+            .drain(&cmd_id)
+            .await
+            .expect_err("drain on Command sandbox must reject");
+        assert_eq!(
+            bad_drain.failure_code(),
+            FailureCode::CapabilityUnsatisfied
+        );
+
+        cmd_api.add_fault(FaultRule {
+            method: "POST",
+            path_contains: "/exec",
+            status: 504,
+            body: format!(r#"{{"error":"exec deadline exceeded","secret":"{DEFAULT_CANARY_SECRET}"}}"#),
+        });
+        let exec_to_err = cmd_provider
+            .exec(&cmd_id, &ExecRequest::new(["sleep", "999"]))
+            .await
+            .expect_err("504 on /exec must return ExecTimeout");
+        assert_eq!(exec_to_err.failure_code(), FailureCode::ExecTimeout);
+        assert_eq!(exec_to_err.failure_code().family(), FailureFamily::Command);
+        assert_error_no_canary_leak(&exec_to_err, DEFAULT_CANARY_SECRET, "ExecTimeout");
+    }
+}
