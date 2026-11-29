@@ -1,0 +1,71 @@
+//! Receipt ledger statistics query command (`hourglass stats`).
+//!
+//! Queries [`LocalLedgerSink::summarize_by_provider`] and renders using the exact same
+//! [`crate::format::format_benchmark_summaries`] Markdown/JSON formatter as `hourglass bench`.
+
+use std::path::Path;
+
+use clap::Args;
+use hourglass_core::telemetry::{LocalLedgerSink, ReceiptFilter};
+use hourglass_core::{HourglassConfig, HourglassError, PricingCatalog, WorkloadMode};
+
+use crate::format::{CliWorkloadMode, TableOutputFormat, format_benchmark_summaries};
+
+/// Arguments for `hourglass stats`.
+#[derive(Debug, Clone, Args, Default, PartialEq, Eq)]
+pub struct StatsCommandArgs {
+    /// Optional SQLite ledger path override (defaults to `[telemetry].ledger_path` in `hourglass.toml`).
+    #[arg(long, value_name = "PATH")]
+    pub ledger: Option<String>,
+
+    /// Optional provider ID filter (`docker`, `fly`, `e2b`, `cloudflare`).
+    #[arg(long, value_name = "ID")]
+    pub provider: Option<String>,
+
+    /// Optional workload mode filter (`command` or `worker`).
+    #[arg(long, value_enum)]
+    pub mode: Option<CliWorkloadMode>,
+
+    /// Output format (`markdown` table or `json`).
+    #[arg(long, value_enum, default_value_t = TableOutputFormat::Markdown)]
+    pub format: TableOutputFormat,
+}
+
+/// Runs `hourglass stats` against the configured or overridden SQLite [`LocalLedgerSink`].
+pub fn run_stats(
+    args: &StatsCommandArgs,
+    config: &HourglassConfig,
+    catalog: &PricingCatalog,
+) -> Result<String, HourglassError> {
+    config.validate()?;
+    let ledger_path = args
+        .ledger
+        .as_deref()
+        .map(Path::new)
+        .unwrap_or(config.telemetry.ledger_path.as_path());
+    let ledger = LocalLedgerSink::open(ledger_path)?;
+    run_stats_from_ledger(args, &ledger, catalog)
+}
+
+/// Queries `ledger.summarize_by_provider(&filter)` and renders via [`format_benchmark_summaries`].
+pub fn run_stats_from_ledger(
+    args: &StatsCommandArgs,
+    ledger: &LocalLedgerSink,
+    catalog: &PricingCatalog,
+) -> Result<String, HourglassError> {
+    let mut filter = ReceiptFilter::new();
+    if let Some(provider_id) = args
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        filter = filter.with_provider(provider_id);
+    }
+    if let Some(mode) = args.mode {
+        filter = filter.with_mode(WorkloadMode::from(mode));
+    }
+
+    let summaries = ledger.summarize_by_provider(&filter)?;
+    format_benchmark_summaries(&summaries, catalog, args.format)
+}

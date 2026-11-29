@@ -1,0 +1,242 @@
+//! Deterministic catalog cost calculator (`providers.toml`) and dual-cost drift helpers.
+//!
+//! Supports all three v0.1.0 [`BillingModel`] regimes:
+//! - [`BillingModel::Local`]: always `$0.0` (e.g. local Docker Engine).
+//! - [`BillingModel::Uptime`]: `vcpu_seconds * vcpu_per_second_usd + memory_gb_seconds * memory_gb_per_second_usd + disk_gb_seconds * disk_gb_per_second_usd + base_invocation_usd`, honoring optional minimum billing floors.
+//! - [`BillingModel::ActiveCpu`]: active CPU time derived from `exec_ms` (or `active_duration_ms` / metered `vcpu_seconds`) multiplied by the active vCPU rate, plus memory and disk residency cost and `base_invocation_usd`.
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::{PricingCatalog, ProviderRateCard};
+use crate::error::{ConfigErrorKind, FailureCode, HourglassError};
+use crate::types::{BillingModel, Receipt, ReceiptCost, ReceiptResources, ReceiptTimings};
+
+/// Optional minimum billing floor applied during catalog cost estimation for providers
+/// that enforce minimum billable duration or per-operation minimum charges.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct CostFloor {
+    /// Minimum billable duration in seconds (applied to `Uptime` and residency calculations).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_billable_seconds: Option<f64>,
+    /// Minimum total estimated charge in USD per operation/sandbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_cost_usd: Option<f64>,
+}
+
+impl CostFloor {
+    /// Validates that configured floor bounds are finite and non-negative.
+    pub fn validate(&self) -> Result<(), HourglassError> {
+        if let Some(secs) = self.min_billable_seconds {
+            if !secs.is_finite() || secs < 0.0 {
+                return Err(HourglassError::telemetry(FailureCode::InternalError));
+            }
+        }
+        if let Some(min_usd) = self.min_cost_usd {
+            if !min_usd.is_finite() || min_usd < 0.0 {
+                return Err(HourglassError::telemetry(FailureCode::InternalError));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Paired comparison between `provider_reported_cost_usd` and `catalog_estimated_cost_usd`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CostDrift {
+    pub catalog_estimated_cost_usd: f64,
+    pub provider_reported_cost_usd: f64,
+    /// Signed drift: `provider_reported_cost_usd - catalog_estimated_cost_usd`.
+    /// Positive means provider billed higher than catalog estimate; negative means lower.
+    pub drift_usd: f64,
+    /// Relative drift (`drift_usd / catalog_estimated_cost_usd`) when `catalog_estimated_cost_usd > 0.0`.
+    pub drift_ratio: Option<f64>,
+}
+
+/// Computes cost drift (`provider_reported_cost_usd - catalog_estimated_cost_usd`) when
+/// `provider_reported_cost_usd` is populated on `cost`.
+pub fn compute_cost_drift(cost: &ReceiptCost) -> Option<CostDrift> {
+    let reported = cost.provider_reported_cost_usd?;
+    if !reported.is_finite() || !cost.catalog_estimated_cost_usd.is_finite() {
+        return None;
+    }
+    let catalog = cost.catalog_estimated_cost_usd;
+    let drift_usd = reported - catalog;
+    let drift_ratio = if catalog > 0.0 {
+        Some(drift_usd / catalog)
+    } else {
+        None
+    };
+    Some(CostDrift {
+        catalog_estimated_cost_usd: catalog,
+        provider_reported_cost_usd: reported,
+        drift_usd,
+        drift_ratio,
+    })
+}
+
+/// Convenience helper returning `provider_reported_cost_usd - catalog_estimated_cost_usd`
+/// for a [`Receipt`] when both fields are populated.
+pub fn receipt_cost_drift_usd(receipt: &Receipt) -> Option<f64> {
+    compute_cost_drift(&receipt.cost).map(|d| d.drift_usd)
+}
+
+fn total_stage_duration_secs(timings: &ReceiptTimings) -> Option<f64> {
+    if let Some(active_ms) = timings.active_duration_ms {
+        return Some((active_ms as f64) / 1000.0);
+    }
+    let mut sum_ms = 0_u64;
+    let mut any = false;
+    for stage in [
+        timings.provision_ms,
+        timings.exec_ms,
+        timings.file_io_ms,
+        timings.drain_ms,
+        timings.teardown_ms,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        sum_ms = sum_ms.saturating_add(stage);
+        any = true;
+    }
+    any.then_some((sum_ms as f64) / 1000.0)
+}
+
+/// Computes `catalog_estimated_cost_usd` for a [`ProviderRateCard`], [`ReceiptResources`], and
+/// [`ReceiptTimings`], optionally enforcing a [`CostFloor`].
+pub fn estimate_cost_usd(
+    card: &ProviderRateCard,
+    resources: &ReceiptResources,
+    timings: &ReceiptTimings,
+    floor: Option<&CostFloor>,
+) -> Result<f64, HourglassError> {
+    if let Some(f) = floor {
+        f.validate()?;
+    }
+
+    let rates = [
+        card.vcpu_per_second_usd,
+        card.memory_gb_per_second_usd,
+        card.disk_gb_per_second_usd,
+        card.base_invocation_usd,
+    ];
+    if rates.iter().any(|r| !r.is_finite() || *r < 0.0) {
+        return Err(HourglassError::telemetry(FailureCode::InternalError));
+    }
+    if !resources.vcpu.is_finite()
+        || resources.vcpu < 0.0
+        || !resources.vcpu_seconds.is_finite()
+        || resources.vcpu_seconds < 0.0
+        || !resources.memory_gb_seconds.is_finite()
+        || resources.memory_gb_seconds < 0.0
+        || resources
+            .disk_gb_seconds
+            .is_some_and(|d| !d.is_finite() || d < 0.0)
+    {
+        return Err(HourglassError::telemetry(FailureCode::InternalError));
+    }
+
+    let min_secs = floor.and_then(|f| f.min_billable_seconds).unwrap_or(0.0);
+
+    let raw_cost = match card.billing_model {
+        BillingModel::Local => return Ok(0.0),
+        BillingModel::Uptime => {
+            let observed_secs = total_stage_duration_secs(timings).unwrap_or(0.0);
+            let mut vcpu_secs = if resources.vcpu_seconds > 0.0 {
+                resources.vcpu_seconds
+            } else {
+                observed_secs * resources.vcpu
+            };
+            let memory_gb = (resources.memory_mb as f64) / 1024.0;
+            let mut mem_gb_secs = if resources.memory_gb_seconds > 0.0 {
+                resources.memory_gb_seconds
+            } else {
+                observed_secs * memory_gb
+            };
+            let disk_gb_secs = resources.disk_gb_seconds.unwrap_or(0.0);
+
+            if min_secs > 0.0 {
+                vcpu_secs = vcpu_secs.max(min_secs * resources.vcpu);
+                mem_gb_secs = mem_gb_secs.max(min_secs * memory_gb);
+            }
+
+            card.base_invocation_usd
+                + (vcpu_secs * card.vcpu_per_second_usd)
+                + (mem_gb_secs * card.memory_gb_per_second_usd)
+                + (disk_gb_secs * card.disk_gb_per_second_usd)
+        }
+        BillingModel::ActiveCpu => {
+            // Active CPU billing (e.g. Cloudflare Containers):
+            // CPU charges strictly follow active execution (`exec_ms` when present, falling back to
+            // metered `vcpu_seconds` or `active_duration_ms` for worker lifecycles), while memory
+            // and disk follow container residency.
+            let active_cpu_secs = if let Some(exec_ms) = timings.exec_ms {
+                ((exec_ms as f64) / 1000.0) * resources.vcpu
+            } else if resources.vcpu_seconds > 0.0 {
+                resources.vcpu_seconds
+            } else if let Some(active_ms) = timings.active_duration_ms {
+                ((active_ms as f64) / 1000.0) * resources.vcpu
+            } else {
+                0.0
+            };
+
+            let residency_secs = total_stage_duration_secs(timings)
+                .unwrap_or(0.0)
+                .max(min_secs);
+            let memory_gb = (resources.memory_mb as f64) / 1024.0;
+            let mem_gb_secs = if resources.memory_gb_seconds > 0.0 {
+                resources.memory_gb_seconds.max(min_secs * memory_gb)
+            } else {
+                residency_secs * memory_gb
+            };
+            let disk_gb_secs = resources.disk_gb_seconds.unwrap_or(0.0);
+
+            card.base_invocation_usd
+                + (active_cpu_secs * card.vcpu_per_second_usd)
+                + (mem_gb_secs * card.memory_gb_per_second_usd)
+                + (disk_gb_secs * card.disk_gb_per_second_usd)
+        }
+    };
+
+    let floored = match floor.and_then(|f| f.min_cost_usd) {
+        Some(min_usd) => raw_cost.max(min_usd),
+        None => raw_cost,
+    };
+
+    if floored == 0.0 {
+        Ok(0.0)
+    } else {
+        Ok(floored)
+    }
+}
+
+/// Builds a catalog-estimated [`ReceiptCost`] for `receipt` from `catalog`, preserving any
+/// existing `provider_reported_cost_usd` without overwriting it.
+pub fn estimate_receipt_cost(
+    receipt: &Receipt,
+    catalog: &PricingCatalog,
+) -> Result<ReceiptCost, HourglassError> {
+    estimate_receipt_cost_with_floor(receipt, catalog, None)
+}
+
+/// Builds a catalog-estimated [`ReceiptCost`] for `receipt` from `catalog` with an optional
+/// [`CostFloor`], preserving `provider_reported_cost_usd`.
+pub fn estimate_receipt_cost_with_floor(
+    receipt: &Receipt,
+    catalog: &PricingCatalog,
+    floor: Option<&CostFloor>,
+) -> Result<ReceiptCost, HourglassError> {
+    let card = catalog.providers.get(&receipt.provider).ok_or_else(|| {
+        HourglassError::config(ConfigErrorKind::UnknownProvider {
+            provider_id: receipt.provider.clone(),
+        })
+    })?;
+
+    let estimated = estimate_cost_usd(card, &receipt.resources, &receipt.timings, floor)?;
+    Ok(ReceiptCost {
+        billing_model: card.billing_model,
+        pricing_catalog_version: catalog.pricing_catalog_version.clone(),
+        catalog_estimated_cost_usd: estimated,
+        provider_reported_cost_usd: receipt.cost.provider_reported_cost_usd,
+    })
+}
