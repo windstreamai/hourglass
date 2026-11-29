@@ -1,4 +1,6 @@
-# hourglass
+<img width="1680" height="561" alt="hourglass" src="https://github.com/user-attachments/assets/60db33d8-9e38-4109-9190-f9b6080c3b20" />
+
+# Hourglass
 
 **OpenRouter for Sandboxes** — an open-source capability-gated Rust router, CLI, HTTP/SSE gateway, and MCP tool server for AI agent sandbox execution.
 
