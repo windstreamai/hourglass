@@ -1,0 +1,1206 @@
+//! End-to-end integration tests for `hourglass-server` (`GatewayService`, Axum HTTP/SSE, auth,
+//! BYOK rejection, canary scrubbing, and OpenAPI 3.1.0 byte-for-byte & schema parity).
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use futures::future::BoxFuture;
+use futures::stream::{self, StreamExt};
+use hourglass_core::adapters::cloudflare::ExecEventStream;
+use hourglass_core::conformance::{
+    DEFAULT_CANARY_SECRET, FakeFailureInjection, FakeSandboxProvider, assert_no_canary_leak,
+};
+use hourglass_core::telemetry::{LocalLedgerSink, ReceiptFilter};
+use hourglass_core::{
+    BillingModel, CapabilityDescriptor, DiagnosticStep, EgressCapability, ExecOutput, ExecRequest,
+    ExecStreamEvent, FailureCode, HourglassConfig, HourglassError, IsolationTier,
+    MeasurementVantage, OsEnvironment, OutcomeEnvelope, PricingCatalog, Receipt, SandboxHandle,
+    SandboxOperation, SandboxProvider, SandboxState, SandboxStatus, TelemetrySinkKind,
+    WorkloadMode,
+};
+use hourglass_server::{
+    ApiErrorResponse, CreateSandboxApiRequest, DestroyAck, ExecStreamChunkPayload,
+    ExecStreamExitPayload, FileReadApiResponse, FileWriteAck, GatewayAuthConfig, GatewayService,
+    HEADER_HOURGLASS_PROVIDER_KEY, HEADER_PROVIDER_API_KEY, HealthResponse, ProvidersListResponse,
+    StatsResponse, StreamingExecBackend, build_openapi_document, openapi_json_string,
+    serve_listener,
+};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::sync::Notify;
+
+fn workspace_openapi_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../openapi.json")
+}
+
+async fn spawn_test_gateway(
+    service: Arc<GatewayService>,
+    auth: GatewayAuthConfig,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral TCP listener");
+    let addr = listener.local_addr().expect("listener local_addr");
+    let base_url = format!("http://{addr}");
+    let handle = tokio::spawn(async move {
+        let _ = serve_listener(listener, service, auth).await;
+    });
+    (base_url, handle)
+}
+
+fn make_test_service_with_providers(
+    providers: Vec<Arc<dyn SandboxProvider>>,
+) -> (Arc<GatewayService>, Arc<LocalLedgerSink>) {
+    let mut cfg = HourglassConfig::default();
+    if let Some(first) = providers.first() {
+        cfg.default_strategy = hourglass_core::RoutingStrategySpec::Explicit {
+            provider: first.provider_id().to_string(),
+        };
+    }
+    let catalog = PricingCatalog::builtin().expect("builtin pricing catalog");
+    let ledger = Arc::new(LocalLedgerSink::in_memory().expect("in-memory sqlite ledger"));
+    let service = GatewayService::with_ledger_and_providers(
+        cfg,
+        catalog,
+        providers,
+        Arc::clone(&ledger),
+    )
+    .expect("construct GatewayService");
+    (Arc::new(service), ledger)
+}
+
+/// Minimal recursive OpenAPI 3.1 / JSON Schema validator used to verify live HTTP responses
+/// against `#/components/schemas/*` definitions in `openapi.json`.
+fn assert_matches_openapi_schema(root_doc: &Value, schema: &Value, instance: &Value, ctx: &str) {
+    if let Some(ref_str) = schema.get("$ref").and_then(Value::as_str) {
+        let target_name = ref_str
+            .strip_prefix("#/components/schemas/")
+            .unwrap_or_else(|| panic!("unsupported $ref `{ref_str}` at {ctx}"));
+        let target = &root_doc["components"]["schemas"][target_name];
+        assert!(
+            !target.is_null(),
+            "missing OpenAPI component schema `{target_name}` referenced at {ctx}"
+        );
+        assert_matches_openapi_schema(root_doc, target, instance, &format!("{ctx}->{target_name}"));
+        return;
+    }
+
+    if let Some(one_of) = schema.get("oneOf").and_then(Value::as_array) {
+        let matched = one_of.iter().any(|candidate| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                assert_matches_openapi_schema(root_doc, candidate, instance, ctx);
+            }))
+            .is_ok()
+        });
+        assert!(
+            matched,
+            "value {instance} did not match any branch of oneOf at {ctx}"
+        );
+        return;
+    }
+
+    if let Some(type_val) = schema.get("type") {
+        let allowed_types: Vec<&str> = match type_val {
+            Value::String(s) => vec![s.as_str()],
+            Value::Array(arr) => arr.iter().filter_map(Value::as_str).collect(),
+            other => panic!("unexpected `type` definition {other} at {ctx}"),
+        };
+
+        let type_ok = allowed_types.iter().any(|t| match *t {
+            "null" => instance.is_null(),
+            "boolean" => instance.is_boolean(),
+            "string" => instance.is_string(),
+            "integer" => instance.is_i64() || instance.is_u64(),
+            "number" => instance.is_number(),
+            "array" => instance.is_array(),
+            "object" => instance.is_object(),
+            other => panic!("unknown OpenAPI type `{other}` at {ctx}"),
+        });
+        assert!(
+            type_ok,
+            "expected type {allowed_types:?} at {ctx}, got {instance}"
+        );
+    }
+
+    if instance.is_null() {
+        return;
+    }
+
+    if let Some(enum_vals) = schema.get("enum").and_then(Value::as_array) {
+        assert!(
+            enum_vals.contains(instance),
+            "value {instance} not in enum {enum_vals:?} at {ctx}"
+        );
+    }
+
+    if let Some(arr) = instance.as_array() {
+        if let Some(item_schema) = schema.get("items") {
+            for (idx, elem) in arr.iter().enumerate() {
+                assert_matches_openapi_schema(
+                    root_doc,
+                    item_schema,
+                    elem,
+                    &format!("{ctx}[{idx}]"),
+                );
+            }
+        }
+    }
+
+    if let Some(obj) = instance.as_object() {
+        if let Some(req_fields) = schema.get("required").and_then(Value::as_array) {
+            for req_key in req_fields.iter().filter_map(Value::as_str) {
+                assert!(
+                    obj.contains_key(req_key),
+                    "missing required field `{req_key}` at {ctx} in {instance}"
+                );
+            }
+        }
+
+        let props = schema.get("properties").and_then(Value::as_object);
+        let additional = schema.get("additionalProperties");
+
+        for (k, v) in obj {
+            if let Some(prop_schema) = props.and_then(|p| p.get(k)) {
+                assert_matches_openapi_schema(
+                    root_doc,
+                    prop_schema,
+                    v,
+                    &format!("{ctx}.{k}"),
+                );
+            } else if let Some(Value::Bool(false)) = additional {
+                panic!("unexpected additional property `{k}` at {ctx} in {instance}");
+            } else if let Some(add_schema @ Value::Object(_)) = additional {
+                assert_matches_openapi_schema(
+                    root_doc,
+                    add_schema,
+                    v,
+                    &format!("{ctx}.{k}"),
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn openapi_parity_and_live_schema_validation() {
+    let openapi_path = workspace_openapi_path();
+    let committed_raw = std::fs::read_to_string(&openapi_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", openapi_path.display()));
+
+    // 1. Committed root `/openapi.json` matches `openapi_json_string()` byte-for-byte.
+    let expected_raw = openapi_json_string();
+    assert_eq!(
+        committed_raw.as_bytes(),
+        expected_raw.as_bytes(),
+        "root openapi.json must match hourglass_server::openapi_json_string() byte-for-byte"
+    );
+
+    let parsed_doc: Value =
+        serde_json::from_str(&committed_raw).expect("committed openapi.json must be valid JSON");
+    assert_eq!(parsed_doc["openapi"], "3.1.0");
+    assert_eq!(parsed_doc, build_openapi_document());
+
+    // 2. Every required path and HTTP verb is documented.
+    let expected_paths: &[(&str, &[&str])] = &[
+        ("/health", &["get"]),
+        ("/openapi.json", &["get"]),
+        ("/v1/providers", &["get"]),
+        ("/v1/sandboxes", &["post"]),
+        ("/v1/sandboxes/{id}", &["get", "delete"]),
+        ("/v1/sandboxes/{id}/exec", &["post"]),
+        ("/v1/sandboxes/{id}/files", &["put", "get"]),
+        ("/v1/sandboxes/{id}/drain", &["post"]),
+        ("/v1/stats", &["get"]),
+    ];
+    for (path, methods) in expected_paths {
+        let path_item = &parsed_doc["paths"][*path];
+        assert!(
+            path_item.is_object(),
+            "missing path `{path}` in openapi.json"
+        );
+        for method in *methods {
+            assert!(
+                path_item[*method].is_object(),
+                "missing method `{method}` under `{path}` in openapi.json"
+            );
+        }
+    }
+    // Verify SSE streaming media type is documented on `/v1/sandboxes/{id}/exec`.
+    assert!(
+        parsed_doc["paths"]["/v1/sandboxes/{id}/exec"]["post"]["responses"]["200"]["content"]
+            ["text/event-stream"]
+            .is_object()
+    );
+
+    // 3. Boot live server and assert `GET /openapi.json` matches committed `openapi.json` byte-for-byte.
+    let docker_fake: Arc<dyn SandboxProvider> = Arc::new(FakeSandboxProvider::new("docker"));
+    let cf_fake: Arc<dyn SandboxProvider> = Arc::new(FakeSandboxProvider::with_capabilities(
+        CapabilityDescriptor {
+            provider_id: "cloudflare".to_string(),
+            os_environment: OsEnvironment::Linux,
+            isolation_tier: IsolationTier::MicroVm,
+            egress_modes: vec![EgressCapability::None, EgressCapability::Full],
+            secret_proxy_supported: true,
+            zero_ambient_credentials: true,
+            warm_pool_supported: true,
+            snapshot_pause_supported: false,
+            command_mode: true,
+            worker_mode: true,
+        },
+        BillingModel::ActiveCpu,
+    ));
+    let (service, _ledger) = make_test_service_with_providers(vec![docker_fake, cf_fake]);
+    let (base_url, server_task) =
+        spawn_test_gateway(service, GatewayAuthConfig::unauthenticated()).await;
+    let client = reqwest::Client::new();
+
+    let http_openapi_bytes = client
+        .get(format!("{base_url}/openapi.json"))
+        .send()
+        .await
+        .expect("GET /openapi.json")
+        .bytes()
+        .await
+        .expect("read /openapi.json bytes");
+    assert_eq!(
+        http_openapi_bytes.as_ref(),
+        committed_raw.as_bytes(),
+        "GET /openapi.json must match committed root openapi.json byte-for-byte"
+    );
+
+    // 4. Validate live serialized responses from `/health`, `/v1/providers`, `POST /v1/sandboxes`,
+    //    and `hourglass_core::Receipt` fields against OpenAPI component schemas!
+    let health_val: Value = client
+        .get(format!("{base_url}/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_matches_openapi_schema(
+        &parsed_doc,
+        &json!({ "$ref": "#/components/schemas/HealthResponse" }),
+        &health_val,
+        "GET /health",
+    );
+
+    let providers_resp = client
+        .get(format!("{base_url}/v1/providers"))
+        .send()
+        .await
+        .expect("GET /v1/providers");
+    assert_eq!(providers_resp.status(), 200);
+    let providers_val: Value = providers_resp.json().await.unwrap();
+    assert_matches_openapi_schema(
+        &parsed_doc,
+        &json!({ "$ref": "#/components/schemas/ProvidersListResponse" }),
+        &providers_val,
+        "GET /v1/providers",
+    );
+    let typed_providers: ProvidersListResponse =
+        serde_json::from_value(providers_val).expect("deserialize ProvidersListResponse");
+    assert_eq!(typed_providers.providers.len(), 2);
+    assert_eq!(typed_providers.pricing_catalog_version, "2026.11.1");
+
+    let create_resp = client
+        .post(format!("{base_url}/v1/sandboxes"))
+        .json(&json!({
+            "mode": "command",
+            "image": "alpine:3.20",
+            "strategy": { "type": "explicit", "provider": "cloudflare" }
+        }))
+        .send()
+        .await
+        .expect("POST /v1/sandboxes");
+    assert_eq!(create_resp.status(), 201);
+    let create_val: Value = create_resp.json().await.unwrap();
+    assert_matches_openapi_schema(
+        &parsed_doc,
+        &json!({ "$ref": "#/components/schemas/SandboxHandleEnvelope" }),
+        &create_val,
+        "POST /v1/sandboxes",
+    );
+
+    // Verify exact 1:1 field parity between `hourglass_core::Receipt` and `components.schemas.Receipt`.
+    let receipt_obj = create_val["receipt"]
+        .as_object()
+        .expect("receipt JSON object");
+    let schema_receipt_props = parsed_doc["components"]["schemas"]["Receipt"]["properties"]
+        .as_object()
+        .expect("OpenAPI Receipt.properties");
+    for key in receipt_obj.keys() {
+        assert!(
+            schema_receipt_props.contains_key(key),
+            "Receipt field `{key}` missing from OpenAPI Receipt schema"
+        );
+    }
+    for key in schema_receipt_props.keys() {
+        assert!(
+            receipt_obj.contains_key(key),
+            "OpenAPI Receipt schema property `{key}` missing from serialized hourglass_core::Receipt"
+        );
+    }
+
+    let stats_val: Value = client
+        .get(format!("{base_url}/v1/stats"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_matches_openapi_schema(
+        &parsed_doc,
+        &json!({ "$ref": "#/components/schemas/StatsResponse" }),
+        &stats_val,
+        "GET /v1/stats",
+    );
+
+    server_task.abort();
+}
+
+struct BarrierStreamingBackend {
+    release_second_chunk: Arc<Notify>,
+}
+
+impl StreamingExecBackend for BarrierStreamingBackend {
+    fn exec_stream<'a>(
+        &'a self,
+        _sandbox_id: &'a str,
+        _req: &'a ExecRequest,
+    ) -> BoxFuture<'a, Result<ExecEventStream, HourglassError>> {
+        let notify = Arc::clone(&self.release_second_chunk);
+        Box::pin(async move {
+            let stream = stream::unfold(0u8, move |step| {
+                let notify = Arc::clone(&notify);
+                async move {
+                    match step {
+                        0 => Some((
+                            Ok(ExecStreamEvent::Stdout {
+                                data: b"chunk-1-immediate\n".to_vec(),
+                            }),
+                            1,
+                        )),
+                        1 => {
+                            // Block chunk #2 until the HTTP client proves it received chunk #1!
+                            notify.notified().await;
+                            Some((
+                                Ok(ExecStreamEvent::Stderr {
+                                    data: b"chunk-2-after-barrier\n".to_vec(),
+                                }),
+                                2,
+                            ))
+                        }
+                        2 => Some((Ok(ExecStreamEvent::Exit { exit_code: 0 }), 3)),
+                        _ => None,
+                    }
+                }
+            });
+            Ok(Box::pin(stream) as ExecEventStream)
+        })
+    }
+}
+
+#[derive(Debug)]
+struct ParsedSseFrame {
+    event: String,
+    data: String,
+}
+
+fn drain_complete_sse_frames(buffer: &mut String) -> Vec<ParsedSseFrame> {
+    let mut out = Vec::new();
+    while let Some(sep_idx) = buffer.find("\n\n") {
+        let raw_block = buffer[..sep_idx].to_string();
+        buffer.drain(..sep_idx + 2);
+        let mut event_name = String::new();
+        let mut data_lines = Vec::new();
+        for line in raw_block.lines() {
+            let line = line.trim_end_matches('\r');
+            if line.is_empty() || line.starts_with(':') {
+                continue;
+            }
+            if let Some(ev) = line.strip_prefix("event:") {
+                event_name = ev.trim().to_string();
+            } else if let Some(d) = line.strip_prefix("data:") {
+                data_lines.push(d.trim_start().to_string());
+            }
+        }
+        if !event_name.is_empty() || !data_lines.is_empty() {
+            out.push(ParsedSseFrame {
+                event: event_name,
+                data: data_lines.join("\n"),
+            });
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn true_unbuffered_sse_exec_delivers_chunk_before_barrier_release() {
+    let release_second_chunk = Arc::new(Notify::new());
+    let streaming_backend: Arc<dyn StreamingExecBackend> = Arc::new(BarrierStreamingBackend {
+        release_second_chunk: Arc::clone(&release_second_chunk),
+    });
+
+    let cf_fake: Arc<dyn SandboxProvider> = Arc::new(FakeSandboxProvider::new("cloudflare"));
+    let mut cfg = HourglassConfig::default();
+    cfg.default_strategy = hourglass_core::RoutingStrategySpec::Explicit {
+        provider: "cloudflare".to_string(),
+    };
+    let catalog = PricingCatalog::builtin().unwrap();
+    let ledger = Arc::new(LocalLedgerSink::in_memory().unwrap());
+    let service = Arc::new(
+        GatewayService::with_ledger_and_providers(
+            cfg,
+            catalog,
+            vec![cf_fake],
+            Arc::clone(&ledger),
+        )
+        .unwrap()
+        .with_streaming_backend("cloudflare", streaming_backend),
+    );
+
+    let (base_url, server_task) =
+        spawn_test_gateway(service, GatewayAuthConfig::unauthenticated()).await;
+    let client = reqwest::Client::new();
+
+    let created: OutcomeEnvelope<SandboxHandle> = client
+        .post(format!("{base_url}/v1/sandboxes"))
+        .json(&CreateSandboxApiRequest::command("alpine:3.20"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sandbox_id = created.data.sandbox_id;
+
+    let sse_resp = client
+        .post(format!("{base_url}/v1/sandboxes/{sandbox_id}/exec"))
+        .header(reqwest::header::ACCEPT, "text/event-stream")
+        .json(&json!({ "argv": ["/bin/sh", "-c", "stream-demo"] }))
+        .send()
+        .await
+        .expect("send SSE exec request");
+
+    assert_eq!(sse_resp.status(), 200);
+    let content_type = sse_resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        content_type.starts_with("text/event-stream"),
+        "expected text/event-stream content-type, got `{content_type}`"
+    );
+
+    let mut byte_stream = sse_resp.bytes_stream();
+    let mut sse_buf = String::new();
+    let mut received_frames: Vec<ParsedSseFrame> = Vec::new();
+
+    // Read SSE event #1 BEFORE releasing `release_second_chunk`!
+    // Any `.collect()` buffering on the server would deadlock here and fail the 2s timeout.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !received_frames.iter().any(|f| f.event == "stdout") {
+            let chunk = byte_stream
+                .next()
+                .await
+                .expect("stream still open before barrier")
+                .expect("read first TCP SSE chunk");
+            sse_buf.push_str(&String::from_utf8_lossy(&chunk));
+            received_frames.extend(drain_complete_sse_frames(&mut sse_buf));
+        }
+    })
+    .await
+    .expect("SSE event #1 MUST arrive over the wire before chunk #2 barrier is released");
+
+    let first_stdout = received_frames
+        .iter()
+        .find(|f| f.event == "stdout")
+        .expect("stdout SSE event #1");
+    let first_chunk: ExecStreamChunkPayload =
+        serde_json::from_str(&first_stdout.data).expect("parse stdout SSE JSON");
+    assert_eq!(first_chunk.text.as_deref(), Some("chunk-1-immediate\n"));
+    assert_eq!(
+        BASE64_STANDARD.decode(&first_chunk.data_b64).unwrap(),
+        b"chunk-1-immediate\n"
+    );
+    // Chunk #2 must NOT have arrived yet because barrier is still held!
+    assert!(!received_frames.iter().any(|f| f.event == "stderr"));
+
+    // Now release the barrier for chunk #2, exit, and receipt!
+    release_second_chunk.notify_one();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(chunk_res) = byte_stream.next().await {
+            let chunk = chunk_res.expect("read remaining SSE chunk");
+            sse_buf.push_str(&String::from_utf8_lossy(&chunk));
+            received_frames.extend(drain_complete_sse_frames(&mut sse_buf));
+        }
+    })
+    .await
+    .expect("remaining SSE events arrive promptly after barrier release");
+
+    let stderr_frame = received_frames
+        .iter()
+        .find(|f| f.event == "stderr")
+        .expect("stderr SSE event");
+    let stderr_payload: ExecStreamChunkPayload = serde_json::from_str(&stderr_frame.data).unwrap();
+    assert_eq!(
+        stderr_payload.text.as_deref(),
+        Some("chunk-2-after-barrier\n")
+    );
+
+    let exit_frame = received_frames
+        .iter()
+        .find(|f| f.event == "exit")
+        .expect("exit SSE event");
+    let exit_payload: ExecStreamExitPayload = serde_json::from_str(&exit_frame.data).unwrap();
+    assert_eq!(exit_payload.exit_code, 0);
+
+    let receipt_frame = received_frames
+        .iter()
+        .find(|f| f.event == "receipt")
+        .expect("receipt SSE event");
+    let sse_receipt: Receipt = serde_json::from_str(&receipt_frame.data).unwrap();
+    assert_eq!(sse_receipt.operation, SandboxOperation::Exec);
+    assert_eq!(sse_receipt.measurement_vantage, MeasurementVantage::InPath);
+    assert!(sse_receipt.outcome.ok);
+
+    // Verify receipt was also persisted to LocalLedgerSink.
+    let exec_receipts = ledger
+        .list_receipts(&ReceiptFilter::new().with_operation(SandboxOperation::Exec))
+        .unwrap();
+    assert_eq!(exec_receipts.len(), 1);
+    assert_eq!(exec_receipts[0].receipt_id, sse_receipt.receipt_id);
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn bearer_auth_byok_rejection_and_canary_scrubbing_across_all_error_paths() {
+    let canary = DEFAULT_CANARY_SECRET;
+    let gateway_secret = "hg_gateway_bearer_super_secret_998877";
+
+    // Register multiple fake providers to exercise healthy + 429 + 503 + 504 error paths
+    // with `canary` injected into simulated upstream raw error bodies!
+    let docker_ok: Arc<dyn SandboxProvider> = Arc::new(FakeSandboxProvider::new("docker"));
+    let fly_429: Arc<dyn SandboxProvider> = Arc::new(
+        FakeSandboxProvider::new("fly").with_failure_injection(FakeFailureInjection {
+            status_code: 429,
+            step: DiagnosticStep::Provision,
+            raw_upstream_body: format!("rate limit exceeded for token={canary}"),
+        }),
+    );
+    let e2b_503: Arc<dyn SandboxProvider> = Arc::new(
+        FakeSandboxProvider::new("e2b").with_failure_injection(FakeFailureInjection {
+            status_code: 503,
+            step: DiagnosticStep::Provision,
+            raw_upstream_body: format!("upstream crash dumping guest env SECRET={canary}"),
+        }),
+    );
+    let cf_504: Arc<dyn SandboxProvider> = Arc::new(
+        FakeSandboxProvider::new("cloudflare").with_failure_injection(FakeFailureInjection {
+            status_code: 504,
+            step: DiagnosticStep::Provision,
+            raw_upstream_body: format!("gateway timeout authorization=Bearer {canary}"),
+        }),
+    );
+
+    let (service, ledger) =
+        make_test_service_with_providers(vec![docker_ok, fly_429, e2b_503, cf_504]);
+    let auth = GatewayAuthConfig::with_bearer_token(gateway_secret);
+    let (base_url, server_task) = spawn_test_gateway(service, auth).await;
+    let client = reqwest::Client::new();
+
+    let assert_clean_error = |raw_body: &str, expected_code: FailureCode, ctx: &str| {
+        assert!(
+            !raw_body.contains(canary),
+            "canary leaked in HTTP response during {ctx}: {raw_body}"
+        );
+        assert!(
+            !raw_body.contains(gateway_secret),
+            "gateway secret leaked in HTTP response during {ctx}: {raw_body}"
+        );
+        let parsed: ApiErrorResponse =
+            serde_json::from_str(raw_body).unwrap_or_else(|e| panic!("invalid error JSON ({ctx}): {e}: {raw_body}"));
+        assert_eq!(parsed.failure_code, expected_code, "mismatch at {ctx}");
+        assert_no_canary_leak(&parsed, canary, ctx);
+        parsed
+    };
+
+    // 1. `/health` and `/openapi.json` are unauthenticated even when gateway Bearer auth is active.
+    let health_resp = client.get(format!("{base_url}/health")).send().await.unwrap();
+    assert_eq!(health_resp.status(), 200);
+    let health: HealthResponse = health_resp.json().await.unwrap();
+    assert!(health.ok);
+    assert_eq!(health.version, "0.1.0");
+
+    let spec_resp = client
+        .get(format!("{base_url}/openapi.json"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spec_resp.status(), 200);
+
+    // 2. Missing, malformed, wrong, prefix, or canary-bearing Bearer tokens -> `401 AuthFailed`.
+    let bad_auth_headers: Vec<Option<String>> = vec![
+        None,
+        Some(String::new()),
+        Some(format!("Basic {canary}")),
+        Some(format!("Bearer {canary}")),
+        Some(format!("Bearer {}", &gateway_secret[..10])),
+        Some(format!("Bearer {gateway_secret}_trailing")),
+    ];
+    for (idx, maybe_header) in bad_auth_headers.into_iter().enumerate() {
+        let mut req = client.get(format!("{base_url}/v1/providers"));
+        if let Some(h) = maybe_header {
+            req = req.header(reqwest::header::AUTHORIZATION, h);
+        }
+        let resp = req.send().await.unwrap();
+        assert_eq!(resp.status(), 401, "auth case #{idx}");
+        let body = resp.text().await.unwrap();
+        let parsed = assert_clean_error(&body, FailureCode::AuthFailed, "gateway bearer auth reject");
+        assert_eq!(parsed.diagnostic_step, DiagnosticStep::Auth);
+        assert!(parsed.receipt.is_some());
+    }
+
+    // 3. Valid Bearer token + BYOK header (`X-Hourglass-Provider-Key` or `X-Provider-Api-Key`)
+    //    MUST deterministically fail closed with `401 AuthFailed` + scrubbed failure receipt!
+    for byok_header in [HEADER_HOURGLASS_PROVIDER_KEY, HEADER_PROVIDER_API_KEY] {
+        let create_byok = client
+            .post(format!("{base_url}/v1/sandboxes"))
+            .bearer_auth(gateway_secret)
+            .header(byok_header, canary)
+            .json(&json!({
+                "image": "alpine:3.20",
+                "env": { "GUEST_SECRET": canary }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(create_byok.status(), 401, "BYOK header {byok_header} on create");
+        let body = create_byok.text().await.unwrap();
+        let parsed = assert_clean_error(&body, FailureCode::AuthFailed, byok_header);
+        assert_eq!(parsed.diagnostic_step, DiagnosticStep::Auth);
+        let rcpt = parsed.receipt.expect("BYOK rejection must attach scrubbed receipt");
+        assert!(!rcpt.outcome.ok);
+        assert_eq!(rcpt.outcome.failure_code, Some(FailureCode::AuthFailed));
+
+        let providers_byok = client
+            .get(format!("{base_url}/v1/providers"))
+            .bearer_auth(gateway_secret)
+            .header(byok_header, canary)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(providers_byok.status(), 401, "BYOK header {byok_header} on /v1/providers");
+        let body = providers_byok.text().await.unwrap();
+        let _ = assert_clean_error(&body, FailureCode::AuthFailed, "BYOK on /v1/providers");
+    }
+
+    // 4. Upstream error status mappings + canary scrubbing:
+    // (a) 429 QuotaExceeded (`fly`)
+    let resp_429 = client
+        .post(format!("{base_url}/v1/sandboxes"))
+        .bearer_auth(gateway_secret)
+        .json(&json!({
+            "image": "alpine:3.20",
+            "env": { "WORKLOAD_KEY": canary },
+            "strategy": { "type": "explicit", "provider": "fly" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_429.status(), 429);
+    let _ = assert_clean_error(
+        &resp_429.text().await.unwrap(),
+        FailureCode::QuotaExceeded,
+        "429 QuotaExceeded",
+    );
+
+    // (b) 502 Provider5xx (`e2b`)
+    let resp_502 = client
+        .post(format!("{base_url}/v1/sandboxes"))
+        .bearer_auth(gateway_secret)
+        .json(&json!({
+            "image": "alpine:3.20",
+            "env": { "WORKLOAD_KEY": canary },
+            "strategy": { "type": "explicit", "provider": "e2b" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_502.status(), 502);
+    let _ = assert_clean_error(
+        &resp_502.text().await.unwrap(),
+        FailureCode::Provider5xx,
+        "502 Provider5xx",
+    );
+
+    // (c) 504 ProvisionTimeout (`cloudflare`)
+    let resp_504 = client
+        .post(format!("{base_url}/v1/sandboxes"))
+        .bearer_auth(gateway_secret)
+        .json(&json!({
+            "image": "alpine:3.20",
+            "env": { "WORKLOAD_KEY": canary },
+            "strategy": { "type": "explicit", "provider": "cloudflare" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_504.status(), 504);
+    let _ = assert_clean_error(
+        &resp_504.text().await.unwrap(),
+        FailureCode::ProvisionTimeout,
+        "504 ProvisionTimeout",
+    );
+
+    // (d) 422 CapabilityUnsatisfied (`min_isolation_tier: micro_vm` when all FakeSandboxProviders are `container`)
+    let resp_422 = client
+        .post(format!("{base_url}/v1/sandboxes"))
+        .bearer_auth(gateway_secret)
+        .json(&json!({
+            "image": "alpine:3.20",
+            "env": { "WORKLOAD_KEY": canary },
+            "capabilities": { "min_isolation_tier": "micro_vm" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_422.status(), 422);
+    let _ = assert_clean_error(
+        &resp_422.text().await.unwrap(),
+        FailureCode::CapabilityUnsatisfied,
+        "422 CapabilityUnsatisfied",
+    );
+
+    // (e) 404 Not Found on missing sandbox ID
+    let resp_404 = client
+        .get(format!("{base_url}/v1/sandboxes/sbx_does_not_exist"))
+        .bearer_auth(gateway_secret)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_404.status(), 404);
+    let _ = assert_clean_error(
+        &resp_404.text().await.unwrap(),
+        FailureCode::Aborted,
+        "404 SandboxNotFound",
+    );
+
+    // (f) 400 Bad Request on malformed JSON body containing canary secret
+    let resp_bad_json = client
+        .post(format!("{base_url}/v1/sandboxes"))
+        .bearer_auth(gateway_secret)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(format!(r#"{{"image": 12345, "leaked": "{canary}"}}"#))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_bad_json.status(), 400);
+    let _ = assert_clean_error(
+        &resp_bad_json.text().await.unwrap(),
+        FailureCode::InternalError,
+        "400 malformed JSON",
+    );
+
+    // Verify zero canary secrets ever entered the SQLite ledger across all failure receipts.
+    let all_receipts = ledger.list_receipts(&ReceiptFilter::new()).unwrap();
+    assert!(!all_receipts.is_empty());
+    assert_no_canary_leak(&all_receipts, canary, "SQLite ledger receipts");
+    assert_no_canary_leak(&all_receipts, gateway_secret, "SQLite ledger gateway secret");
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn full_lifecycle_round_trip_command_and_worker_modes_with_stats() {
+    let canary = DEFAULT_CANARY_SECRET;
+    let docker_fake: Arc<dyn SandboxProvider> = Arc::new(FakeSandboxProvider::new("docker"));
+    let (service, _ledger) = make_test_service_with_providers(vec![docker_fake]);
+    let gateway_token = "hg_lifecycle_token_01";
+    let (base_url, server_task) = spawn_test_gateway(
+        Arc::clone(&service),
+        GatewayAuthConfig::with_bearer_token(gateway_token),
+    )
+    .await;
+    let client = reqwest::Client::new();
+
+    // --- 1. Command mode full lifecycle ---
+    // POST /v1/sandboxes -> 201 Created
+    let create_resp = client
+        .post(format!("{base_url}/v1/sandboxes"))
+        .bearer_auth(gateway_token)
+        .json(&json!({
+            "mode": "command",
+            "image": "alpine:3.20",
+            "env": { "AGENT_SECRET": canary }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), 201);
+    let created: OutcomeEnvelope<SandboxHandle> = create_resp.json().await.unwrap();
+    assert_no_canary_leak(&created, canary, "POST /v1/sandboxes");
+    assert_eq!(created.data.provider_id, "docker");
+    assert_eq!(created.data.mode, WorkloadMode::Command);
+    assert_eq!(created.data.state, SandboxState::Running);
+    assert_eq!(created.receipt.operation, SandboxOperation::Create);
+    assert_eq!(created.receipt.measurement_vantage, MeasurementVantage::InPath);
+    let sbx_id = created.data.sandbox_id;
+
+    // PUT /v1/sandboxes/{id}/files (binary-safe base64 payload)
+    let raw_bytes = b"hello hourglass gateway\x00\xff\xfe\n".to_vec();
+    let put_resp = client
+        .put(format!("{base_url}/v1/sandboxes/{sbx_id}/files"))
+        .bearer_auth(gateway_token)
+        .json(&json!({
+            "path": "/workspace/nested/artifact.bin",
+            "contents_b64": BASE64_STANDARD.encode(&raw_bytes)
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_resp.status(), 200);
+    let write_env: OutcomeEnvelope<FileWriteAck> = put_resp.json().await.unwrap();
+    assert_eq!(write_env.data.path, "/workspace/nested/artifact.bin");
+    assert_eq!(write_env.data.bytes_written, raw_bytes.len());
+    assert_eq!(write_env.receipt.operation, SandboxOperation::WriteFile);
+
+    // GET /v1/sandboxes/{id}/files?path=...
+    let get_file_resp = client
+        .get(format!("{base_url}/v1/sandboxes/{sbx_id}/files"))
+        .bearer_auth(gateway_token)
+        .query(&[("path", "/workspace/nested/artifact.bin")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_file_resp.status(), 200);
+    let read_env: OutcomeEnvelope<FileReadApiResponse> = get_file_resp.json().await.unwrap();
+    assert_eq!(read_env.data.size_bytes, raw_bytes.len());
+    assert_eq!(read_env.data.decode_contents().unwrap(), raw_bytes);
+    assert_eq!(read_env.receipt.operation, SandboxOperation::ReadFile);
+
+    // POST /v1/sandboxes/{id}/exec (application/json)
+    let exec_resp = client
+        .post(format!("{base_url}/v1/sandboxes/{sbx_id}/exec"))
+        .bearer_auth(gateway_token)
+        .json(&json!({
+            "argv": ["/bin/sh", "-c", "printf 'gateway-exec-ok'"],
+            "env": { "EXEC_SECRET": canary }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exec_resp.status(), 200);
+    let exec_env: OutcomeEnvelope<ExecOutput> = exec_resp.json().await.unwrap();
+    assert_no_canary_leak(&exec_env, canary, "POST /exec");
+    assert_eq!(exec_env.data.exit_code, 0);
+    assert_eq!(exec_env.data.stdout_utf8_lossy(), "gateway-exec-ok");
+    assert_eq!(exec_env.receipt.operation, SandboxOperation::Exec);
+
+    // GET /v1/sandboxes/{id}
+    let status_resp = client
+        .get(format!("{base_url}/v1/sandboxes/{sbx_id}"))
+        .bearer_auth(gateway_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(status_resp.status(), 200);
+    let status_env: OutcomeEnvelope<SandboxStatus> = status_resp.json().await.unwrap();
+    assert_eq!(status_env.data.state, SandboxState::Running);
+    assert_eq!(status_env.receipt.operation, SandboxOperation::Status);
+
+    // DELETE /v1/sandboxes/{id}
+    let del_resp = client
+        .delete(format!("{base_url}/v1/sandboxes/{sbx_id}"))
+        .bearer_auth(gateway_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), 200);
+    let del_env: OutcomeEnvelope<DestroyAck> = del_resp.json().await.unwrap();
+    assert_eq!(del_env.data.sandbox_id, sbx_id);
+    assert!(del_env.data.destroyed);
+    assert_eq!(del_env.receipt.operation, SandboxOperation::Destroy);
+
+    // --- 2. Worker mode lifecycle (`create` -> `status` -> `drain` -> `destroy`) ---
+    let worker_create: OutcomeEnvelope<SandboxHandle> = client
+        .post(format!("{base_url}/v1/sandboxes"))
+        .bearer_auth(gateway_token)
+        .json(&json!({
+            "mode": "worker",
+            "image": "alpine:3.20",
+            "entrypoint": ["/bin/sh", "-c", "sleep 30"],
+            "drain_grace_secs": 5
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(worker_create.data.mode, WorkloadMode::Worker);
+    assert_eq!(
+        worker_create.receipt.measurement_vantage,
+        MeasurementVantage::OutOfBand
+    );
+    let worker_id = worker_create.data.sandbox_id;
+
+    let drain_env: OutcomeEnvelope<SandboxStatus> = client
+        .post(format!("{base_url}/v1/sandboxes/{worker_id}/drain"))
+        .bearer_auth(gateway_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(matches!(
+        drain_env.data.state,
+        SandboxState::Draining | SandboxState::Stopped
+    ));
+    assert_eq!(drain_env.receipt.operation, SandboxOperation::Drain);
+    assert_eq!(
+        drain_env.receipt.measurement_vantage,
+        MeasurementVantage::OutOfBand
+    );
+
+    let worker_del = client
+        .delete(format!("{base_url}/v1/sandboxes/{worker_id}"))
+        .bearer_auth(gateway_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(worker_del.status(), 200);
+
+    // --- 3. GET /v1/stats verifies strict (provider, mode, measurement_vantage) cohorts ---
+    let stats_resp = client
+        .get(format!("{base_url}/v1/stats"))
+        .bearer_auth(gateway_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stats_resp.status(), 200);
+    let stats: StatsResponse = stats_resp.json().await.unwrap();
+    assert_eq!(stats.sink, TelemetrySinkKind::LocalLedger);
+    assert!(stats.ledger_active);
+    assert_eq!(stats.summaries.len(), 2);
+
+    let cmd_summary = &stats.summaries[0];
+    assert_eq!(cmd_summary.provider, "docker");
+    assert_eq!(cmd_summary.mode, WorkloadMode::Command);
+    assert_eq!(cmd_summary.measurement_vantage, MeasurementVantage::InPath);
+    assert_eq!(cmd_summary.total_ops, 6);
+    assert_eq!(cmd_summary.succeeded_ops, 6);
+    assert_eq!(cmd_summary.failed_ops, 0);
+
+    let worker_summary = &stats.summaries[1];
+    assert_eq!(worker_summary.provider, "docker");
+    assert_eq!(worker_summary.mode, WorkloadMode::Worker);
+    assert_eq!(
+        worker_summary.measurement_vantage,
+        MeasurementVantage::OutOfBand
+    );
+    assert_eq!(worker_summary.total_ops, 3);
+    assert_eq!(worker_summary.succeeded_ops, 3);
+
+    // Filtered stats query (`?mode=worker`)
+    let worker_only: StatsResponse = client
+        .get(format!("{base_url}/v1/stats"))
+        .bearer_auth(gateway_token)
+        .query(&[("mode", "worker")])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(worker_only.summaries.len(), 1);
+    assert_eq!(worker_only.summaries[0].mode, WorkloadMode::Worker);
+
+    server_task.abort();
+
+    // --- 4. Verify GatewayService::from_config wires adapters & stateless sink cleanly ---
+    let mut stateless_cfg = HourglassConfig::default();
+    stateless_cfg.telemetry.sink = TelemetrySinkKind::StdoutJsonl;
+    stateless_cfg.providers.docker.enabled = true;
+    stateless_cfg.providers.fly.enabled = true;
+    stateless_cfg.providers.e2b.enabled = true;
+    stateless_cfg.providers.cloudflare.enabled = true;
+    stateless_cfg.default_strategy = hourglass_core::RoutingStrategySpec::WeightedSplit {
+        weights: BTreeMap::from([("docker".to_string(), 50), ("cloudflare".to_string(), 50)]),
+    };
+
+    let assembled =
+        GatewayService::from_config(stateless_cfg, PricingCatalog::builtin().unwrap())
+            .expect("assemble GatewayService from config");
+    let listed = assembled.list_providers();
+    let registered_ids: Vec<&str> = listed
+        .providers
+        .iter()
+        .map(|p| p.provider_id.as_str())
+        .collect();
+    assert_eq!(registered_ids, vec!["docker", "fly", "e2b", "cloudflare"]);
+    let stateless_stats = assembled.query_stats(&ReceiptFilter::new()).unwrap();
+    assert!(!stateless_stats.ledger_active);
+    assert!(stateless_stats.summaries.is_empty());
+}
+
+#[tokio::test]
+async fn cloudflare_provider_sse_and_midstream_error_scrubbing() {
+    use hourglass_core::EnvConfigCredentialSource;
+    use hourglass_core::adapters::cloudflare::CloudflareProvider;
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let canary = DEFAULT_CANARY_SECRET;
+    let bridge = MockServer::start().await;
+    let bridge_key = "cf_bridge_secret_key_777";
+
+    Mock::given(method("POST"))
+        .and(path("/v1/sandbox"))
+        .and(header("authorization", format!("Bearer {bridge_key}")))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": "sbx_cf_sse_01",
+            "status": "running",
+            "cold_start": true,
+            "provision_ms": 120
+        })))
+        .mount(&bridge)
+        .await;
+
+    let sse_success_body = format!(
+        "event: stdout\ndata: {{\"chunk_b64\":\"{}\"}}\n\nevent: stderr\ndata: {{\"chunk_b64\":\"{}\"}}\n\nevent: exit\ndata: {{\"exit_code\":0}}\n\n",
+        BASE64_STANDARD.encode(b"cf-out"),
+        BASE64_STANDARD.encode(b"cf-err")
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/sandbox/sbx_cf_sse_01/exec"))
+        .and(header("accept", "text/event-stream"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse_success_body),
+        )
+        .up_to_n_times(1)
+        .mount(&bridge)
+        .await;
+
+    let sse_error_body = format!(
+        "event: stdout\ndata: {{\"chunk_b64\":\"{}\"}}\n\nevent: error\ndata: {{\"error\":\"container leaked {canary}\",\"code\":\"exec_timeout\",\"step\":\"exec\"}}\n\n",
+        BASE64_STANDARD.encode(b"partial")
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/sandbox/sbx_cf_sse_01/exec"))
+        .and(header("accept", "text/event-stream"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse_error_body),
+        )
+        .mount(&bridge)
+        .await;
+
+    let mut cfg = HourglassConfig::default();
+    cfg.providers.cloudflare.enabled = true;
+    cfg.default_strategy = hourglass_core::RoutingStrategySpec::Explicit {
+        provider: "cloudflare".to_string(),
+    };
+    let cred_source = Arc::new(
+        EnvConfigCredentialSource::with_env_map(
+            cfg.clone(),
+            BTreeMap::from([
+                ("CLOUDFLARE_SANDBOX_URL".to_string(), bridge.uri()),
+                (
+                    "CLOUDFLARE_SANDBOX_API_KEY".to_string(),
+                    bridge_key.to_string(),
+                ),
+            ]),
+        )
+        .unwrap(),
+    );
+    let catalog = PricingCatalog::builtin().unwrap();
+    let cf = Arc::new(CloudflareProvider::new(cred_source).with_pricing_catalog(catalog.clone()));
+    let ledger = Arc::new(LocalLedgerSink::in_memory().unwrap());
+    let service = Arc::new(
+        GatewayService::with_ledger_and_providers(
+            cfg,
+            catalog,
+            vec![Arc::clone(&cf) as Arc<dyn SandboxProvider>],
+            Arc::clone(&ledger),
+        )
+        .unwrap()
+        .with_streaming_backend("cloudflare", cf),
+    );
+
+    let (base_url, server_task) =
+        spawn_test_gateway(service, GatewayAuthConfig::unauthenticated()).await;
+    let client = reqwest::Client::new();
+
+    let created: OutcomeEnvelope<SandboxHandle> = client
+        .post(format!("{base_url}/v1/sandboxes"))
+        .json(&CreateSandboxApiRequest::command("alpine:3.20"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created.data.sandbox_id, "sbx_cf_sse_01");
+
+    // 1. Healthy Cloudflare SSE exec stream
+    let ok_sse_text = client
+        .post(format!("{base_url}/v1/sandboxes/sbx_cf_sse_01/exec"))
+        .header(reqwest::header::ACCEPT, "text/event-stream")
+        .json(&json!({ "argv": ["echo", "cf"] }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let mut buf1 = ok_sse_text;
+    let frames1 = drain_complete_sse_frames(&mut buf1);
+    assert!(frames1.iter().any(|f| f.event == "stdout"));
+    assert!(frames1.iter().any(|f| f.event == "stderr"));
+    assert!(frames1.iter().any(|f| f.event == "exit"));
+    let rcpt_frame = frames1.iter().find(|f| f.event == "receipt").unwrap();
+    let cf_rcpt: Receipt = serde_json::from_str(&rcpt_frame.data).unwrap();
+    assert_eq!(cf_rcpt.cost.billing_model, BillingModel::ActiveCpu);
+    assert!(cf_rcpt.outcome.ok);
+
+    // 2. Mid-stream error SSE frame scrubs canary secret and emits `error` event
+    let err_sse_text = client
+        .post(format!("{base_url}/v1/sandboxes/sbx_cf_sse_01/exec"))
+        .header(reqwest::header::ACCEPT, "text/event-stream")
+        .json(&json!({ "argv": ["sleep", "99"] }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!err_sse_text.contains(canary));
+    assert!(!err_sse_text.contains(bridge_key));
+    let mut buf2 = err_sse_text;
+    let frames2 = drain_complete_sse_frames(&mut buf2);
+    let err_frame = frames2
+        .iter()
+        .find(|f| f.event == "error")
+        .expect("mid-stream error SSE event");
+    let parsed_err: ApiErrorResponse = serde_json::from_str(&err_frame.data).unwrap();
+    assert_eq!(parsed_err.failure_code, FailureCode::ExecTimeout);
+    assert_eq!(parsed_err.diagnostic_step, DiagnosticStep::Exec);
+    assert!(parsed_err.receipt.is_some());
+
+    server_task.abort();
+}
+

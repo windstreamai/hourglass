@@ -1,0 +1,20 @@
+name = "hourglass-sandbox-bridge"
+main = "src/index.ts"
+compatibility_date = "2025-10-01"
+
+# Set the control-plane bearer token before deploying:
+#   wrangler secret put SANDBOX_API_KEY
+
+[[containers]]
+class_name = "SandboxContainer"
+image = "./Dockerfile"
+instance_type = "standard"
+max_instances = 20
+
+[[durable_objects.bindings]]
+name = "SANDBOX_CONTAINER"
+class_name = "SandboxContainer"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SandboxContainer"]

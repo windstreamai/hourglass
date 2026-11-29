@@ -1,0 +1,35 @@
+# Hourglass OSS Provider Rate Card
+# Used to compute deterministic catalog_estimated_cost_usd alongside provider_reported_cost_usd.
+pricing_catalog_version = "2026.11.1"
+
+[providers.docker]
+display_name = "Docker Engine (Local)"
+billing_model = "local"
+vcpu_per_second_usd = 0.0
+memory_gb_per_second_usd = 0.0
+disk_gb_per_second_usd = 0.0
+base_invocation_usd = 0.0
+
+[providers.fly]
+display_name = "Fly Machines"
+billing_model = "uptime"
+vcpu_per_second_usd = 0.00000075
+memory_gb_per_second_usd = 0.00000193
+disk_gb_per_second_usd = 0.00000006
+base_invocation_usd = 0.0
+
+[providers.e2b]
+display_name = "E2B Sandboxes"
+billing_model = "uptime"
+vcpu_per_second_usd = 0.00001400
+memory_gb_per_second_usd = 0.00000450
+disk_gb_per_second_usd = 0.0
+base_invocation_usd = 0.0
+
+[providers.cloudflare]
+display_name = "Cloudflare Containers"
+billing_model = "active_cpu"
+vcpu_per_second_usd = 0.00002000
+memory_gb_per_second_usd = 0.00000250
+disk_gb_per_second_usd = 0.00000007
+base_invocation_usd = 0.0

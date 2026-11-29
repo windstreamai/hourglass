@@ -1,0 +1,450 @@
+//! Core execution, telemetry sink, credential boundary, and routing strategy traits.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use async_trait::async_trait;
+
+use crate::config::HourglassConfig;
+use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError};
+use crate::types::{
+    CapabilityDescriptor, CreateSandboxRequest, ExecOutput, ExecRequest, FileReadResponse,
+    FileWriteRequest, OutcomeEnvelope, Receipt, ResourceSpec, SandboxHandle, SandboxStatus,
+    WorkloadMode,
+};
+
+/// Provider adapter contract supporting imperative `Command` mode and outbound `Worker` mode.
+///
+/// Every successful operation returns an [`OutcomeEnvelope`] carrying a scrubbed [`Receipt`].
+/// Failed operations return [`HourglassError`], optionally carrying a scrubbed failure [`Receipt`]
+/// via [`HourglassError::with_receipt`] so failed routing attempts still emit telemetry.
+#[async_trait]
+pub trait SandboxProvider: Send + Sync {
+    /// Static or queried capability posture for this provider.
+    fn capabilities(&self) -> &CapabilityDescriptor;
+
+    /// Canonical provider identifier (`"docker"`, `"fly"`, `"e2b"`, `"cloudflare"`, etc.).
+    fn provider_id(&self) -> &str {
+        &self.capabilities().provider_id
+    }
+
+    /// Optional maximum per-sandbox resource ceiling enforced by the Capability Gate.
+    fn max_resources(&self) -> Option<ResourceSpec> {
+        None
+    }
+
+    /// Provisions a sandbox in `Command` or `Worker` mode according to `req.mode`.
+    async fn create(
+        &self,
+        req: &CreateSandboxRequest,
+    ) -> Result<OutcomeEnvelope<SandboxHandle>, HourglassError>;
+
+    /// Provisions a `Worker`-mode sandbox with a long-lived entrypoint.
+    ///
+    /// By default, verifies `worker_mode` support and delegates to [`SandboxProvider::create`]
+    /// with `mode = WorkloadMode::Worker`.
+    async fn spawn_worker(
+        &self,
+        req: &CreateSandboxRequest,
+    ) -> Result<OutcomeEnvelope<SandboxHandle>, HourglassError> {
+        if !self.capabilities().worker_mode {
+            return Err(HourglassError::config(
+                ConfigErrorKind::UnsupportedWorkloadMode {
+                    provider_id: self.provider_id().to_string(),
+                    mode: WorkloadMode::Worker,
+                },
+            ));
+        }
+        let mut worker_req = req.clone();
+        worker_req.mode = WorkloadMode::Worker;
+        self.create(&worker_req).await
+    }
+
+    /// Executes an in-path command inside a `Command`-mode sandbox.
+    async fn exec(
+        &self,
+        sandbox_id: &str,
+        req: &ExecRequest,
+    ) -> Result<OutcomeEnvelope<ExecOutput>, HourglassError>;
+
+    /// Writes binary-safe file contents inside a `Command`-mode sandbox.
+    async fn write_file(
+        &self,
+        sandbox_id: &str,
+        req: &FileWriteRequest,
+    ) -> Result<OutcomeEnvelope<()>, HourglassError>;
+
+    /// Reads binary-safe file contents from inside a `Command`-mode sandbox.
+    async fn read_file(
+        &self,
+        sandbox_id: &str,
+        path: &str,
+    ) -> Result<OutcomeEnvelope<FileReadResponse>, HourglassError>;
+
+    /// Queries current lifecycle status (`in_path` for `Command`, `out_of_band` for `Worker`).
+    async fn status(&self, sandbox_id: &str)
+        -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError>;
+
+    /// Initiates graceful worker drain on a `Worker`-mode sandbox.
+    async fn drain(&self, sandbox_id: &str)
+        -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError>;
+
+    /// Tears down and destroys a sandbox instance.
+    async fn destroy(&self, sandbox_id: &str) -> Result<OutcomeEnvelope<()>, HourglassError>;
+}
+
+/// Pluggable telemetry sink receiving scrubbed [`Receipt`] records.
+#[async_trait]
+pub trait ReceiptSink: Send + Sync {
+    /// Emits a single scrubbed [`Receipt`] to the configured backend.
+    async fn emit(&self, receipt: &Receipt) -> Result<(), HourglassError>;
+}
+
+/// Per-request caller authentication metadata passed to [`CredentialSource`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RequestAuthContext {
+    pub authenticated_subject: Option<String>,
+    /// Indicates whether the incoming request attempted to supply per-request BYOK credentials.
+    pub has_byok_override: bool,
+}
+
+const REDACTED_CREDENTIAL: &str = "[REDACTED]";
+
+/// Server-side provider control-plane credentials resolved via [`CredentialSource`].
+///
+/// Control-plane tokens are redacted in `Debug` output and must never enter guest `SecretEnvMap`.
+#[derive(Clone, PartialEq, Eq)]
+pub enum ProviderCredentials {
+    Docker {
+        docker_host: Option<String>,
+    },
+    Fly {
+        api_token: String,
+        org_slug: Option<String>,
+        region: Option<String>,
+        api_base_url: String,
+    },
+    E2b {
+        api_key: String,
+        api_base_url: String,
+    },
+    Cloudflare {
+        sandbox_url: String,
+        sandbox_api_key: String,
+    },
+    Custom {
+        provider_id: String,
+        endpoint_url: Option<String>,
+        bearer_token: Option<String>,
+    },
+}
+
+impl ProviderCredentials {
+    /// Explicitly borrows the control-plane bearer/API secret for outbound provider HTTP headers.
+    pub fn expose_control_plane_token(&self) -> Option<&str> {
+        match self {
+            Self::Docker { .. } => None,
+            Self::Fly { api_token, .. } => Some(api_token.as_str()),
+            Self::E2b { api_key, .. } => Some(api_key.as_str()),
+            Self::Cloudflare {
+                sandbox_api_key, ..
+            } => Some(sandbox_api_key.as_str()),
+            Self::Custom { bearer_token, .. } => bearer_token.as_deref(),
+        }
+    }
+}
+
+impl fmt::Debug for ProviderCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Docker { docker_host } => f
+                .debug_struct("Docker")
+                .field("docker_host", docker_host)
+                .finish(),
+            Self::Fly {
+                org_slug,
+                region,
+                api_base_url,
+                ..
+            } => f
+                .debug_struct("Fly")
+                .field("api_token", &REDACTED_CREDENTIAL)
+                .field("org_slug", org_slug)
+                .field("region", region)
+                .field("api_base_url", api_base_url)
+                .finish(),
+            Self::E2b { api_base_url, .. } => f
+                .debug_struct("E2b")
+                .field("api_key", &REDACTED_CREDENTIAL)
+                .field("api_base_url", api_base_url)
+                .finish(),
+            Self::Cloudflare { sandbox_url, .. } => f
+                .debug_struct("Cloudflare")
+                .field("sandbox_url", sandbox_url)
+                .field("sandbox_api_key", &REDACTED_CREDENTIAL)
+                .finish(),
+            Self::Custom {
+                provider_id,
+                endpoint_url,
+                bearer_token,
+            } => f
+                .debug_struct("Custom")
+                .field("provider_id", provider_id)
+                .field("endpoint_url", endpoint_url)
+                .field(
+                    "bearer_token",
+                    &bearer_token.as_ref().map(|_| REDACTED_CREDENTIAL),
+                )
+                .finish(),
+        }
+    }
+}
+
+/// Server-side provider control credential resolver.
+pub trait CredentialSource: Send + Sync {
+    /// Resolves control-plane credentials for `provider_id` under the caller's auth context.
+    fn resolve(
+        &self,
+        provider_id: &str,
+        ctx: &RequestAuthContext,
+    ) -> Result<ProviderCredentials, HourglassError>;
+}
+
+/// Default v0.1.0 [`CredentialSource`] backed by `hourglass.toml` and server environment variables.
+///
+/// Resolves `DOCKER_HOST`, `FLY_API_TOKEN`, `E2B_API_KEY`, `CLOUDFLARE_SANDBOX_URL`, and
+/// `CLOUDFLARE_SANDBOX_API_KEY`, while strictly rejecting `allow_byok = true` and per-request BYOK overrides.
+#[derive(Clone)]
+pub struct EnvConfigCredentialSource {
+    config: HourglassConfig,
+    env_overrides: Option<BTreeMap<String, String>>,
+}
+
+impl fmt::Debug for EnvConfigCredentialSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EnvConfigCredentialSource")
+            .field("allow_byok", &self.config.allow_byok)
+            .field("has_env_overrides", &self.env_overrides.is_some())
+            .finish()
+    }
+}
+
+impl EnvConfigCredentialSource {
+    /// Creates an [`EnvConfigCredentialSource`] reading process environment variables.
+    ///
+    /// Fails immediately if `config.allow_byok` is `true`.
+    pub fn from_config(config: HourglassConfig) -> Result<Self, HourglassError> {
+        config.validate()?;
+        Ok(Self {
+            config,
+            env_overrides: None,
+        })
+    }
+
+    /// Creates a deterministic [`EnvConfigCredentialSource`] backed by an explicit environment map.
+    pub fn with_env_map(
+        config: HourglassConfig,
+        env_map: BTreeMap<String, String>,
+    ) -> Result<Self, HourglassError> {
+        config.validate()?;
+        Ok(Self {
+            config,
+            env_overrides: Some(env_map),
+        })
+    }
+
+    fn read_var(&self, name: &str) -> Option<String> {
+        let raw = match &self.env_overrides {
+            Some(map) => map.get(name).cloned(),
+            None => std::env::var(name).ok(),
+        };
+        raw.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+    }
+
+    fn require_var(
+        &self,
+        provider_id: &str,
+        var_name: &'static str,
+    ) -> Result<String, HourglassError> {
+        self.read_var(var_name).ok_or_else(|| {
+            HourglassError::config(ConfigErrorKind::MissingEnvVar {
+                provider_id: provider_id.to_string(),
+                var_name,
+            })
+        })
+    }
+}
+
+impl CredentialSource for EnvConfigCredentialSource {
+    fn resolve(
+        &self,
+        provider_id: &str,
+        ctx: &RequestAuthContext,
+    ) -> Result<ProviderCredentials, HourglassError> {
+        if self.config.allow_byok || ctx.has_byok_override {
+            return Err(HourglassError::config(
+                ConfigErrorKind::ByokUnsupportedInV0_1,
+            ));
+        }
+
+        if !self.config.is_provider_enabled(provider_id) {
+            return Err(HourglassError::config(ConfigErrorKind::ProviderDisabled {
+                provider_id: provider_id.to_string(),
+            }));
+        }
+
+        match provider_id {
+            "docker" => Ok(ProviderCredentials::Docker {
+                docker_host: self.read_var("DOCKER_HOST"),
+            }),
+            "fly" => {
+                let api_token = self.require_var("fly", "FLY_API_TOKEN")?;
+                let fly_cfg = &self.config.providers.fly;
+                Ok(ProviderCredentials::Fly {
+                    api_token,
+                    org_slug: fly_cfg.org_slug.clone(),
+                    region: fly_cfg.region.clone(),
+                    api_base_url: fly_cfg
+                        .api_base_url
+                        .clone()
+                        .unwrap_or_else(|| "https://api.machines.dev/v1".to_string()),
+                })
+            }
+            "e2b" => {
+                let api_key = self.require_var("e2b", "E2B_API_KEY")?;
+                let e2b_cfg = &self.config.providers.e2b;
+                Ok(ProviderCredentials::E2b {
+                    api_key,
+                    api_base_url: e2b_cfg
+                        .api_base_url
+                        .clone()
+                        .unwrap_or_else(|| "https://api.e2b.dev".to_string()),
+                })
+            }
+            "cloudflare" => {
+                let sandbox_url = self.require_var("cloudflare", "CLOUDFLARE_SANDBOX_URL")?;
+                let sandbox_api_key =
+                    self.require_var("cloudflare", "CLOUDFLARE_SANDBOX_API_KEY")?;
+                Ok(ProviderCredentials::Cloudflare {
+                    sandbox_url,
+                    sandbox_api_key,
+                })
+            }
+            other => {
+                let extra = self.config.providers.extra.get(other).ok_or_else(|| {
+                    HourglassError::config(ConfigErrorKind::UnknownProvider {
+                        provider_id: other.to_string(),
+                    })
+                })?;
+                Ok(ProviderCredentials::Custom {
+                    provider_id: other.to_string(),
+                    endpoint_url: extra.endpoint_url.clone(),
+                    bearer_token: None,
+                })
+            }
+        }
+    }
+}
+
+/// Post-Capability-Gate provider selection strategy.
+///
+/// Strategies only ever receive providers that have already passed the Capability Gate, ensuring
+/// routing policies can never downgrade `isolation_tier`, `os_environment`, `mode`, or `egress`.
+pub trait RoutingStrategy: Send + Sync {
+    /// Canonical strategy name (`"explicit"`, `"fallback_chain"`, `"weighted_split"`, `"cheapest"`).
+    fn name(&self) -> &'static str;
+
+    /// Returns ordered candidate providers from `eligible` (enabling `FallbackChain` failover).
+    fn select_candidates<'a>(
+        &self,
+        eligible: &[&'a dyn SandboxProvider],
+        req: &CreateSandboxRequest,
+    ) -> Result<Vec<&'a dyn SandboxProvider>, HourglassError>;
+
+    /// Selects the primary provider from the already capability-gated `eligible` slice.
+    fn select<'a>(
+        &self,
+        eligible: &[&'a dyn SandboxProvider],
+        req: &CreateSandboxRequest,
+    ) -> Result<&'a dyn SandboxProvider, HourglassError> {
+        self.select_candidates(eligible, req)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                HourglassError::routing(
+                    FailureCode::CapabilityUnsatisfied,
+                    DiagnosticStep::RouteSelect,
+                )
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_credential_source_resolves_all_v0_1_providers_and_redacts_debug() {
+        let mut cfg = HourglassConfig::default();
+        cfg.providers.docker.enabled = true;
+        cfg.providers.fly.enabled = true;
+        cfg.providers.fly.org_slug = Some("acme".into());
+        cfg.providers.fly.region = Some("sjc".into());
+        cfg.providers.e2b.enabled = true;
+        cfg.providers.cloudflare.enabled = true;
+
+        let canary = "hg_ctrl_secret_12345";
+        let env_map = BTreeMap::from([
+            ("DOCKER_HOST".to_string(), "unix:///var/run/docker.sock".to_string()),
+            ("FLY_API_TOKEN".to_string(), canary.to_string()),
+            ("E2B_API_KEY".to_string(), canary.to_string()),
+            (
+                "CLOUDFLARE_SANDBOX_URL".to_string(),
+                "https://sandbox.example.workers.dev".to_string(),
+            ),
+            ("CLOUDFLARE_SANDBOX_API_KEY".to_string(), canary.to_string()),
+        ]);
+
+        let source = EnvConfigCredentialSource::with_env_map(cfg, env_map).unwrap();
+        let ctx = RequestAuthContext::default();
+
+        let docker = source.resolve("docker", &ctx).unwrap();
+        assert!(matches!(docker, ProviderCredentials::Docker { docker_host: Some(_) }));
+
+        let fly = source.resolve("fly", &ctx).unwrap();
+        assert_eq!(fly.expose_control_plane_token(), Some(canary));
+        assert!(!format!("{fly:?}").contains(canary));
+
+        let e2b = source.resolve("e2b", &ctx).unwrap();
+        assert_eq!(e2b.expose_control_plane_token(), Some(canary));
+        assert!(!format!("{e2b:?}").contains(canary));
+
+        let cf = source.resolve("cloudflare", &ctx).unwrap();
+        assert_eq!(cf.expose_control_plane_token(), Some(canary));
+        assert!(!format!("{cf:?}").contains(canary));
+
+        // Per-request BYOK header override is rejected in v0.1.0.
+        let byok_ctx = RequestAuthContext {
+            authenticated_subject: None,
+            has_byok_override: true,
+        };
+        let err = source.resolve("docker", &byok_ctx).unwrap_err();
+        assert_eq!(err.failure_code(), FailureCode::AuthFailed);
+    }
+
+    #[test]
+    fn env_credential_source_rejects_allow_byok_true_and_missing_tokens() {
+        let mut byok_cfg = HourglassConfig::default();
+        byok_cfg.allow_byok = true;
+        let err = EnvConfigCredentialSource::from_config(byok_cfg).unwrap_err();
+        assert_eq!(err.failure_code(), FailureCode::AuthFailed);
+
+        let mut cfg = HourglassConfig::default();
+        cfg.providers.e2b.enabled = true;
+        let source = EnvConfigCredentialSource::with_env_map(cfg, BTreeMap::new()).unwrap();
+        let missing = source
+            .resolve("e2b", &RequestAuthContext::default())
+            .unwrap_err();
+        assert_eq!(missing.failure_code(), FailureCode::AuthFailed);
+    }
+}
