@@ -106,10 +106,12 @@ export function createModalBridgeDriver({
 
     const app = await modalClient.apps.fromName(appName, { createIfMissing: true });
     const image = modalClient.images.fromRegistry(imageRef);
+    const requestedVcpu = Number(body.vcpu);
+    const vcpu = Number.isFinite(requestedVcpu) && requestedVcpu > 0 ? requestedVcpu : 1;
     const createOpts = {
       timeoutMs: (Number(body.ttl_seconds) > 0 ? Number(body.ttl_seconds) : 300) * 1000,
       blockNetwork: body.enable_internet === false,
-      cpu: Number(body.vcpu) > 0 ? Number(body.vcpu) : 1,
+      cpu: vcpu / 2, // Modal reserves physical cores, with two vCPUs per core.
       memoryMiB: Number(body.memory_mb) > 0 ? Number(body.memory_mb) : 512,
       env,
     };

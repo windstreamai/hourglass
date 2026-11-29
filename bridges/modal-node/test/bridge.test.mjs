@@ -133,6 +133,24 @@ function makeBridgeClient(driverOpts) {
   };
 }
 
+test("sandbox creation converts requested vCPUs to Modal physical cores", async (t) => {
+  const modalClient = createFakeModalClient();
+  const create = t.mock.method(modalClient.sandboxes, "create");
+  const driver = createModalBridgeDriver({ modalClient });
+
+  for (const [request, expectedCores] of [
+    [{}, 0.5],
+    [{ vcpu: 1 }, 0.5],
+    [{ vcpu: 0.5 }, 0.25],
+    [{ mode: "worker", vcpu: 4 }, 2],
+    [{ vcpu: 0 }, 0.5],
+  ]) {
+    await driver.createSandbox(request);
+    const options = create.mock.calls.at(-1).arguments[2];
+    assert.equal(options.cpu, expectedCores, JSON.stringify(request));
+  }
+});
+
 test("Modal bridge enforces Bearer auth, /workspace confinement, SSE exec, and async gVisor null->137 teardown convergence", async () => {
   const callBridge = makeBridgeClient({ pollSequence: [null, null, 137] });
 
