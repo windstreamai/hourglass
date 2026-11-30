@@ -39,7 +39,7 @@ To build, test, and benchmark `hourglass` locally, set up the following tools:
 
 ### 1. Claim an issue
 
-1. Browse [open issues](https://github.com/windstreamai/hourglass/issues) to find a bug fix, documentation improvement, rate-card update, or feature request—or [open a new issue](https://github.com/windstreamai/hourglass/issues/new) if one does not exist yet.
+1. Browse [open issues](https://github.com/windstreamai/hourglass/issues) to find a bug fix, documentation improvement, rate-card update, or feature request—or [open a new issue](https://github.com/windstreamai/hourglass/issues/new) ([Request a sandbox provider](https://github.com/windstreamai/hourglass/issues/new?template=sandbox-request.yml) for new runtime adapters) if one does not exist yet.
 2. Comment on the issue to let others know you plan to work on it.
 3. Check whether anyone else is already assigned or working on the issue and coordinate with them so work isn't duplicated.
 
@@ -49,7 +49,7 @@ For small bug fixes, documentation clarifications, or rate-card updates, a quick
 
 For larger or architectural changes, align with maintainers on the issue **before** writing full implementations—especially when proposing:
 
-- **New `SandboxProvider` adapters:** Confirm the target provider's `CapabilityDescriptor` (`OsEnvironment`, `IsolationTier`, supported `EgressCapability` modes, `Command` vs. `Worker` support), credential resolution via `CredentialSource`, and billing model (`local`, `uptime`, or `active_cpu`).
+- **New `SandboxProvider` adapters:** Open a [Request a sandbox provider](https://github.com/windstreamai/hourglass/issues/new?template=sandbox-request.yml) issue to confirm the target provider's `CapabilityDescriptor` (`OsEnvironment`, `IsolationTier`, supported `EgressCapability` modes, `Command` vs. `Worker` support), credential resolution via `CredentialSource`, confirmed terminal teardown behavior, and billing model (`local`, `uptime`, or `active_cpu`).
 - **Routing or capability-gate changes:** Routing in `hourglass` is strictly two-stage. A `RoutingStrategy` operates only on candidates that already passed the capability gate and must never downgrade isolation tier, OS environment, or egress posture.
 - **`Receipt` schema or telemetry sink additions:** Preserve strict separation between `in_path` (`Command`) and `out_of_band` (`Worker`) `measurement_vantage` cohorts, as well as dual cost accounting (`catalog_estimated_cost_usd` alongside `provider_reported_cost_usd`).
 - **HTTP gateway (`hourglass serve`) or MCP (`hourglass mcp`) surface changes:** Every `/v1/*` route, [`openapi.json`](./openapi.json) schema, and `hourglass mcp` tool must remain in 1:1 parity.

@@ -1,0 +1,35 @@
+name: Sandbox provider request
+description: Request support or benchmarks for a sandbox provider
+title: "Sandbox request: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before opening a new issue, please check [open sandbox requests](https://github.com/windstreamai/hourglass/issues?q=is%3Aissue+is%3Aopen+in%3Atitle+%22Sandbox+request%22) and the [built-in providers in `README.md`](https://github.com/windstreamai/hourglass/blob/main/README.md#what-changes-when-you-switch-providers) to see if this provider is already supported or requested.
+  - type: input
+    id: provider
+    attributes:
+      label: Sandbox provider & docs
+      description: Provider name and link to its website or API/SDK documentation.
+      placeholder: "Provider name — https://docs.example.com"
+    validations:
+      required: true
+  - type: textarea
+    id: goal
+    attributes:
+      label: What are you trying to run?
+      description: Describe the agent or software-factory workloads you want to run on this provider and why it is a good fit.
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Isolation, networking, pricing, or API notes
+      description: Any helpful details if you know them — OS (Linux / macOS), isolation boundary (container, gVisor, microVM), outbound network controls, pricing model, or teardown behavior.
+    validations:
+      required: false
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for suggesting a sandbox provider! Want to implement or benchmark it yourself? [`CONTRIBUTING.md`](https://github.com/windstreamai/hourglass/blob/main/CONTRIBUTING.md) walks through adapter setup, conformance tests, [`providers.toml`](https://github.com/windstreamai/hourglass/blob/main/providers.toml) rate cards, and the [post-destroy egress benchmark](https://github.com/windstreamai/hourglass/blob/main/benchmarks/teardown-beacon/README.md).
