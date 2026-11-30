@@ -1877,6 +1877,7 @@ mod tests {
             }
         }
 
+        #[allow(clippy::result_large_err)]
         fn check_bearer(&self, req: &WireRequest) -> Result<(), ResponseTemplate> {
             let expected_header = format!("Bearer {}", self.expected_api_key);
             let actual = req
@@ -2474,7 +2475,7 @@ mod tests {
         assert!(!created.receipt.cold_start);
         assert_eq!(created.receipt.timings.provision_ms, Some(10));
         assert_eq!(created.receipt.cost.billing_model, BillingModel::ActiveCpu);
-        assert_eq!(created.receipt.cost.pricing_catalog_version, "2026.11.1");
+        assert_eq!(created.receipt.cost.pricing_catalog_version, "2026.11.2");
 
         // Simulate idle wall-clock time between create and exec; active-CPU accounting must NOT include it.
         tokio::time::sleep(Duration::from_millis(80)).await;

@@ -1,186 +1,89 @@
-<img width="1680" height="561" alt="hourglass" src="https://github.com/user-attachments/assets/78d99701-3411-486a-af33-b82b47cfc550" />
+<img width="1680" height="561" alt="Hourglass" src="https://github.com/user-attachments/assets/78d99701-3411-486a-af33-b82b47cfc550" />
 
 # Hourglass
 
-**OpenRouter for Sandboxes** — an open-source capability-gated Rust router, CLI, HTTP/SSE gateway, and MCP tool server for AI agent sandbox execution.
-
+[![CI](https://github.com/windstreamai/hourglass/actions/workflows/ci.yml/badge.svg)](https://github.com/windstreamai/hourglass/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
 
----
+On one Mac, **starting a Docker sandbox took 3.4× as long as running `echo ok` inside it**. Across 30 trials, the medians were 116 ms to start and 34 ms to execute.
 
-## Why `hourglass`?
+Hourglass is an open-source sandbox router for AI agents. Each operation produces a receipt so you can compare latency, failures, and estimated cost across providers.
 
-AI coding agents and tool-use runtimes face fragmented sandbox APIs, opaque cold-start latencies, and incompatible billing models (`local` containers vs. `uptime`-billed microVMs vs. `active_cpu` containers). `hourglass` provides a single capability-gated execution and accounting layer across local and cloud sandbox backends:
+## One command in a fresh sandbox
 
-- **Capability Gate as a Hard Security Boundary:** Routing is strictly two-stage. Every provisioning request first passes a pure capability filter (`mode`, `os_environment`, ordered `isolation_tier`, `egress` posture, and `resources`) before any `RoutingStrategy` (`explicit`, `fallback_chain`, or `weighted_split`) selects a candidate. A routing policy can never downgrade isolation or network posture.
-- **Two First-Class Workload Topologies (`InPath` vs. `OutOfBand`):**
-  - **`Command` mode (`in_path`):** Imperative RPC (`create`, `exec` over JSON or unbuffered SSE, `/workspace`-confined binary `write_file` / `read_file`, `status`, `destroy`) with router-observed latency receipts on every call.
-  - **`Worker` mode (`out_of_band`):** Long-lived outbound daemon or runner hosting (`spawn_worker`, `status`, graceful `SIGTERM` `drain`, `destroy`) with explicit lifecycle vantage separation so `in_path` and `out_of_band` timings are never conflated.
-- **Two-Plane Credential Isolation & Scrubbed `Receipt`s:** Provider control-plane tokens (`FLY_API_TOKEN`, `E2B_API_KEY`, `CLOUDFLARE_SANDBOX_API_KEY`) stay strictly server-side (`allow_byok = false` in v0.1.0) and never enter guest environments. Guest `env` (`SecretEnvMap`) is write-only, and upstream errors are classified into closed `FailureCode` + `DiagnosticStep` enums so raw error bodies and secrets never leak into responses, logs, or telemetry sinks.
-- **Standardized Cost, Latency & Reliability Accounting:** Every operation emits a scrubbed `Receipt` pairing deterministic catalog estimates (`providers.toml`) alongside `provider_reported_cost_usd`, persisted to bundled SQLite WAL (`local_ledger`), stateless `stdout_jsonl` / `otel`, or remote `http` NDJSON sinks.
+Each trial started a new `alpine:3.20` container, wrote a 1 KiB file, read it back and verified the contents, ran `sh -lc 'echo ok'`, then destroyed the container. All 150 operations succeeded. Measured November 29, 2026 on Apple Silicon, macOS 15.7.9, Docker Engine 29.9.2.
 
----
+| Operation | Median | p95 |
+| --- | ---: | ---: |
+| Start a fresh container | 116 ms | 135 ms |
+| Write or read 1 KiB (per operation) | 38 ms | 49 ms |
+| Run the command | 34 ms | 45 ms |
+| Destroy the container | 78 ms | 93 ms |
 
-## Supported Providers (`v0.1.0`)
+What if the agent needs the sandbox again five seconds later? Keeping it saved a median **190 ms** on the next passing test across ten paired Docker trials. [Reuse experiment and raw data](./benchmarks/reuse/README.md)
 
-Output from `hourglass --config hourglass.example.toml providers --format markdown`:
+### Cloud full-lifecycle baseline (`create` → `exec` → verified teardown)
 
-| Provider                           | Enabled | Configured | OS    | Isolation | Cmd | Worker | Egress     | Secret Proxy | Billing    | vCPU/s (USD) | Mem GiB/s (USD) | Disk GiB/s (USD) | Base/Inv (USD) |
-| :--------------------------------- | :------ | :--------- | :---- | :-------- | :-- | :----- | :--------- | :----------- | :--------- | -----------: | --------------: | ---------------: | -------------: |
-| docker (Docker Engine (Local))     | yes     | yes        | linux | container | yes | yes    | none, full | no           | local      |  $0.00000000 |     $0.00000000 |      $0.00000000 |    $0.00000000 |
-| fly (Fly Machines)                 | no      | no         | linux | micro_vm  | yes | yes    | full       | no           | uptime     |  $0.00000075 |     $0.00000193 |      $0.00000006 |    $0.00000000 |
-| e2b (E2B Sandboxes)                | no      | no         | linux | micro_vm  | yes | no     | full       | no           | uptime     |  $0.00001400 |     $0.00000450 |      $0.00000000 |    $0.00000000 |
-| cloudflare (Cloudflare Containers) | no      | no         | linux | micro_vm  | yes | yes    | none, full | yes          | active_cpu |  $0.00002000 |     $0.00000250 |      $0.00000007 |    $0.00000000 |
+Measured from a single `us-east` (`iad`) cloud origin across five rounds per provider (`45/45` runs). Each run created a fresh sandbox, executed `uname -srm`, triggered teardown, and polled until the remote control plane confirmed termination (`404`, `TERMINATED`, `DESTROYED`, or exit `137`). Eight providers ran Linux `x86_64` sandboxes; Namespace Cloud booted virtualized Apple Silicon macOS (`macOS 15.7.5`, virtualized `Apple M5 Pro`, `6 vCPU / 14 GiB`).
 
-_Pricing catalog version: `2026.11.1`_
+| Cloud provider | Guest kernel (`uname -srm`) | Isolation | Lifecycle `p50` | `min`–`max` |
+| --- | --- | --- | ---: | ---: |
+| E2B Sandboxes (`e2b`) | `Linux 6.1.189+ x86_64` | MicroVM | 581 ms | 470–638 ms |
+| Daytona Sandboxes (`daytona`) | `Linux 6.8 / 6.17 / 7.0-generic x86_64` | Container | 1,229 ms | 1,153–1,563 ms |
+| Modal Sandboxes (`modal`) | `Linux 4.19.0-gvisor x86_64` | gVisor | 1,347 ms | 1,223–1,785 ms |
+| Blaxel Sandboxes (`blaxel`) | `Linux 6.12.114 x86_64` | MicroVM | 1,598 ms | 1,445–1,732 ms |
+| Boat.dev Sandboxes (`boat`) | `Linux 6.8.0-117-generic x86_64` | MicroVM | 1,715 ms | 1,476–1,970 ms |
+| Cloudflare Containers (`cloudflare`) | `Linux 6.18.64-cloudflare-microvm-2026.11.44 x86_64` | MicroVM | 1,724 ms | 1,527–3,055 ms |
+| Tensorlake Sandboxes (`tensorlake`) | `Linux 7.0.7 x86_64` | MicroVM | 2,503 ms | 2,448–2,887 ms |
+| Fly Machines (`fly`, cold create) | `Linux 6.12.119-fly x86_64` | MicroVM | 4,621 ms | 3,847–4,787 ms |
+| Namespace Cloud (`namespace`, macOS) | `Darwin 24.6.0 arm64` | MicroVM (Apple Silicon) | 26,904 ms | 26,598–27,398 ms |
 
----
+Time-to-output alone hides most of the lifecycle. Daytona returned `uname -srm` in **248 ms** (`117 ms` provision + `131 ms` exec) and spent **981 ms** (`80%`) tearing down; Blaxel provisioned in **228 ms** and spent **1,132 ms** tearing down; Namespace booted macOS in **11,734 ms**, ran `uname -srm` in **266 ms**, and spent **14,649 ms** shutting down.
 
-## Live Benchmark (`hourglass bench`)
+### Does `await destroy()` mean the sandbox is dead?
 
-Unedited output captured on Apple Silicon macOS with Docker Engine `29.9.2` (`alpine:3.20`, 3 end-to-end trials of `create -> write_file 1 KiB -> read_file verify -> exec sh -lc "echo ok" -> destroy`):
+Not always. When each guest ran concurrent **1 Hz** and **200 ms** outbound HTTPS loops to an external collector during teardown, synchronous control planes (`docker`, `e2b`, `modal`, `tensorlake`, `cloudflare`, `fly`) severed execution before resolving, leaving a **0 ms** post-ACK zombie egress window. Asynchronous control planes returned early while the VM retained scheduled vCPUs and live internet egress: Boat.dev's `202 Accepted` (`273 ms`; `404` at `643 ms`) delivered outbound packets for **0.80 s** (`798 ms`) after resolving (including **0.43 s** of in-flight WAN arrival from `CDG` after `GET 404`), Blaxel's `200 OK` (`81 ms`) for **1.14 s**, and Namespace macOS's `200 OK` (`224 ms`) delivered **63 post-destroy HTTPS requests** for **13.87 s** (`13.9 s`) before reaching `DESTROYED` at `14.73 s` (`cloudflare` ran with `--egress none` and severed in-band `/exec` at `+50 ms`; `daytona`'s default Tier-1 perimeter reset unallowlisted `*.workers.dev` TLS handshakes). Hourglass polls every adapter to confirmed terminal state before sealing a teardown receipt, eliminating optimistic-ACK VM shutdown windows (`13.87 s` on Namespace, `1.14 s` on Blaxel) and leaving at most sub-second in-flight WAN packet drain on asynchronous `202 Accepted` endpoints (`~0.43 s` post-`404` on Boat). [Post-destroy zombie egress experiment and full 10-provider table](./benchmarks/teardown-beacon/README.md)
 
-```bash
-hourglass --config hourglass.example.toml bench --providers docker --iterations 3 --ledger :memory: --format markdown
-```
+| Teardown contract | Providers | Destroy API ACK | Post-ACK zombie egress |
+| --- | --- | ---: | ---: |
+| Synchronous kill before `2xx` | `docker`, `e2b`, `modal`, `tensorlake`, `cloudflare`, `fly` | 90–1,733 ms | **0 ms** |
+| Explicit async `202 Accepted` | `boat` | 273 ms | **798 ms (0.80 s)** |
+| Optimistic `200 OK`, async VM shutdown | `blaxel` | 81 ms | **1,136 ms (1.14 s)** |
+| Optimistic `200 OK`, async VM shutdown (macOS) | `namespace` | 224 ms | **13,865 ms (13.87 s)** |
 
-| Provider | Mode    | Vantage | Billing |        Success | Cold Prov p50/p95 | Warm Prov p50/p95 |   Exec p50/p95 | File I/O p50/p95 | Drain p50/p95 | Teardown p50/p95 | Catalog Est. (USD) | Provider Rep. (USD) |
-| :------- | :------ | :------ | :------ | -------------: | ----------------: | ----------------: | -------------: | ---------------: | ------------: | ---------------: | -----------------: | ------------------: |
-| docker   | command | in_path | local   | 100.0% (15/15) |  141.0 / 376.0 ms |               n/a | 40.0 / 40.0 ms |   38.0 / 57.0 ms |           n/a |  82.0 / 112.0 ms |          $0.000000 |                 n/a |
+## What changes when you switch providers?
 
-_Pricing catalog `2026.11.1` — cohorts strictly separated by `(provider, mode, measurement_vantage)`._
+Ask Hourglass for a worker with outbound networking disabled and Docker, Cloudflare, Modal, Daytona, or Namespace can run it. Require microVM isolation as well and Docker, Daytona, and Modal (`gvisor`) are filtered out before routing. Require `--os macos` and Hourglass routes exclusively to Namespace Cloud on Apple Silicon.
 
-> **Multi-provider benchmarks:** `fly`, `e2b`, and `cloudflare` rows unlock automatically when `FLY_API_TOKEN`, `E2B_API_KEY`, and `CLOUDFLARE_SANDBOX_URL` + `CLOUDFLARE_SANDBOX_API_KEY` are exported:
-> ```bash
-> hourglass bench --providers docker,fly,e2b,cloudflare --iterations 5 --output bench-report.md
-> ```
+| Hourglass adapter | OS | Isolation | Workloads | Outbound networking | Hourglass cost model |
+| --- | --- | --- | --- | --- | --- |
+| Docker Engine (`docker`) | Linux | Container | Commands, workers | On or off | Local hardware |
+| Fly Machines (`fly`) | Linux | MicroVM | Commands, workers | On | Uptime |
+| E2B Sandboxes (`e2b`) | Linux | MicroVM | Commands | On | Uptime |
+| Cloudflare Containers (`cloudflare`) | Linux | MicroVM | Commands, workers | On or off | Active CPU |
+| Modal Sandboxes (`modal`) | Linux | gVisor | Commands, workers | On or off | Active CPU |
+| Daytona Sandboxes (`daytona`) | Linux | Container | Commands, workers | On or off | Uptime |
+| Blaxel Sandboxes (`blaxel`) | Linux | MicroVM | Commands, workers | On | Active CPU |
+| Tensorlake Sandboxes (`tensorlake`) | Linux | MicroVM | Commands | On, allowlist, or off | Active CPU |
+| Boat.dev Sandboxes (`boat`) | Linux | MicroVM | Commands, workers | On | Uptime |
+| Namespace Cloud (`namespace`) | macOS | MicroVM | Commands, workers | On or off | Uptime |
 
----
+How much is one more sandbox start worth? Once you exceed boat’s included starts, a single $0.03 start costs as much as **50 minutes** on its default 4-vCPU VM at $0.036/hour. Hourglass receipts estimate resource costs from a catalog. Start fees, billing minimums, and standby storage can change the bill. [Boat pricing](https://docs.boat.dev/pricing) · [Billing notes for all six new adapters](./benchmarks/reuse/README.md#what-costs-money-between-tool-calls) · [Hourglass rate card](./providers.toml)
 
-## Quickstart
+## Run the same benchmark
 
-### 1. Build & Configure (Zero Cloud API Keys Required)
+With Rust installed and Docker running, you can reproduce the trial from the repository root and save the results as Markdown. The local run needs no cloud credentials.
 
-```bash
+```sh
 cargo build --release -p hourglass-cli
-cp hourglass.example.toml hourglass.toml
+./target/release/hourglass --config hourglass.example.toml bench \
+  --providers docker --iterations 30 --ledger :memory: --output bench-report.md
 ```
 
-`hourglass.example.toml` enables local `docker` out of the box (`providers.docker.enabled = true`) and keeps cloud adapters disabled (`enabled = false`) until you opt in.
+To compare cloud providers, configure their credentials and pass their IDs (`fly`, `e2b`, `cloudflare`, `modal`, `daytona`, `blaxel`, `tensorlake`, `boat`, or `namespace`) to `--providers`. Use `--mode worker` for a separate test that starts, checks, drains, and destroys a long-lived worker, or `--os macos` on `hourglass sandbox create` to target Apple Silicon macOS. [Provider configuration](./hourglass.example.toml) · [Cloudflare bridge](./bridges/cloudflare-worker/README.md) · [Modal bridge](./bridges/modal-node/README.md)
 
-### 2. Inspect Providers, Benchmark & Query Receipt Stats
+To run your own workload, use `hourglass sandbox` from the CLI, `hourglass serve` for HTTP and streaming output, or `hourglass mcp` to give an agent the same sandbox tools. [HTTP API](./openapi.json)
 
-```bash
-# List providers, capability descriptors, and rate cards (markdown or json)
-./target/release/hourglass providers
-./target/release/hourglass providers --format json
+Does it take longer to destroy a sandbox than to run a command on your setup, too? Share your table with the image or template, trial count, and cloud region or local hardware so others can reproduce it. [Share a benchmark](https://github.com/windstreamai/hourglass/issues/new)
 
-# Run reproducible benchmarks into the local SQLite WAL receipt ledger (.hourglass/receipts.db)
-./target/release/hourglass bench --providers docker --iterations 3
-
-# Re-query historical p50/p95 latency, reliability, and dual-cost summaries at any time
-./target/release/hourglass stats
-./target/release/hourglass stats --provider docker --mode command --format json
-```
-
-### 3. Imperative Sandbox CLI (`hourglass sandbox`)
-
-Every operation routes through `SandboxRouter` and returns `{ "data": ..., "receipt": ... }` (`--format pretty` or `--format json`), working seamlessly across separate CLI invocations:
-
-```bash
-# Create a Command-mode sandbox
-./target/release/hourglass sandbox create --provider docker --image alpine:3.20
-
-# Write & read files confined under /workspace, execute commands, check status, and destroy
-./target/release/hourglass sandbox write-file <SANDBOX_ID> --path /workspace/hello.txt --contents "hello hourglass"
-./target/release/hourglass sandbox read-file  <SANDBOX_ID> --path /workspace/hello.txt
-./target/release/hourglass sandbox exec       <SANDBOX_ID> -- sh -lc "cat /workspace/hello.txt"
-./target/release/hourglass sandbox status     <SANDBOX_ID>
-./target/release/hourglass sandbox destroy    <SANDBOX_ID>
-```
-
----
-
-## HTTP/SSE Gateway (`hourglass serve`) & OpenAPI 3.1
-
-Start the Axum HTTP/SSE gateway (backed by constant-time SHA-256 + `subtle::ConstantTimeEq` Bearer authentication when `HOURGLASS_API_KEY` is set):
-
-```bash
-export HOURGLASS_API_KEY="replace-with-strong-gateway-secret"
-./target/release/hourglass serve --bind 127.0.0.1:8080
-```
-
-| Method & Path                    | Description                                                                                  |
-| :------------------------------- | :------------------------------------------------------------------------------------------- |
-| `GET /health`                    | Unauthenticated liveness probe (`{"ok": true, "version": "0.1.0"}`)                          |
-| `GET /openapi.json`              | OpenAPI `3.1.0` specification (tracked at [`openapi.json`](./openapi.json))                  |
-| `GET /v1/providers`              | Registered provider `CapabilityDescriptor`s, `ProviderRateCard`s, and default strategy       |
-| `POST /v1/sandboxes`             | Provision a `Command` or `Worker` sandbox -> `201 OutcomeEnvelope<SandboxHandle>`            |
-| `GET /v1/sandboxes/{id}`         | Query sandbox lifecycle status -> `OutcomeEnvelope<SandboxStatus>`                           |
-| `POST /v1/sandboxes/{id}/exec`   | Execute command -> JSON `OutcomeEnvelope<ExecOutput>` or unbuffered SSE (`Accept: text/event-stream`) |
-| `PUT /v1/sandboxes/{id}/files`   | Write binary-safe file (`contents_b64` or `contents`) -> `OutcomeEnvelope<FileWriteAck>`     |
-| `GET /v1/sandboxes/{id}/files`   | Read base64-encoded file (`?path=/workspace/...`) -> `OutcomeEnvelope<FileReadApiResponse>`  |
-| `POST /v1/sandboxes/{id}/drain`  | Initiate graceful `Worker` drain -> `OutcomeEnvelope<SandboxStatus>`                         |
-| `DELETE /v1/sandboxes/{id}`      | Destroy sandbox instance -> `OutcomeEnvelope<DestroyAck>`                                    |
-| `GET /v1/stats`                  | Query `(provider, mode, measurement_vantage)` summaries from `LocalLedgerSink`               |
-
----
-
-## MCP Tool Server (`hourglass mcp`)
-
-`hourglass mcp` runs a newline-delimited JSON-RPC 2.0 MCP server over `stdio`, projecting the exact 9 `/v1/*` operations and `OutcomeEnvelope` / `Receipt` schemas of `hourglass serve` (`list_providers`, `create_sandbox`, `get_sandbox_status`, `exec_sandbox`, `write_sandbox_file`, `read_sandbox_file`, `drain_sandbox`, `destroy_sandbox`, `query_stats`) with all diagnostic logs directed strictly to `stderr`.
-
-Add `hourglass` to **Claude Code**, **Codex**, **Cursor**, or **Antigravity** MCP configuration:
-
-```json
-{
-  "mcpServers": {
-    "hourglass": {
-      "command": "/path/to/hourglass",
-      "args": ["--config", "/path/to/hourglass.toml", "mcp"],
-      "env": {
-        "FLY_API_TOKEN": "${FLY_API_TOKEN}",
-        "E2B_API_KEY": "${E2B_API_KEY}",
-        "CLOUDFLARE_SANDBOX_URL": "${CLOUDFLARE_SANDBOX_URL}",
-        "CLOUDFLARE_SANDBOX_API_KEY": "${CLOUDFLARE_SANDBOX_API_KEY}"
-      }
-    }
-  }
-}
-```
-
----
-
-## Companion Cloudflare Containers Bridge (`bridges/cloudflare-worker/`)
-
-[`bridges/cloudflare-worker/`](./bridges/cloudflare-worker/README.md) provides a zero-dependency TypeScript Cloudflare Worker + Durable Object Containers bridge pairing 1:1 with `[providers.cloudflare]` (`active_cpu` billing):
-
-```bash
-cd bridges/cloudflare-worker
-wrangler secret put SANDBOX_API_KEY
-wrangler deploy
-
-# Run offline bridge conformance & canary-scrubbing unit tests (Node.js >= 22.6)
-node --test test/bridge.test.ts
-```
-
----
-
-## Workspace Layout & Testing
-
-- `crates/hourglass-core`: Capability descriptors, `SandboxProvider` trait, conformance & canary-scrubbing harness, `SandboxRouter` + strategies, `Receipt` scrubber, `PricingCatalog`, and adapters (`docker`, `fly`, `e2b`, `cloudflare`).
-- `crates/hourglass-server`: Shared `GatewayService`, Axum HTTP + unbuffered SSE routes, constant-time Bearer auth, and OpenAPI `3.1.0` generator.
-- `crates/hourglass-cli`: `hourglass` binary (`serve`, `bench`, `stats`, `providers`, `sandbox`, `mcp`).
-- `bridges/cloudflare-worker`: Companion Wrangler Durable Object container HTTP bridge.
-- `providers.toml` & `hourglass.example.toml`: Versioned OSS provider rate card (`2026.11.1`) and documented zero-key starter config.
-
-```bash
-cargo test --workspace
-cd bridges/cloudflare-worker && node --test test/bridge.test.ts
-```
-
----
-
-## License
-
-Copyright 2026 Wind Stream, Inc. Licensed under the Apache License, Version 2.0 (see [LICENSE](./LICENSE) and [NOTICE](./NOTICE)).
+[Contributing](./CONTRIBUTING.md) · [Apache 2.0 license](./LICENSE) · [Notices](./NOTICE)

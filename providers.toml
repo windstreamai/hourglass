@@ -1,6 +1,6 @@
 # Hourglass OSS Provider Rate Card
 # Used to compute deterministic catalog_estimated_cost_usd alongside provider_reported_cost_usd.
-pricing_catalog_version = "2026.11.1"
+pricing_catalog_version = "2026.11.2"
 
 [providers.docker]
 display_name = "Docker Engine (Local)"
@@ -32,4 +32,52 @@ billing_model = "active_cpu"
 vcpu_per_second_usd = 0.00002000
 memory_gb_per_second_usd = 0.00000250
 disk_gb_per_second_usd = 0.00000007
+base_invocation_usd = 0.0
+
+[providers.modal]
+display_name = "Modal Sandboxes"
+billing_model = "active_cpu"
+vcpu_per_second_usd = 0.00001310
+memory_gb_per_second_usd = 0.00000222
+disk_gb_per_second_usd = 0.0
+base_invocation_usd = 0.0
+
+[providers.daytona]
+display_name = "Daytona Sandboxes"
+billing_model = "uptime"
+vcpu_per_second_usd = 0.00001400
+memory_gb_per_second_usd = 0.00000450
+disk_gb_per_second_usd = 0.00000003
+base_invocation_usd = 0.0
+
+[providers.blaxel]
+display_name = "Blaxel Sandboxes"
+billing_model = "active_cpu"
+vcpu_per_second_usd = 0.00001200
+memory_gb_per_second_usd = 0.00000300
+disk_gb_per_second_usd = 0.0
+base_invocation_usd = 0.0
+
+[providers.tensorlake]
+display_name = "Tensorlake Sandboxes"
+billing_model = "active_cpu"
+vcpu_per_second_usd = 0.00001100
+memory_gb_per_second_usd = 0.00000280
+disk_gb_per_second_usd = 0.00000005
+base_invocation_usd = 0.0
+
+[providers.boat]
+display_name = "Boat.dev Sandboxes"
+billing_model = "uptime"
+vcpu_per_second_usd = 0.00000250
+memory_gb_per_second_usd = 0.00000125
+disk_gb_per_second_usd = 0.0
+base_invocation_usd = 0.0
+
+[providers.namespace]
+display_name = "Namespace Cloud (macOS)"
+billing_model = "uptime"
+vcpu_per_second_usd = 0.00025000
+memory_gb_per_second_usd = 0.0
+disk_gb_per_second_usd = 0.0
 base_invocation_usd = 0.0

@@ -132,6 +132,39 @@ pub enum ProviderCredentials {
         sandbox_url: String,
         sandbox_api_key: String,
     },
+    Modal {
+        sandbox_url: String,
+        sandbox_api_key: String,
+        app_name: Option<String>,
+    },
+    Daytona {
+        api_key: String,
+        api_base_url: String,
+        toolbox_base_url: String,
+        target: Option<String>,
+    },
+    Blaxel {
+        api_key: String,
+        api_base_url: String,
+        workspace: Option<String>,
+        region: Option<String>,
+    },
+    Tensorlake {
+        api_key: String,
+        api_base_url: String,
+        sandbox_domain: String,
+    },
+    Boat {
+        api_key: String,
+        api_base_url: String,
+        machine_type: Option<String>,
+    },
+    Namespace {
+        api_token: String,
+        api_base_url: String,
+        region: Option<String>,
+        macos_arch: String,
+    },
     Custom {
         provider_id: String,
         endpoint_url: Option<String>,
@@ -149,6 +182,14 @@ impl ProviderCredentials {
             Self::Cloudflare {
                 sandbox_api_key, ..
             } => Some(sandbox_api_key.as_str()),
+            Self::Modal {
+                sandbox_api_key, ..
+            } => Some(sandbox_api_key.as_str()),
+            Self::Daytona { api_key, .. } => Some(api_key.as_str()),
+            Self::Blaxel { api_key, .. } => Some(api_key.as_str()),
+            Self::Tensorlake { api_key, .. } => Some(api_key.as_str()),
+            Self::Boat { api_key, .. } => Some(api_key.as_str()),
+            Self::Namespace { api_token, .. } => Some(api_token.as_str()),
             Self::Custom { bearer_token, .. } => bearer_token.as_deref(),
         }
     }
@@ -182,6 +223,72 @@ impl fmt::Debug for ProviderCredentials {
                 .debug_struct("Cloudflare")
                 .field("sandbox_url", sandbox_url)
                 .field("sandbox_api_key", &REDACTED_CREDENTIAL)
+                .finish(),
+            Self::Modal {
+                sandbox_url,
+                app_name,
+                ..
+            } => f
+                .debug_struct("Modal")
+                .field("sandbox_url", sandbox_url)
+                .field("sandbox_api_key", &REDACTED_CREDENTIAL)
+                .field("app_name", app_name)
+                .finish(),
+            Self::Daytona {
+                api_base_url,
+                toolbox_base_url,
+                target,
+                ..
+            } => f
+                .debug_struct("Daytona")
+                .field("api_key", &REDACTED_CREDENTIAL)
+                .field("api_base_url", api_base_url)
+                .field("toolbox_base_url", toolbox_base_url)
+                .field("target", target)
+                .finish(),
+            Self::Blaxel {
+                api_base_url,
+                workspace,
+                region,
+                ..
+            } => f
+                .debug_struct("Blaxel")
+                .field("api_key", &REDACTED_CREDENTIAL)
+                .field("api_base_url", api_base_url)
+                .field("workspace", workspace)
+                .field("region", region)
+                .finish(),
+            Self::Tensorlake {
+                api_base_url,
+                sandbox_domain,
+                ..
+            } => f
+                .debug_struct("Tensorlake")
+                .field("api_key", &REDACTED_CREDENTIAL)
+                .field("api_base_url", api_base_url)
+                .field("sandbox_domain", sandbox_domain)
+                .finish(),
+            Self::Boat {
+                api_base_url,
+                machine_type,
+                ..
+            } => f
+                .debug_struct("Boat")
+                .field("api_key", &REDACTED_CREDENTIAL)
+                .field("api_base_url", api_base_url)
+                .field("machine_type", machine_type)
+                .finish(),
+            Self::Namespace {
+                api_base_url,
+                region,
+                macos_arch,
+                ..
+            } => f
+                .debug_struct("Namespace")
+                .field("api_token", &REDACTED_CREDENTIAL)
+                .field("api_base_url", api_base_url)
+                .field("region", region)
+                .field("macos_arch", macos_arch)
                 .finish(),
             Self::Custom {
                 provider_id,
@@ -330,6 +437,134 @@ impl CredentialSource for EnvConfigCredentialSource {
                     sandbox_api_key,
                 })
             }
+            "modal" => {
+                let modal_cfg = &self.config.providers.modal;
+                let sandbox_url = match self.read_var("MODAL_SANDBOX_URL") {
+                    Some(url) => url,
+                    None => modal_cfg
+                        .sandbox_url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .ok_or_else(|| {
+                            HourglassError::config(ConfigErrorKind::MissingEnvVar {
+                                provider_id: "modal".to_string(),
+                                var_name: "MODAL_SANDBOX_URL",
+                            })
+                        })?,
+                };
+                let sandbox_api_key = self.require_var("modal", "MODAL_SANDBOX_API_KEY")?;
+                Ok(ProviderCredentials::Modal {
+                    sandbox_url,
+                    sandbox_api_key,
+                    app_name: modal_cfg.app_name.clone(),
+                })
+            }
+            "daytona" => {
+                let api_key = self.require_var("daytona", "DAYTONA_API_KEY")?;
+                let cfg = &self.config.providers.daytona;
+                Ok(ProviderCredentials::Daytona {
+                    api_key,
+                    api_base_url: cfg
+                        .api_base_url
+                        .clone()
+                        .unwrap_or_else(|| "https://app.daytona.io/api".to_string()),
+                    toolbox_base_url: cfg
+                        .toolbox_base_url
+                        .clone()
+                        .unwrap_or_else(|| "https://proxy.app.daytona.io/toolbox".to_string()),
+                    target: cfg.target.clone(),
+                })
+            }
+            "blaxel" => {
+                let api_key = match self.read_var("BLAXEL_API_KEY") {
+                    Some(k) => k,
+                    None => self
+                        .read_var("BL_API_KEY")
+                        .ok_or_else(|| {
+                            HourglassError::config(ConfigErrorKind::MissingEnvVar {
+                                provider_id: "blaxel".to_string(),
+                                var_name: "BLAXEL_API_KEY",
+                            })
+                        })?,
+                };
+                let cfg = &self.config.providers.blaxel;
+                let workspace = self
+                    .read_var("BLAXEL_WORKSPACE")
+                    .or_else(|| self.read_var("BL_WORKSPACE"))
+                    .or_else(|| cfg.workspace.clone());
+                Ok(ProviderCredentials::Blaxel {
+                    api_key,
+                    api_base_url: cfg
+                        .api_base_url
+                        .clone()
+                        .unwrap_or_else(|| "https://api.blaxel.ai/v0".to_string()),
+                    workspace,
+                    region: cfg.region.clone(),
+                })
+            }
+            "tensorlake" => {
+                let api_key = self.require_var("tensorlake", "TENSORLAKE_API_KEY")?;
+                let cfg = &self.config.providers.tensorlake;
+                Ok(ProviderCredentials::Tensorlake {
+                    api_key,
+                    api_base_url: cfg
+                        .api_base_url
+                        .clone()
+                        .unwrap_or_else(|| "https://api.tensorlake.ai".to_string()),
+                    sandbox_domain: cfg
+                        .sandbox_domain
+                        .clone()
+                        .unwrap_or_else(|| "sandbox.tensorlake.ai".to_string()),
+                })
+            }
+            "boat" => {
+                let api_key = self.require_var("boat", "BOAT_API_KEY")?;
+                let cfg = &self.config.providers.boat;
+                Ok(ProviderCredentials::Boat {
+                    api_key,
+                    api_base_url: cfg
+                        .api_base_url
+                        .clone()
+                        .unwrap_or_else(|| "https://boat.dev/api/v1".to_string()),
+                    machine_type: cfg.machine_type.clone(),
+                })
+            }
+            "namespace" => {
+                let raw_token = self.require_var("namespace", "NAMESPACE_API_TOKEN")?;
+                let api_token = if raw_token.trim_start().starts_with('{') {
+                    serde_json::from_str::<serde_json::Value>(&raw_token)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("bearer_token")
+                                .or_else(|| v.get("bearerToken"))
+                                .or_else(|| v.get("token"))
+                                .and_then(|s| s.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        })
+                        .unwrap_or(raw_token)
+                } else {
+                    raw_token
+                };
+                let cfg = &self.config.providers.namespace;
+                let region = cfg.region.clone().unwrap_or_else(|| "us".to_string());
+                let api_base_url = self
+                    .read_var("NAMESPACE_SANDBOX_URL")
+                    .or_else(|| cfg.api_base_url.clone())
+                    .unwrap_or_else(|| format!("https://{region}.compute.namespaceapis.com"));
+                Ok(ProviderCredentials::Namespace {
+                    api_token,
+                    api_base_url,
+                    region: Some(region),
+                    macos_arch: cfg
+                        .macos_arch
+                        .clone()
+                        .unwrap_or_else(|| "arm64".to_string()),
+                })
+            }
             other => {
                 let extra = self.config.providers.extra.get(other).ok_or_else(|| {
                     HourglassError::config(ConfigErrorKind::UnknownProvider {
@@ -433,9 +668,48 @@ mod tests {
     }
 
     #[test]
+    fn env_credential_source_resolves_all_v0_2_providers_and_redacts_secrets() {
+        let mut cfg = HourglassConfig::default();
+        cfg.providers.modal.enabled = true;
+        cfg.providers.daytona.enabled = true;
+        cfg.providers.blaxel.enabled = true;
+        cfg.providers.tensorlake.enabled = true;
+        cfg.providers.boat.enabled = true;
+        cfg.providers.namespace.enabled = true;
+
+        let canary = "hg_v02_ctrl_secret_98765";
+        let env_map = BTreeMap::from([
+            (
+                "MODAL_SANDBOX_URL".to_string(),
+                "http://127.0.0.1:8788".to_string(),
+            ),
+            ("MODAL_SANDBOX_API_KEY".to_string(), canary.to_string()),
+            ("DAYTONA_API_KEY".to_string(), canary.to_string()),
+            ("BLAXEL_API_KEY".to_string(), canary.to_string()),
+            ("BLAXEL_WORKSPACE".to_string(), "ws-prod".to_string()),
+            ("TENSORLAKE_API_KEY".to_string(), canary.to_string()),
+            ("BOAT_API_KEY".to_string(), canary.to_string()),
+            ("NAMESPACE_API_TOKEN".to_string(), canary.to_string()),
+        ]);
+
+        let source = EnvConfigCredentialSource::with_env_map(cfg, env_map).unwrap();
+        let ctx = RequestAuthContext::default();
+
+        for id in ["modal", "daytona", "blaxel", "tensorlake", "boat", "namespace"] {
+            let creds = source.resolve(id, &ctx).unwrap_or_else(|e| panic!("resolve {id}: {e}"));
+            assert_eq!(creds.expose_control_plane_token(), Some(canary));
+            let dbg = format!("{creds:?}");
+            assert!(!dbg.contains(canary), "{id} leaked canary in Debug: {dbg}");
+            assert!(dbg.contains("[REDACTED]"));
+        }
+    }
+
+    #[test]
     fn env_credential_source_rejects_allow_byok_true_and_missing_tokens() {
-        let mut byok_cfg = HourglassConfig::default();
-        byok_cfg.allow_byok = true;
+        let byok_cfg = HourglassConfig {
+            allow_byok: true,
+            ..HourglassConfig::default()
+        };
         let err = EnvConfigCredentialSource::from_config(byok_cfg).unwrap_err();
         assert_eq!(err.failure_code(), FailureCode::AuthFailed);
 

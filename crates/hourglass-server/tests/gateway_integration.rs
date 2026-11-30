@@ -305,7 +305,7 @@ async fn openapi_parity_and_live_schema_validation() {
     let typed_providers: ProvidersListResponse =
         serde_json::from_value(providers_val).expect("deserialize ProvidersListResponse");
     assert_eq!(typed_providers.providers.len(), 2);
-    assert_eq!(typed_providers.pricing_catalog_version, "2026.11.1");
+    assert_eq!(typed_providers.pricing_catalog_version, "2026.11.2");
 
     let create_resp = client
         .post(format!("{base_url}/v1/sandboxes"))
@@ -448,9 +448,11 @@ async fn true_unbuffered_sse_exec_delivers_chunk_before_barrier_release() {
     });
 
     let cf_fake: Arc<dyn SandboxProvider> = Arc::new(FakeSandboxProvider::new("cloudflare"));
-    let mut cfg = HourglassConfig::default();
-    cfg.default_strategy = hourglass_core::RoutingStrategySpec::Explicit {
-        provider: "cloudflare".to_string(),
+    let cfg = HourglassConfig {
+        default_strategy: hourglass_core::RoutingStrategySpec::Explicit {
+            provider: "cloudflare".to_string(),
+        },
+        ..HourglassConfig::default()
     };
     let catalog = PricingCatalog::builtin().unwrap();
     let ledger = Arc::new(LocalLedgerSink::in_memory().unwrap());
@@ -639,7 +641,7 @@ async fn bearer_auth_byok_rejection_and_canary_scrubbing_across_all_error_paths(
     assert_eq!(health_resp.status(), 200);
     let health: HealthResponse = health_resp.json().await.unwrap();
     assert!(health.ok);
-    assert_eq!(health.version, "0.1.0");
+    assert_eq!(health.version, "0.2.0");
 
     let spec_resp = client
         .get(format!("{base_url}/openapi.json"))

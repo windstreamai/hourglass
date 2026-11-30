@@ -90,7 +90,7 @@ pub fn build_openapi_document() -> Value {
         "info": {
             "title": "Hourglass Sandbox Router API",
             "version": server_version(),
-            "description": "Capability-gated HTTP/SSE gateway for AI agent sandboxes across Docker, Fly Machines, E2B, and Cloudflare Containers with scrubbed cost, latency, and reliability receipts.",
+            "description": "Capability-gated HTTP/SSE gateway for AI agent sandboxes across Docker, Fly Machines, E2B, Cloudflare Containers, Modal, Daytona, Blaxel, Tensorlake, Boat.dev, and Namespace Cloud (macOS) with scrubbed cost, latency, and reliability receipts.",
             "license": {
                 "name": "Apache-2.0",
                 "identifier": "Apache-2.0"
@@ -481,7 +481,7 @@ fn build_openapi_core_schemas() -> Value {
                 },
                 "OsEnvironment": {
                     "type": "string",
-                    "enum": ["linux", "isolate_runtime"]
+                    "enum": ["linux", "macos", "isolate_runtime"]
                 },
                 "IsolationTier": {
                     "type": "string",
@@ -1089,4 +1089,21 @@ pub fn openapi_json_string() -> String {
         .expect("serialize OpenAPI 3.1.0 JSON specification");
     formatted.push('\n');
     formatted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn committed_openapi_json_matches_generator_byte_for_byte() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../openapi.json");
+        let committed = std::fs::read_to_string(&path).expect("read root openapi.json");
+        assert_eq!(
+            committed.as_bytes(),
+            openapi_json_string().as_bytes(),
+            "root openapi.json must match openapi_json_string() byte-for-byte"
+        );
+    }
 }

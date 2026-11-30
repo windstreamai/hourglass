@@ -10,10 +10,16 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use futures::future::BoxFuture;
 use futures::stream::{self, Stream, StreamExt};
+use hourglass_core::adapters::blaxel::BlaxelProvider;
+use hourglass_core::adapters::boat::BoatProvider;
 use hourglass_core::adapters::cloudflare::{CloudflareProvider, ExecEventStream};
+use hourglass_core::adapters::daytona::DaytonaProvider;
 use hourglass_core::adapters::docker::DockerProvider;
 use hourglass_core::adapters::e2b::E2bProvider;
 use hourglass_core::adapters::fly::FlyProvider;
+use hourglass_core::adapters::modal::ModalProvider;
+use hourglass_core::adapters::namespace::NamespaceProvider;
+use hourglass_core::adapters::tensorlake::TensorlakeProvider;
 use hourglass_core::router::SandboxRouter;
 use hourglass_core::telemetry::{
     LocalLedgerSink, ProviderBenchmarkSummary, ReceiptFilter, sink_from_config,
@@ -240,6 +246,16 @@ impl StreamingExecBackend for CloudflareProvider {
     }
 }
 
+impl StreamingExecBackend for ModalProvider {
+    fn exec_stream<'a>(
+        &'a self,
+        sandbox_id: &'a str,
+        req: &'a ExecRequest,
+    ) -> BoxFuture<'a, Result<ExecEventStream, HourglassError>> {
+        Box::pin(async move { ModalProvider::exec_stream(self, sandbox_id, req).await })
+    }
+}
+
 /// Shared Hourglass gateway service orchestrating providers, capability-gated routing,
 /// telemetry sinks, and ledger queries across both HTTP/SSE and MCP surfaces.
 pub struct GatewayService {
@@ -333,6 +349,57 @@ impl GatewayService {
             let cf_stream: Arc<dyn StreamingExecBackend> = cf;
             providers.push(cf_provider);
             streaming_backends.insert("cloudflare".to_string(), cf_stream);
+        }
+
+        if config.providers.modal.enabled {
+            let modal = Arc::new(
+                ModalProvider::new(Arc::clone(&credential_source))
+                    .with_pricing_catalog(catalog.clone()),
+            );
+            let modal_provider = Arc::clone(&modal) as Arc<dyn SandboxProvider>;
+            let modal_stream: Arc<dyn StreamingExecBackend> = modal;
+            providers.push(modal_provider);
+            streaming_backends.insert("modal".to_string(), modal_stream);
+        }
+
+        if config.providers.daytona.enabled {
+            providers.push(Arc::new(DaytonaProvider::with_config(
+                Arc::clone(&credential_source),
+                config.providers.daytona.clone(),
+                Some(catalog.clone()),
+            )));
+        }
+
+        if config.providers.blaxel.enabled {
+            providers.push(Arc::new(BlaxelProvider::with_config(
+                Arc::clone(&credential_source),
+                config.providers.blaxel.clone(),
+                Some(catalog.clone()),
+            )));
+        }
+
+        if config.providers.tensorlake.enabled {
+            providers.push(Arc::new(TensorlakeProvider::with_config(
+                Arc::clone(&credential_source),
+                config.providers.tensorlake.clone(),
+                Some(catalog.clone()),
+            )));
+        }
+
+        if config.providers.boat.enabled {
+            providers.push(Arc::new(BoatProvider::with_config(
+                Arc::clone(&credential_source),
+                config.providers.boat.clone(),
+                Some(catalog.clone()),
+            )));
+        }
+
+        if config.providers.namespace.enabled {
+            providers.push(Arc::new(NamespaceProvider::with_config(
+                Arc::clone(&credential_source),
+                config.providers.namespace.clone(),
+                Some(catalog.clone()),
+            )));
         }
 
         let router = Arc::new(SandboxRouter::new(

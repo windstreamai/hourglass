@@ -10,19 +10,16 @@
 # run `hourglass` out of the box with zero cloud API keys.
 
 # Post-Capability-Gate default routing strategy when a request omits a strategy override.
-# Supported strategies in v0.1.0:
+# Supported strategies:
 #   default_strategy = { type = "explicit", provider = "docker" }
-#   default_strategy = { type = "fallback_chain", providers = ["cloudflare", "fly", "docker"] }
-#   default_strategy = { type = "weighted_split", weights = { cloudflare = 90, e2b = 10 } }
+#   default_strategy = { type = "fallback_chain", providers = ["modal", "cloudflare", "e2b", "fly", "docker"] }
+#   default_strategy = { type = "weighted_split", weights = { modal = 50, cloudflare = 40, e2b = 10 } }
 default_strategy = { type = "explicit", provider = "docker" }
 
-# Why `allow_byok = false`:
-# In v0.1.0, provider control-plane tokens (`FLY_API_TOKEN`, `E2B_API_KEY`,
-# `CLOUDFLARE_SANDBOX_API_KEY`) stay strictly server-side and are resolved from the host
+# Why `allow_byok = false` (per-request BYOK header passthrough is deferred to v0.1.1+):
+# Provider control-plane tokens stay strictly server-side and are resolved from the host
 # environment via `CredentialSource` so control credentials never enter caller request headers
-# or guest sandbox `env`. Per-request multi-tenant BYOK header passthrough (`allow_byok = true`)
-# is scheduled for v0.1.1 after live scrubbing telemetry calibration; setting `true` in v0.1.0
-# fails closed at startup.
+# or guest sandbox `env`.
 allow_byok = false
 
 [server]
@@ -32,16 +29,10 @@ allow_byok = false
 bind = "127.0.0.1:8080"
 
 [telemetry]
-# Why `sink = "local_ledger"`:
 # `"local_ledger"` is the OSS zero-setup bundled SQLite (WAL) default that persists scrubbed
-# operation receipts locally to power `hourglass bench` and `hourglass stats` with zero external
-# infrastructure.
-#
-# Alternative sink modes:
-# - `"stdout_jsonl"`: stateless structured single-line JSONL pipeline output (no SQLite disk writes).
-# - `"otel"`: stateless structured `tracing` event emission for OpenTelemetry collectors.
-# - `"http"`: streams scrubbed NDJSON receipts to a remote accounting webhook (`http_endpoint`)
-#   authenticated via `HOURGLASS_TELEMETRY_BEARER_TOKEN`, performing zero local disk writes.
+# operation receipts locally to power `hourglass bench` and `hourglass stats`.
+# Other stateless sink options: `"stdout_jsonl"`, `"otel"`, or `"http"` (authenticated via
+# `HOURGLASS_TELEMETRY_BEARER_TOKEN`).
 sink = "local_ledger"
 ledger_path = ".hourglass/receipts.db"
 # jsonl_path = ".hourglass/receipts.jsonl"
@@ -49,12 +40,10 @@ ledger_path = ".hourglass/receipts.db"
 
 [providers.docker]
 # Local Docker Engine (`Command` + `Worker` modes, `container` isolation tier, `local` $0 billing).
-# Enabled by default for zero-credential OSS usage. Optional `DOCKER_HOST` overrides the daemon socket.
 enabled = true
 
 [providers.fly]
 # Fly Machines Firecracker microVMs (`Command` + `Worker` modes, `micro_vm` isolation, `uptime` billing).
-# Disabled by default so copying `hourglass.example.toml -> hourglass.toml` requires no cloud keys.
 # Set `enabled = true` and export `FLY_API_TOKEN` in the server environment to enable.
 enabled = false
 org_slug = "personal"
@@ -64,7 +53,6 @@ region = "sjc"
 
 [providers.e2b]
 # E2B Sandboxes Firecracker microVMs (`Command` mode, `micro_vm` isolation, `uptime` billing).
-# Disabled by default so copying `hourglass.example.toml -> hourglass.toml` requires no cloud keys.
 # Set `enabled = true` and export `E2B_API_KEY` in the server environment to enable.
 enabled = false
 default_template = "base"
@@ -72,11 +60,53 @@ default_template = "base"
 
 [providers.cloudflare]
 # Cloudflare Containers (`Command` + `Worker` modes, `micro_vm` isolation, `active_cpu` billing).
-# Pairs with the companion `bridges/cloudflare-worker/` Wrangler Durable Object HTTP bridge
-# (`wrangler secret put SANDBOX_API_KEY && wrangler deploy`), configured via server-side
-# `CLOUDFLARE_SANDBOX_URL` and `CLOUDFLARE_SANDBOX_API_KEY` environment variables.
-#
-# Billing note: Unlike Fly Machines and E2B (`uptime` billing across full VM wall-clock lifetime),
-# Cloudflare Containers use `active_cpu` billing—charging vCPU-seconds strictly for active
-# execution cycles alongside lightweight memory and disk residency.
+# Pairs with `bridges/cloudflare-worker/` configured via `CLOUDFLARE_SANDBOX_URL` and
+# `CLOUDFLARE_SANDBOX_API_KEY`.
 enabled = false
+
+[providers.modal]
+# Modal Sandboxes (`Command` + `Worker` modes, `gvisor` isolation, `active_cpu` billing).
+# Pairs with companion `bridges/modal-node/` (wrapping Modal's HTTP/2 gRPC SDK with verified
+# gVisor SIGKILL convergence). Export `MODAL_SANDBOX_URL` (or set `sandbox_url`) and
+# `MODAL_SANDBOX_API_KEY`.
+enabled = false
+# sandbox_url = "http://127.0.0.1:8788"
+# app_name = "hourglass-sandboxes"
+
+[providers.daytona]
+# Daytona Sandboxes (`Command` + `Worker` modes, `container` isolation, `uptime` billing).
+# Set `enabled = true` and export `DAYTONA_API_KEY`.
+enabled = false
+# api_base_url = "https://app.daytona.io/api"
+# toolbox_base_url = "https://proxy.app.daytona.io/toolbox"
+# target = "us"
+
+[providers.blaxel]
+# Blaxel Sandboxes (`Command` + `Worker` modes, hibernating `micro_vm` isolation, `active_cpu` billing).
+# Set `enabled = true` and export `BLAXEL_API_KEY` (and optional `BLAXEL_WORKSPACE`).
+enabled = false
+# workspace = "default"
+# region = "us-pdx-1"
+# api_base_url = "https://api.blaxel.ai/v0"
+
+[providers.tensorlake]
+# Tensorlake Sandboxes (`Command` mode, Firecracker/Cloud Hypervisor `micro_vm`, `active_cpu` billing).
+# Set `enabled = true` and export `TENSORLAKE_API_KEY`.
+enabled = false
+# api_base_url = "https://api.tensorlake.ai"
+# sandbox_domain = "sandbox.tensorlake.ai"
+
+[providers.boat]
+# Boat.dev Sandboxes (`Command` + `Worker` modes, root Ubuntu `micro_vm`, `uptime` billing).
+# Set `enabled = true` and export `BOAT_API_KEY`.
+enabled = false
+# machine_type = "default"
+# api_base_url = "https://boat.dev/api/v1"
+
+[providers.namespace]
+# Namespace Cloud Apple Silicon (`Command` + `Worker` modes, `macos` OS, `micro_vm` isolation, `uptime` billing).
+# Set `enabled = true` and export `NAMESPACE_API_TOKEN` (plus optional `NAMESPACE_SANDBOX_URL` override).
+enabled = false
+region = "us"
+# macos_arch = "arm64"
+# api_base_url = "https://us.compute.namespaceapis.com"

@@ -16,6 +16,8 @@ use crate::error::{DiagnosticStep, FailureCode};
 #[serde(rename_all = "snake_case")]
 pub enum OsEnvironment {
     Linux,
+    #[serde(alias = "darwin")]
+    Macos,
     IsolateRuntime,
 }
 

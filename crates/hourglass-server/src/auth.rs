@@ -159,6 +159,7 @@ pub async fn require_v1_auth(
 
 /// Pure-Rust FIPS 180-4 SHA-256 implementation used to normalize arbitrary-length tokens
 /// into fixed 32-byte digests prior to `subtle::ConstantTimeEq` comparison.
+#[allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
 pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,

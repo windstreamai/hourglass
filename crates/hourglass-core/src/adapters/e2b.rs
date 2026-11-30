@@ -5,9 +5,10 @@
 //! - Control-plane requests (`POST /sandboxes`, `GET /sandboxes/{id}`, `POST /sandboxes/{id}/pause`,
 //!   `DELETE /sandboxes/{id}`) authenticate with `X-API-Key: <E2B_API_KEY>` resolved dynamically via
 //!   [`CredentialSource`]. `E2B_API_KEY` never enters guest `envVars` or `envd` requests.
-//! - Data-plane requests (`POST /commands`, `POST /files`, `GET /files`) target the per-sandbox
-//!   `envd` endpoint (`https://49983-{sandbox_id}.{client_domain}` or test override) using the
-//!   per-sandbox `envdAccessToken` (`X-Access-Token` / `Authorization: Bearer`) when issued.
+//! - Data-plane requests (`POST /process.Process/Start`, `POST /files`, `GET /files`) target the
+//!   per-sandbox `envd` endpoint (`https://49983-{sandbox_id}-{client_id}.{client_domain}` or test
+//!   override) using Connect-RPC framing (`application/connect+json`), `Authorization: Basic` for
+//!   the default `user` account, and `X-Access-Token` when `envdAccessToken` is issued.
 //! - All non-2xx upstream HTTP responses and transport failures are mapped to bounded
 //!   [`FailureCode`] + [`DiagnosticStep`] values with scrubbed failure [`Receipt`]s; raw upstream
 //!   response bodies and credentials are unconditionally discarded.
@@ -40,8 +41,11 @@ pub const PROVIDER_ID: &str = "e2b";
 /// Default E2B REST control-plane base URL.
 pub const DEFAULT_E2B_API_BASE_URL: &str = "https://api.e2b.dev";
 
-/// Default E2B sandbox `envd` routing domain.
-pub const DEFAULT_E2B_CLIENT_DOMAIN: &str = "e2b.dev";
+/// Default E2B sandbox `envd` routing domain (`envd` >= 0.2 routes on `e2b.app` when `domain` is null).
+pub const DEFAULT_E2B_CLIENT_DOMAIN: &str = "e2b.app";
+
+/// Default guest username for `envd` Connect-RPC and `/files` operations (`Basic base64("user:")`).
+const DEFAULT_ENVD_USER_BASIC_AUTH: &str = "Basic dXNlcjo=";
 
 /// Default E2B microVM template identifier used when a generic OCI image tag is supplied.
 pub const DEFAULT_E2B_TEMPLATE_ID: &str = "base";
@@ -478,14 +482,16 @@ impl E2bProvider {
         request: reqwest::RequestBuilder,
         session: &SandboxSessionMeta,
     ) -> reqwest::RequestBuilder {
+        let request = request.header(
+            reqwest::header::AUTHORIZATION,
+            DEFAULT_ENVD_USER_BASIC_AUTH,
+        );
         if let Some(token) = session
             .envd_access_token
             .as_deref()
             .filter(|t| !t.is_empty())
         {
-            request
-                .header("X-Access-Token", token)
-                .bearer_auth(token)
+            request.header("X-Access-Token", token)
         } else {
             request
         }
@@ -949,13 +955,34 @@ impl SandboxProvider for E2bProvider {
             },
         };
 
-        let url = format!("{}/commands", session.envd_base_url);
+        let connect_body = encode_connect_envelope(&payload).map_err(|_| {
+            let err = HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::InternalError,
+                DiagnosticStep::Exec,
+            );
+            let receipt = self.build_receipt(
+                Some(sandbox_id.to_string()),
+                WorkloadMode::Command,
+                SandboxOperation::Exec,
+                false,
+                &session.resources,
+                0,
+                ReceiptTimings::default(),
+                err.to_receipt_outcome(),
+            );
+            err.with_receipt(receipt)
+        })?;
+
+        let url = format!("{}/process.Process/Start", session.envd_base_url);
         let started = Instant::now();
 
         let http_fut = async {
             let builder = Self::apply_envd_auth(self.http.post(&url), &session)
                 .timeout(exec_timeout)
-                .json(&payload);
+                .header(reqwest::header::CONTENT_TYPE, "application/connect+json")
+                .header("Connect-Protocol-Version", "1")
+                .body(connect_body);
             let response = builder.send().await?;
             let status = response.status();
             let content_type = response
@@ -1112,7 +1139,7 @@ impl SandboxProvider for E2bProvider {
         let url = format!("{}/files", session.envd_base_url);
         let started = Instant::now();
         let response = Self::apply_envd_auth(self.http.post(&url), &session)
-            .query(&[("path", req.path.as_str())])
+            .query(&[("path", req.path.as_str()), ("username", "user")])
             .header(reqwest::header::CONTENT_TYPE, content_type)
             .body(multipart_body)
             .send()
@@ -1203,7 +1230,7 @@ impl SandboxProvider for E2bProvider {
         let url = format!("{}/files", session.envd_base_url);
         let started = Instant::now();
         let response = Self::apply_envd_auth(self.http.get(&url), &session)
-            .query(&[("path", path)])
+            .query(&[("path", path), ("username", "user")])
             .send()
             .await
             .map_err(|err| {
@@ -1734,6 +1761,16 @@ fn parse_envd_exec_response(
     fold_connect_frames(frames)
 }
 
+fn encode_connect_envelope<T: Serialize>(value: &T) -> Result<Vec<u8>, serde_json::Error> {
+    let json = serde_json::to_vec(value)?;
+    let len = u32::try_from(json.len()).unwrap_or(u32::MAX);
+    let mut framed = Vec::with_capacity(5 + json.len());
+    framed.push(0x00);
+    framed.extend_from_slice(&len.to_be_bytes());
+    framed.extend_from_slice(&json);
+    Ok(framed)
+}
+
 fn looks_like_connect_envelope(body: &[u8]) -> bool {
     if body.len() < 5 || !matches!(body[0], 0x00 | 0x02) {
         return false;
@@ -2072,13 +2109,20 @@ mod tests {
                 }
             }
 
-            // Data-plane `envd` routes (`/commands` and `/files`)
-            if req_path == "/commands" || req_path == "/files" {
+            // Data-plane `envd` routes (`/process.Process/Start` and `/files`)
+            if req_path == "/process.Process/Start" || req_path == "/commands" || req_path == "/files" {
                 // Verify two-plane separation: control-plane `X-API-Key` is NOT sent to guest `envd`,
-                // while `X-Access-Token` carries `envdAccessToken`.
+                // while `X-Access-Token` carries `envdAccessToken` and `Authorization` carries Basic user.
                 assert!(
                     request.headers.get("X-API-Key").is_none(),
                     "control-plane X-API-Key must never be sent to guest envd"
+                );
+                assert_eq!(
+                    request
+                        .headers
+                        .get("Authorization")
+                        .and_then(|v| v.to_str().ok()),
+                    Some(DEFAULT_ENVD_USER_BASIC_AUTH)
                 );
                 let access_token = request
                     .headers
@@ -2091,8 +2135,15 @@ mod tests {
                     ));
                 }
 
-                if req_method == "POST" && req_path == "/commands" {
-                    let parsed: Value = match serde_json::from_slice(&request.body) {
+                if req_method == "POST"
+                    && (req_path == "/process.Process/Start" || req_path == "/commands")
+                {
+                    let payload_bytes = if looks_like_connect_envelope(&request.body) {
+                        &request.body[5..]
+                    } else {
+                        &request.body[..]
+                    };
+                    let parsed: Value = match serde_json::from_slice(payload_bytes) {
                         Ok(v) => v,
                         Err(_) => return ResponseTemplate::new(400),
                     };
@@ -2116,12 +2167,25 @@ mod tests {
                         .unwrap_or_default();
 
                     let stdout_bytes = simulate_guest_command(&argv);
-                    return ResponseTemplate::new(200).set_body_json(json!({
-                        "exit_code": 0,
-                        "stdout_b64": BASE64_STANDARD.encode(&stdout_bytes),
-                        "stderr_b64": "",
-                        "exec_ms": 4
-                    }));
+                    let mut stream_body = encode_connect_envelope(&json!({
+                        "event": {
+                            "data": {
+                                "stdout": BASE64_STANDARD.encode(&stdout_bytes)
+                            }
+                        }
+                    }))
+                    .expect("frame 1");
+                    stream_body.extend_from_slice(
+                        &encode_connect_envelope(&json!({
+                            "event": {
+                                "end": { "exitCode": 0 }
+                            }
+                        }))
+                        .expect("frame 2"),
+                    );
+                    return ResponseTemplate::new(200)
+                        .insert_header("Content-Type", "application/connect+json")
+                        .set_body_bytes(stream_body);
                 }
 
                 if req_path == "/files" {
@@ -2265,10 +2329,10 @@ mod tests {
         // Production envd URL construction without override.
         assert_eq!(
             provider.construct_envd_base_url("sbx_abc123", None, None),
-            "https://49983-sbx_abc123.e2b.dev"
+            "https://49983-sbx_abc123.e2b.app"
         );
         assert_eq!(
-            provider.construct_envd_base_url("sbx_abc123", Some("c9"), Some("e2b.app")),
+            provider.construct_envd_base_url("sbx_abc123", Some("c9"), None),
             "https://49983-sbx_abc123-c9.e2b.app"
         );
 
@@ -2306,7 +2370,7 @@ mod tests {
             assert_eq!(rcpt.mode, WorkloadMode::Command);
             assert_eq!(rcpt.measurement_vantage, MeasurementVantage::InPath);
             assert_eq!(rcpt.cost.billing_model, BillingModel::Uptime);
-            assert_eq!(rcpt.cost.pricing_catalog_version, "2026.11.1");
+            assert_eq!(rcpt.cost.pricing_catalog_version, "2026.11.2");
             assert!(rcpt.outcome.ok);
         }
         assert!(receipts[0].timings.provision_ms.is_some());
@@ -2492,7 +2556,7 @@ mod tests {
 
         let envd_server = MockServer::start().await;
         Mock::given(method("POST"))
-            .and(path("/commands"))
+            .and(path("/process.Process/Start"))
             .respond_with(
                 ResponseTemplate::new(200)
                     .set_delay(Duration::from_millis(250))
@@ -2502,7 +2566,7 @@ mod tests {
             .mount(&envd_server)
             .await;
         Mock::given(method("POST"))
-            .and(path("/commands"))
+            .and(path("/process.Process/Start"))
             .respond_with(ResponseTemplate::new(504).set_body_string("gateway timeout"))
             .mount(&envd_server)
             .await;

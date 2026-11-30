@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - "release/**"
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust Workspace (Test & Clippy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Run workspace test suite
+        run: cargo test --workspace --locked
+      - name: Run clippy with zero warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  bridges:
+    name: Companion Bridges (Node 22)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Cloudflare Containers bridge unit tests
+        working-directory: bridges/cloudflare-worker
+        run: node --test test/bridge.test.ts
+      - name: Modal gRPC bridge unit tests
+        working-directory: bridges/modal-node
+        run: node --test test/bridge.test.mjs
+
+  dco:
+    name: Developer Certificate of Origin (DCO)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify Signed-off-by trailer on PR commits
+        run: |
+          missing=0
+          for sha in $(git rev-list --no-merges "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"); do
+            if ! git log -1 --format='%B' "$sha" | grep -Eq '^Signed-off-by: .+ <.+@.+>$'; then
+              echo "::error::Commit $sha is missing a valid DCO 'Signed-off-by: Name <email>' trailer (see CONTRIBUTING.md)."
+              missing=1
+            fi
+          done
+          exit "$missing"
