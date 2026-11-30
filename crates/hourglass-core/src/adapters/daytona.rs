@@ -13,10 +13,11 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::adapters::common::{
     argv_to_posix_command, build_provider_receipt, elapsed_ms, is_valid_sandbox_id,
@@ -36,6 +37,9 @@ use crate::types::{
 /// Canonical provider identifier for Daytona Sandboxes.
 pub const PROVIDER_ID: &str = "daytona";
 
+const DEFAULT_TEARDOWN_POLL_ATTEMPTS: usize = 50;
+const DEFAULT_TEARDOWN_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
 #[derive(Debug, Clone)]
 struct DaytonaSession {
     mode: WorkloadMode,
@@ -51,6 +55,8 @@ pub struct DaytonaProvider {
     http: reqwest::Client,
     config: DaytonaProviderConfig,
     pricing_catalog: Option<PricingCatalog>,
+    teardown_poll_attempts: usize,
+    teardown_poll_interval: Duration,
     sessions: RwLock<HashMap<String, DaytonaSession>>,
 }
 
@@ -105,6 +111,8 @@ impl DaytonaProvider {
             http: reqwest::Client::new(),
             config,
             pricing_catalog,
+            teardown_poll_attempts: DEFAULT_TEARDOWN_POLL_ATTEMPTS,
+            teardown_poll_interval: DEFAULT_TEARDOWN_POLL_INTERVAL,
             sessions: RwLock::new(HashMap::new()),
         }
     }
@@ -113,6 +121,21 @@ impl DaytonaProvider {
     pub fn with_pricing_catalog(mut self, catalog: PricingCatalog) -> Self {
         self.pricing_catalog = Some(catalog);
         self
+    }
+
+    /// Overrides the teardown status-confirmation poll attempts and interval (clamped to `>= 1` attempt).
+    pub fn with_teardown_poll_policy(mut self, attempts: usize, interval: Duration) -> Self {
+        self.teardown_poll_attempts = attempts.max(1);
+        self.teardown_poll_interval = interval;
+        self
+    }
+
+    /// Returns the number of currently tracked sandbox sessions in memory.
+    pub fn active_session_count(&self) -> usize {
+        self.sessions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     fn resolve_creds(
@@ -186,6 +209,82 @@ impl DaytonaProvider {
             .unwrap_or_else(|e| e.into_inner())
             .get(sandbox_id)
             .cloned()
+    }
+
+    async fn ensure_session(
+        &self,
+        sandbox_id: &str,
+        fallback_mode: WorkloadMode,
+        step: DiagnosticStep,
+        operation: SandboxOperation,
+        api_key: &str,
+        api_base: &str,
+    ) -> Result<DaytonaSession, HourglassError> {
+        if let Some(existing) = self.session(sandbox_id) {
+            return Ok(existing);
+        }
+
+        let fallback_resources = ResourceSpec::default();
+        let url = format!("{api_base}/sandbox/{sandbox_id}");
+        let response = self
+            .http
+            .get(&url)
+            .bearer_auth(api_key)
+            .send()
+            .await
+            .map_err(|err| {
+                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, step);
+                self.attach_failure_receipt(
+                    hg_err,
+                    Some(sandbox_id.to_string()),
+                    fallback_mode,
+                    operation,
+                    &fallback_resources,
+                )
+            })?;
+
+        if !response.status().is_success() {
+            let code = response.status().as_u16();
+            let _ = response.bytes().await;
+            let hg_err = map_upstream_http_status(PROVIDER_ID, code, Some(sandbox_id), step);
+            return Err(self.attach_failure_receipt(
+                hg_err,
+                Some(sandbox_id.to_string()),
+                fallback_mode,
+                operation,
+                &fallback_resources,
+            ));
+        }
+
+        let parsed: DaytonaGetResponse = response.json().await.map_err(|_| {
+            let err = HourglassError::provider(PROVIDER_ID, FailureCode::Provider5xx, step);
+            self.attach_failure_receipt(
+                err,
+                Some(sandbox_id.to_string()),
+                fallback_mode,
+                operation,
+                &fallback_resources,
+            )
+        })?;
+
+        let toolbox_base_url = parsed
+            .toolbox_proxy_url
+            .as_deref()
+            .map(|u| u.trim().trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty());
+
+        let recovered = DaytonaSession {
+            mode: fallback_mode,
+            toolbox_base_url,
+            resources: fallback_resources,
+            created_at: Instant::now(),
+        };
+
+        let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+        let entry = guard
+            .entry(sandbox_id.to_string())
+            .or_insert_with(|| recovered.clone());
+        Ok(entry.clone())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -288,10 +387,13 @@ struct DaytonaProcessExecResponse {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct DaytonaGetResponse {
     id: String,
     #[serde(default)]
     state: Option<String>,
+    #[serde(default, alias = "toolbox_proxy_url")]
+    toolbox_proxy_url: Option<String>,
 }
 
 fn map_daytona_state(raw: Option<&str>) -> SandboxState {
@@ -344,19 +446,11 @@ impl SandboxProvider for DaytonaProvider {
 
         let resolved_image = {
             let trimmed = req.image.trim();
-            if let Some(explicit) = trimmed.strip_prefix("daytona://") {
-                (!explicit.is_empty()).then_some(explicit)
-            } else if trimmed.is_empty()
-                || (req.mode == WorkloadMode::Command
-                    && (trimmed.starts_with("alpine:")
-                        || trimmed.starts_with("ubuntu:")
-                        || trimmed.starts_with("debian:")
-                        || trimmed.starts_with("busybox:")))
-            {
-                None
-            } else {
-                Some(trimmed)
-            }
+            let candidate = trimmed
+                .strip_prefix("daytona://")
+                .map(str::trim)
+                .unwrap_or(trimmed);
+            (!candidate.is_empty()).then_some(candidate)
         };
 
         let payload = DaytonaCreateRequest {
@@ -503,12 +597,26 @@ impl SandboxProvider for DaytonaProvider {
             )
         })?;
 
-        let (api_key, _api_base, toolbox_base, _) = self.resolve_creds(
+        let (api_key, api_base, toolbox_base, _) = self.resolve_creds(
             Some(sandbox_id.to_string()),
             WorkloadMode::Command,
             SandboxOperation::Exec,
             &resources_spec,
         )?;
+        let session = match session {
+            Some(s) => s,
+            None => {
+                self.ensure_session(
+                    sandbox_id,
+                    WorkloadMode::Command,
+                    DiagnosticStep::Exec,
+                    SandboxOperation::Exec,
+                    &api_key,
+                    &api_base,
+                )
+                .await?
+            }
+        };
 
         let payload = DaytonaProcessExecRequest {
             command: argv_to_posix_command(&req.argv, None),
@@ -518,8 +626,8 @@ impl SandboxProvider for DaytonaProvider {
         };
 
         let effective_toolbox = session
-            .as_ref()
-            .and_then(|s| s.toolbox_base_url.as_deref())
+            .toolbox_base_url
+            .as_deref()
             .unwrap_or(&toolbox_base);
         let url = format!("{effective_toolbox}/{sandbox_id}/process/execute");
         let started = Instant::now();
@@ -629,26 +737,45 @@ impl SandboxProvider for DaytonaProvider {
             },
         )?;
 
-        let (api_key, _api_base, toolbox_base, _) = self.resolve_creds(
+        let (api_key, api_base, toolbox_base, _) = self.resolve_creds(
             Some(sandbox_id.to_string()),
             WorkloadMode::Command,
             SandboxOperation::WriteFile,
             &resources_spec,
         )?;
+        let session = match session {
+            Some(s) => s,
+            None => {
+                self.ensure_session(
+                    sandbox_id,
+                    WorkloadMode::Command,
+                    DiagnosticStep::FileIo,
+                    SandboxOperation::WriteFile,
+                    &api_key,
+                    &api_base,
+                )
+                .await?
+            }
+        };
 
         let effective_toolbox = session
-            .as_ref()
-            .and_then(|s| s.toolbox_base_url.as_deref())
+            .toolbox_base_url
+            .as_deref()
             .unwrap_or(&toolbox_base);
         let encoded_path = percent_encode_component(&canonical_path);
         let url = format!("{effective_toolbox}/{sandbox_id}/files/upload?path={encoded_path}");
+        let boundary = format!("hourglass_daytona_{}", Uuid::new_v4().simple());
+        let filename = safe_multipart_filename(&canonical_path);
+        let multipart_body = encode_multipart_file_body(&boundary, &filename, &req.contents);
+        let content_type = format!("multipart/form-data; boundary={boundary}");
+
         let started = Instant::now();
         let response = self
             .http
             .post(&url)
             .bearer_auth(&api_key)
-            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-            .body(req.contents.clone())
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(multipart_body)
             .send()
             .await
             .map_err(|err| {
@@ -731,16 +858,30 @@ impl SandboxProvider for DaytonaProvider {
             },
         )?;
 
-        let (api_key, _api_base, toolbox_base, _) = self.resolve_creds(
+        let (api_key, api_base, toolbox_base, _) = self.resolve_creds(
             Some(sandbox_id.to_string()),
             WorkloadMode::Command,
             SandboxOperation::ReadFile,
             &resources_spec,
         )?;
+        let session = match session {
+            Some(s) => s,
+            None => {
+                self.ensure_session(
+                    sandbox_id,
+                    WorkloadMode::Command,
+                    DiagnosticStep::FileIo,
+                    SandboxOperation::ReadFile,
+                    &api_key,
+                    &api_base,
+                )
+                .await?
+            }
+        };
 
         let effective_toolbox = session
-            .as_ref()
-            .and_then(|s| s.toolbox_base_url.as_deref())
+            .toolbox_base_url
+            .as_deref()
             .unwrap_or(&toolbox_base);
         let encoded_path = percent_encode_component(&canonical_path);
         let url = format!("{effective_toolbox}/{sandbox_id}/files/download?path={encoded_path}");
@@ -1071,6 +1212,30 @@ impl SandboxProvider for DaytonaProvider {
                 )
             })?;
 
+        if response.status() == reqwest::StatusCode::NOT_FOUND && session.is_some() {
+            let _ = response.bytes().await;
+            self.sessions
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(sandbox_id);
+            let teardown_ms = elapsed_ms(started).max(1);
+            let timings = ReceiptTimings {
+                teardown_ms: Some(teardown_ms),
+                ..ReceiptTimings::default()
+            };
+            let receipt = self.make_receipt(
+                Some(sandbox_id.to_string()),
+                mode,
+                SandboxOperation::Destroy,
+                false,
+                &resources_spec,
+                teardown_ms,
+                timings,
+                ReceiptOutcome::success(),
+            );
+            return Ok(OutcomeEnvelope::new((), receipt));
+        }
+
         if !response.status().is_success() {
             let code = response.status().as_u16();
             let _ = response.bytes().await;
@@ -1089,31 +1254,98 @@ impl SandboxProvider for DaytonaProvider {
             ));
         }
         let _ = response.bytes().await;
-        // Poll until Daytona confirms 404 or terminal state (`destroyed` / `deleted` / `stopped`)
-        // before sealing the teardown receipt.
-        for _ in 0..30 {
-            if let Ok(check) = self.http.get(&url).bearer_auth(&api_key).send().await {
-                if check.status() == reqwest::StatusCode::NOT_FOUND {
-                    break;
-                }
-                if let Ok(info) = check.json::<DaytonaGetResponse>().await {
-                    if matches!(
-                        info.state
-                            .as_deref()
-                            .map(|s| s.trim().to_ascii_lowercase())
-                            .as_deref(),
-                        Some("destroyed" | "deleted" | "stopped")
-                    ) {
-                        break;
-                    }
-                } else {
-                    break;
-                }
-            } else {
+
+        // Poll until Daytona positively confirms HTTP 404 or an explicit terminal state
+        // (`destroyed` / `deleted` / `stopped`) before removing the handle or sealing the receipt.
+        let mut confirmed = false;
+        for attempt in 0..self.teardown_poll_attempts {
+            let check = self
+                .http
+                .get(&url)
+                .bearer_auth(&api_key)
+                .send()
+                .await
+                .map_err(|err| {
+                    let hg_err =
+                        map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Teardown);
+                    self.attach_failure_receipt(
+                        hg_err,
+                        Some(sandbox_id.to_string()),
+                        mode,
+                        SandboxOperation::Destroy,
+                        &resources_spec,
+                    )
+                })?;
+
+            if check.status() == reqwest::StatusCode::NOT_FOUND {
+                let _ = check.bytes().await;
+                confirmed = true;
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            if !check.status().is_success() {
+                let code = check.status().as_u16();
+                let _ = check.bytes().await;
+                let hg_err = map_upstream_http_status(
+                    PROVIDER_ID,
+                    code,
+                    Some(sandbox_id),
+                    DiagnosticStep::Teardown,
+                );
+                return Err(self.attach_failure_receipt(
+                    hg_err,
+                    Some(sandbox_id.to_string()),
+                    mode,
+                    SandboxOperation::Destroy,
+                    &resources_spec,
+                ));
+            }
+
+            let info: DaytonaGetResponse = check.json().await.map_err(|_| {
+                let err = HourglassError::provider(
+                    PROVIDER_ID,
+                    FailureCode::Provider5xx,
+                    DiagnosticStep::Teardown,
+                );
+                self.attach_failure_receipt(
+                    err,
+                    Some(sandbox_id.to_string()),
+                    mode,
+                    SandboxOperation::Destroy,
+                    &resources_spec,
+                )
+            })?;
+
+            if matches!(
+                info.state
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .as_deref(),
+                Some("destroyed" | "deleted" | "stopped")
+            ) {
+                confirmed = true;
+                break;
+            }
+
+            if attempt + 1 < self.teardown_poll_attempts {
+                tokio::time::sleep(self.teardown_poll_interval).await;
+            }
         }
+
+        if !confirmed {
+            let err = HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::ProvisionTimeout,
+                DiagnosticStep::Teardown,
+            );
+            return Err(self.attach_failure_receipt(
+                err,
+                Some(sandbox_id.to_string()),
+                mode,
+                SandboxOperation::Destroy,
+                &resources_spec,
+            ));
+        }
+
         self.sessions
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -1136,6 +1368,33 @@ impl SandboxProvider for DaytonaProvider {
         );
         Ok(OutcomeEnvelope::new((), receipt))
     }
+}
+
+fn safe_multipart_filename(path: &str) -> String {
+    let candidate = path.rsplit('/').next().unwrap_or("upload.bin");
+    let sanitized: String = candidate
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .take(64)
+        .collect();
+    if sanitized.is_empty() {
+        "upload.bin".to_string()
+    } else {
+        sanitized
+    }
+}
+
+fn encode_multipart_file_body(boundary: &str, filename: &str, contents: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(contents.len() + 256);
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+        format!("Content-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n")
+            .as_bytes(),
+    );
+    body.extend_from_slice(b"Content-Type: application/octet-stream\r\n\r\n");
+    body.extend_from_slice(contents);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
 }
 
 #[cfg(test)]
@@ -1165,6 +1424,63 @@ mod tests {
         )]);
         let creds = Arc::new(EnvConfigCredentialSource::with_env_map(cfg.clone(), env_map).unwrap());
         DaytonaProvider::with_config(creds, cfg.providers.daytona, PricingCatalog::builtin().ok())
+            .with_teardown_poll_policy(3, Duration::from_millis(5))
+    }
+
+    fn parse_strict_multipart_file_part(req: &WireRequest) -> Option<Vec<u8>> {
+        let ct = req
+            .headers
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())?;
+        let mut segments = ct.split(';').map(str::trim);
+        let media_type = segments.next()?;
+        if !media_type.eq_ignore_ascii_case("multipart/form-data") {
+            return None;
+        }
+        let boundary = segments
+            .find_map(|param| {
+                let (k, v) = param.split_once('=')?;
+                k.trim()
+                    .eq_ignore_ascii_case("boundary")
+                    .then(|| v.trim().trim_matches('"'))
+            })
+            .filter(|b| !b.is_empty())?;
+
+        let open = format!("--{boundary}\r\n").into_bytes();
+        let close_marker = format!("\r\n--{boundary}").into_bytes();
+        let body = req.body.as_slice();
+        let after_open = body.strip_prefix(open.as_slice())?;
+        let hdr_end = after_open.windows(4).position(|w| w == b"\r\n\r\n")?;
+        let hdr_str = std::str::from_utf8(&after_open[..hdr_end]).ok()?;
+
+        let mut has_file_disposition = false;
+        let mut has_octet_stream = false;
+        for line in hdr_str.split("\r\n") {
+            let lower = line.to_ascii_lowercase();
+            if lower.starts_with("content-disposition:")
+                && lower.contains("form-data")
+                && line.contains("name=\"file\"")
+                && line.contains("filename=\"")
+            {
+                has_file_disposition = true;
+            }
+            if lower.starts_with("content-type:") && lower.contains("application/octet-stream") {
+                has_octet_stream = true;
+            }
+        }
+        if !has_file_disposition || !has_octet_stream {
+            return None;
+        }
+
+        let payload_and_tail = &after_open[hdr_end + 4..];
+        let payload_end = payload_and_tail
+            .windows(close_marker.len())
+            .position(|w| w == close_marker.as_slice())?;
+        let tail = &payload_and_tail[payload_end + close_marker.len()..];
+        if !tail.starts_with(b"--") {
+            return None;
+        }
+        Some(payload_and_tail[..payload_end].to_vec())
     }
 
     #[tokio::test]
@@ -1177,6 +1493,7 @@ mod tests {
             fn respond(&self, req: &WireRequest) -> ResponseTemplate {
                 assert!(!String::from_utf8_lossy(&req.body).contains(TEST_DAYTONA_KEY));
                 let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                assert_eq!(v["image"], "alpine:3.20");
                 let id = if v.get("entrypoint").is_some() {
                     "dtn_worker_01"
                 } else {
@@ -1202,7 +1519,11 @@ mod tests {
                     .find(|(k, _)| k == "path")
                     .map(|(_, v)| v.into_owned())
                     .unwrap_or_default();
-                self.0.lock().unwrap().insert(p, req.body.clone());
+                let Some(parsed_bytes) = parse_strict_multipart_file_part(req) else {
+                    return ResponseTemplate::new(400)
+                        .set_body_string("expected multipart/form-data field name=\"file\"");
+                };
+                self.0.lock().unwrap().insert(p, parsed_bytes);
                 ResponseTemplate::new(200)
             }
         }
@@ -1350,5 +1671,337 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.failure_code(), FailureCode::FileIoError);
         assert_error_no_canary_leak(&err, DEFAULT_CANARY_SECRET, "daytona traversal");
+        assert_eq!(provider.active_session_count(), 0);
+
+        // Verify UploadResponder rejects raw application/octet-stream with HTTP 400.
+        let raw_status = reqwest::Client::new()
+            .post(format!(
+                "{}/toolbox/dtn_cmd_01/files/upload?path=%2Fworkspace%2Fraw.bin",
+                server.uri()
+            ))
+            .bearer_auth(TEST_DAYTONA_KEY)
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .body(b"\x00\xffraw".to_vec())
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(raw_status, reqwest::StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn daytona_destroy_preserves_session_on_poll_exhaustion_and_5xx_and_honors_explicit_image() {
+        let server = MockServer::start().await;
+        let seen_images: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let files: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::new()));
+        let phase: Arc<Mutex<&'static str>> = Arc::new(Mutex::new("stopping"));
+
+        struct CreateImageCapture(Arc<Mutex<Vec<Option<String>>>>);
+        impl Respond for CreateImageCapture {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let img = v.get("image").and_then(|i| i.as_str()).map(str::to_string);
+                let mut guard = self.0.lock().unwrap();
+                guard.push(img);
+                let id = format!("dtn_img_{:02}", guard.len());
+                ResponseTemplate::new(201).set_body_json(json!({ "id": id, "state": "started" }))
+            }
+        }
+
+        struct StrictUpload(Arc<Mutex<BTreeMap<String, Vec<u8>>>>);
+        impl Respond for StrictUpload {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let p = req
+                    .url
+                    .query_pairs()
+                    .find(|(k, _)| k == "path")
+                    .map(|(_, v)| v.into_owned())
+                    .unwrap_or_default();
+                let Some(parsed_bytes) = parse_strict_multipart_file_part(req) else {
+                    return ResponseTemplate::new(400);
+                };
+                self.0.lock().unwrap().insert(p, parsed_bytes);
+                ResponseTemplate::new(200)
+            }
+        }
+
+        struct StrictDownload(Arc<Mutex<BTreeMap<String, Vec<u8>>>>);
+        impl Respond for StrictDownload {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let p = req
+                    .url
+                    .query_pairs()
+                    .find(|(k, _)| k == "path")
+                    .map(|(_, v)| v.into_owned())
+                    .unwrap_or_default();
+                match self.0.lock().unwrap().get(&p) {
+                    Some(b) => ResponseTemplate::new(200).set_body_bytes(b.clone()),
+                    None => ResponseTemplate::new(404),
+                }
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path("/api/sandbox"))
+            .and(bearer_token(TEST_DAYTONA_KEY))
+            .respond_with(CreateImageCapture(Arc::clone(&seen_images)))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/toolbox/dtn_img_01/files/upload"))
+            .and(bearer_token(TEST_DAYTONA_KEY))
+            .respond_with(StrictUpload(Arc::clone(&files)))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/toolbox/dtn_img_01/files/download"))
+            .and(bearer_token(TEST_DAYTONA_KEY))
+            .respond_with(StrictDownload(Arc::clone(&files)))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("DELETE"))
+            .and(path("/api/sandbox/dtn_img_01"))
+            .and(bearer_token(TEST_DAYTONA_KEY))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+
+        struct StatusPhaseResp(Arc<Mutex<&'static str>>);
+        impl Respond for StatusPhaseResp {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                match *self.0.lock().unwrap() {
+                    "stopping" => ResponseTemplate::new(200)
+                        .set_body_json(json!({ "id": "dtn_img_01", "state": "stopping" })),
+                    "archived" => ResponseTemplate::new(200)
+                        .set_body_json(json!({ "id": "dtn_img_01", "state": "archived" })),
+                    "500" => ResponseTemplate::new(500)
+                        .set_body_string(format!("daytona 500 {}", DEFAULT_CANARY_SECRET)),
+                    "destroyed" => ResponseTemplate::new(200)
+                        .set_body_json(json!({ "id": "dtn_img_01", "state": "destroyed" })),
+                    _ => ResponseTemplate::new(404),
+                }
+            }
+        }
+
+        Mock::given(method("GET"))
+            .and(path("/api/sandbox/dtn_img_01"))
+            .and(bearer_token(TEST_DAYTONA_KEY))
+            .respond_with(StatusPhaseResp(Arc::clone(&phase)))
+            .mount(&server)
+            .await;
+
+        let provider = daytona_for(&server.uri());
+
+        // Explicit OCI tags (`ubuntu:22.04`, `daytona://debian:12`) are serialized verbatim; empty uses provider default (`None`).
+        provider
+            .create(&CreateSandboxRequest::command("ubuntu:22.04"))
+            .await
+            .expect("create ubuntu");
+        provider
+            .create(&CreateSandboxRequest::command("daytona://debian:12"))
+            .await
+            .expect("create prefixed debian");
+        provider
+            .create(&CreateSandboxRequest::command("   "))
+            .await
+            .expect("create default");
+        assert_eq!(
+            *seen_images.lock().unwrap(),
+            vec![
+                Some("ubuntu:22.04".to_string()),
+                Some("debian:12".to_string()),
+                None,
+            ]
+        );
+
+        // Multipart binary roundtrip containing NUL, CRLF, and 0xff bytes.
+        let binary_payload = b"\x00\r\n--fake-boundary\r\n\xff\xfe\x00binary".to_vec();
+        provider
+            .write_file(
+                "dtn_img_01",
+                &FileWriteRequest {
+                    path: "/workspace/nested/payload.bin".to_string(),
+                    contents: binary_payload.clone(),
+                },
+            )
+            .await
+            .expect("multipart binary upload");
+        let read_back = provider
+            .read_file("dtn_img_01", "/workspace/nested/payload.bin")
+            .await
+            .expect("multipart binary download");
+        assert_eq!(read_back.data.contents, binary_payload);
+
+        // (a) Stuck in `"stopping"` (and `"archived"`) across all polls -> Err(ProvisionTimeout) + session preserved.
+        let timeout_err = provider
+            .destroy("dtn_img_01")
+            .await
+            .expect_err("stuck stopping must fail destroy");
+        assert_eq!(timeout_err.failure_code(), FailureCode::ProvisionTimeout);
+        assert_eq!(timeout_err.diagnostic_step(), DiagnosticStep::Teardown);
+        assert!(!timeout_err.receipt().expect("failure receipt").outcome.ok);
+        assert!(provider.session("dtn_img_01").is_some());
+
+        *phase.lock().unwrap() = "archived";
+        let archived_err = provider
+            .destroy("dtn_img_01")
+            .await
+            .expect_err("archived is not terminal destroy confirmation");
+        assert_eq!(archived_err.failure_code(), FailureCode::ProvisionTimeout);
+        assert!(provider.session("dtn_img_01").is_some());
+
+        // (b) Status GET returning HTTP 500 -> Err(Provider5xx) + session preserved + scrubbed body.
+        *phase.lock().unwrap() = "500";
+        let status_err = provider
+            .destroy("dtn_img_01")
+            .await
+            .expect_err("500 during Daytona teardown poll must fail destroy");
+        assert_eq!(status_err.failure_code(), FailureCode::Provider5xx);
+        assert_eq!(status_err.diagnostic_step(), DiagnosticStep::Teardown);
+        assert_error_no_canary_leak(&status_err, DEFAULT_CANARY_SECRET, "daytona teardown 500");
+        assert!(provider.session("dtn_img_01").is_some());
+
+        // Retry succeeds once upstream confirms `"destroyed"`, removing the session.
+        *phase.lock().unwrap() = "destroyed";
+        let destroyed = provider
+            .destroy("dtn_img_01")
+            .await
+            .expect("retry after destroyed must succeed");
+        assert!(destroyed.receipt.outcome.ok);
+        assert!(provider.session("dtn_img_01").is_none());
+    }
+
+    #[tokio::test]
+    async fn daytona_recovers_toolbox_proxy_url_on_session_cache_miss() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let control_server = MockServer::start().await;
+        let toolbox_server = MockServer::start().await;
+        let describe_calls = Arc::new(AtomicUsize::new(0));
+        let stored_files: Arc<Mutex<BTreeMap<String, Vec<u8>>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+
+        struct DescribeResponder {
+            toolbox_url: String,
+            calls: Arc<AtomicUsize>,
+        }
+        impl Respond for DescribeResponder {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "id": "dtn_stateless_01",
+                    "state": "started",
+                    "toolboxProxyUrl": self.toolbox_url
+                }))
+            }
+        }
+
+        Mock::given(method("GET"))
+            .and(path("/api/sandbox/dtn_stateless_01"))
+            .and(bearer_token(TEST_DAYTONA_KEY))
+            .respond_with(DescribeResponder {
+                toolbox_url: format!("{}/tbx-instance", toolbox_server.uri()),
+                calls: Arc::clone(&describe_calls),
+            })
+            .mount(&control_server)
+            .await;
+
+        struct UploadPart(Arc<Mutex<BTreeMap<String, Vec<u8>>>>);
+        impl Respond for UploadPart {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let p = req
+                    .url
+                    .query_pairs()
+                    .find(|(k, _)| k == "path")
+                    .map(|(_, v)| v.into_owned())
+                    .unwrap_or_default();
+                let Some(bytes) = parse_strict_multipart_file_part(req) else {
+                    return ResponseTemplate::new(400);
+                };
+                self.0.lock().unwrap().insert(p, bytes);
+                ResponseTemplate::new(200)
+            }
+        }
+
+        struct DownloadPart(Arc<Mutex<BTreeMap<String, Vec<u8>>>>);
+        impl Respond for DownloadPart {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let p = req
+                    .url
+                    .query_pairs()
+                    .find(|(k, _)| k == "path")
+                    .map(|(_, v)| v.into_owned())
+                    .unwrap_or_default();
+                match self.0.lock().unwrap().get(&p) {
+                    Some(b) => ResponseTemplate::new(200).set_body_bytes(b.clone()),
+                    None => ResponseTemplate::new(404),
+                }
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path("/tbx-instance/dtn_stateless_01/files/upload"))
+            .and(bearer_token(TEST_DAYTONA_KEY))
+            .respond_with(UploadPart(Arc::clone(&stored_files)))
+            .mount(&toolbox_server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/tbx-instance/dtn_stateless_01/files/download"))
+            .and(bearer_token(TEST_DAYTONA_KEY))
+            .respond_with(DownloadPart(Arc::clone(&stored_files)))
+            .mount(&toolbox_server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/tbx-instance/dtn_stateless_01/process/execute"))
+            .and(bearer_token(TEST_DAYTONA_KEY))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "exitCode": 0,
+                "result": "recovered-toolbox-ok"
+            })))
+            .mount(&toolbox_server)
+            .await;
+
+        // Fresh DaytonaProvider with unroutable default toolbox_base_url and empty session cache.
+        let mut cfg = HourglassConfig::default();
+        cfg.providers.daytona.enabled = true;
+        cfg.providers.daytona.api_base_url = Some(format!("{}/api", control_server.uri()));
+        cfg.providers.daytona.toolbox_base_url = Some("http://127.0.0.1:9/unreachable".to_string());
+        let env_map = BTreeMap::from([(
+            "DAYTONA_API_KEY".to_string(),
+            TEST_DAYTONA_KEY.to_string(),
+        )]);
+        let creds = Arc::new(EnvConfigCredentialSource::with_env_map(cfg.clone(), env_map).unwrap());
+        let fresh_provider =
+            DaytonaProvider::with_config(creds, cfg.providers.daytona, PricingCatalog::builtin().ok());
+        assert_eq!(fresh_provider.active_session_count(), 0);
+
+        let exec_out = fresh_provider
+            .exec("dtn_stateless_01", &ExecRequest::new(["/bin/sh", "-c", "echo ok"]))
+            .await
+            .expect("exec recovers toolboxProxyUrl from control-plane GET");
+        assert_eq!(exec_out.data.stdout_utf8_lossy(), "recovered-toolbox-ok");
+        assert_eq!(describe_calls.load(Ordering::SeqCst), 1);
+
+        fresh_provider
+            .write_file(
+                "dtn_stateless_01",
+                &FileWriteRequest {
+                    path: "/workspace/stateless.bin".to_string(),
+                    contents: b"\x00\xffok".to_vec(),
+                },
+            )
+            .await
+            .expect("write_file uses recovered cached toolboxProxyUrl");
+        let read_out = fresh_provider
+            .read_file("dtn_stateless_01", "/workspace/stateless.bin")
+            .await
+            .expect("read_file uses recovered cached toolboxProxyUrl");
+        assert_eq!(read_out.data.contents, b"\x00\xffok");
+        assert_eq!(describe_calls.load(Ordering::SeqCst), 1);
     }
 }

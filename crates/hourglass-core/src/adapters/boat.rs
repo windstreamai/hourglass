@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -37,6 +37,9 @@ use crate::types::{
 /// Canonical provider identifier for Boat.dev Sandboxes.
 pub const PROVIDER_ID: &str = "boat";
 
+const DEFAULT_TEARDOWN_POLL_ATTEMPTS: usize = 50;
+const DEFAULT_TEARDOWN_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
 #[derive(Debug, Clone)]
 struct BoatSession {
     mode: WorkloadMode,
@@ -51,6 +54,8 @@ pub struct BoatProvider {
     http: reqwest::Client,
     config: BoatProviderConfig,
     pricing_catalog: Option<PricingCatalog>,
+    teardown_poll_attempts: usize,
+    teardown_poll_interval: Duration,
     sessions: RwLock<HashMap<String, BoatSession>>,
 }
 
@@ -104,6 +109,8 @@ impl BoatProvider {
             http: reqwest::Client::new(),
             config,
             pricing_catalog,
+            teardown_poll_attempts: DEFAULT_TEARDOWN_POLL_ATTEMPTS,
+            teardown_poll_interval: DEFAULT_TEARDOWN_POLL_INTERVAL,
             sessions: RwLock::new(HashMap::new()),
         }
     }
@@ -112,6 +119,21 @@ impl BoatProvider {
     pub fn with_pricing_catalog(mut self, catalog: PricingCatalog) -> Self {
         self.pricing_catalog = Some(catalog);
         self
+    }
+
+    /// Overrides the teardown status-confirmation poll attempts and interval (clamped to `>= 1` attempt).
+    pub fn with_teardown_poll_policy(mut self, attempts: usize, interval: Duration) -> Self {
+        self.teardown_poll_attempts = attempts.max(1);
+        self.teardown_poll_interval = interval;
+        self
+    }
+
+    /// Returns the number of currently tracked sandbox sessions in memory.
+    pub fn active_session_count(&self) -> usize {
+        self.sessions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     fn select_machine_type(&self, spec: &ResourceSpec) -> String {
@@ -1038,6 +1060,30 @@ impl SandboxProvider for BoatProvider {
                 )
             })?;
 
+        if response.status() == reqwest::StatusCode::NOT_FOUND && session.is_some() {
+            let _ = response.bytes().await;
+            self.sessions
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(sandbox_id);
+            let teardown_ms = elapsed_ms(started).max(1);
+            let timings = ReceiptTimings {
+                teardown_ms: Some(teardown_ms),
+                ..ReceiptTimings::default()
+            };
+            let receipt = self.make_receipt(
+                Some(sandbox_id.to_string()),
+                mode,
+                SandboxOperation::Destroy,
+                false,
+                &resources_spec,
+                teardown_ms,
+                timings,
+                ReceiptOutcome::success(),
+            );
+            return Ok(OutcomeEnvelope::new((), receipt));
+        }
+
         if !response.status().is_success() {
             let code = response.status().as_u16();
             let _ = response.bytes().await;
@@ -1055,27 +1101,98 @@ impl SandboxProvider for BoatProvider {
                 &resources_spec,
             ));
         }
-        let del_status = response.status();
         let _ = response.bytes().await;
-        if del_status == reqwest::StatusCode::ACCEPTED {
-            for _ in 0..30 {
-                if let Ok(check) = self.http.get(&url).bearer_auth(&api_key).send().await {
-                    if check.status() == reqwest::StatusCode::NOT_FOUND {
-                        break;
-                    }
-                    if let Ok(env) = check.json::<BoatSandboxEnvelope>().await {
-                        let (_, st) = env.into_id_and_state();
-                        if matches!(
-                            st.as_deref().map(|s| s.to_ascii_lowercase()).as_deref(),
-                            Some("deleted") | Some("terminated")
-                        ) {
-                            break;
-                        }
-                    }
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        // Require positive terminal confirmation via HTTP 404 or explicit terminal status
+        // (`deleted` / `terminated`) before removing the handle or issuing a destroy receipt.
+        let mut confirmed = false;
+        for attempt in 0..self.teardown_poll_attempts {
+            let check = self
+                .http
+                .get(&url)
+                .bearer_auth(&api_key)
+                .send()
+                .await
+                .map_err(|err| {
+                    let hg_err =
+                        map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Teardown);
+                    self.attach_failure_receipt(
+                        hg_err,
+                        Some(sandbox_id.to_string()),
+                        mode,
+                        SandboxOperation::Destroy,
+                        &resources_spec,
+                    )
+                })?;
+
+            if check.status() == reqwest::StatusCode::NOT_FOUND {
+                let _ = check.bytes().await;
+                confirmed = true;
+                break;
+            }
+            if !check.status().is_success() {
+                let code = check.status().as_u16();
+                let _ = check.bytes().await;
+                let hg_err = map_upstream_http_status(
+                    PROVIDER_ID,
+                    code,
+                    Some(sandbox_id),
+                    DiagnosticStep::Teardown,
+                );
+                return Err(self.attach_failure_receipt(
+                    hg_err,
+                    Some(sandbox_id.to_string()),
+                    mode,
+                    SandboxOperation::Destroy,
+                    &resources_spec,
+                ));
+            }
+
+            let env: BoatSandboxEnvelope = check.json().await.map_err(|_| {
+                let err = HourglassError::provider(
+                    PROVIDER_ID,
+                    FailureCode::Provider5xx,
+                    DiagnosticStep::Teardown,
+                );
+                self.attach_failure_receipt(
+                    err,
+                    Some(sandbox_id.to_string()),
+                    mode,
+                    SandboxOperation::Destroy,
+                    &resources_spec,
+                )
+            })?;
+            let (_, st) = env.into_id_and_state();
+            if matches!(
+                st.as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .as_deref(),
+                Some("deleted" | "terminated")
+            ) {
+                confirmed = true;
+                break;
+            }
+
+            if attempt + 1 < self.teardown_poll_attempts {
+                tokio::time::sleep(self.teardown_poll_interval).await;
             }
         }
+
+        if !confirmed {
+            let err = HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::ProvisionTimeout,
+                DiagnosticStep::Teardown,
+            );
+            return Err(self.attach_failure_receipt(
+                err,
+                Some(sandbox_id.to_string()),
+                mode,
+                SandboxOperation::Destroy,
+                &resources_spec,
+            ));
+        }
+
         self.sessions
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -1105,15 +1222,27 @@ mod tests {
     use super::*;
     use crate::config::HourglassConfig;
     use crate::conformance::{
-        assert_no_canary_leak, run_command_conformance, run_worker_conformance,
+        DEFAULT_CANARY_SECRET, assert_error_no_canary_leak, assert_no_canary_leak,
+        run_command_conformance, run_worker_conformance,
     };
     use crate::traits::EnvConfigCredentialSource;
     use serde_json::json;
+    use std::collections::BTreeSet;
     use std::sync::Mutex;
     use wiremock::matchers::{bearer_token, method, path};
     use wiremock::{Mock, MockServer, Request as WireRequest, Respond, ResponseTemplate};
 
     const TEST_BOAT_KEY: &str = "boat_test_secret_key_88";
+
+    fn boat_for(uri: &str) -> BoatProvider {
+        let mut cfg = HourglassConfig::default();
+        cfg.providers.boat.enabled = true;
+        cfg.providers.boat.api_base_url = Some(format!("{uri}/api/v1"));
+        let env_map = BTreeMap::from([("BOAT_API_KEY".to_string(), TEST_BOAT_KEY.to_string())]);
+        let creds = Arc::new(EnvConfigCredentialSource::with_env_map(cfg.clone(), env_map).unwrap());
+        BoatProvider::with_config(creds, cfg.providers.boat, PricingCatalog::builtin().ok())
+            .with_teardown_poll_policy(3, Duration::from_millis(5))
+    }
 
     #[tokio::test]
     async fn boat_provider_passes_command_and_worker_conformance_with_binary_files() {
@@ -1184,21 +1313,69 @@ mod tests {
             .mount(&server)
             .await;
 
+        let deleted: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
+        let post_delete_polls: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
+
+        struct GetSandboxResp {
+            id: String,
+            deleted: Arc<Mutex<BTreeSet<String>>>,
+            post_delete_polls: Arc<Mutex<usize>>,
+        }
+        impl Respond for GetSandboxResp {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                if self.deleted.lock().unwrap().contains(&self.id) {
+                    *self.post_delete_polls.lock().unwrap() += 1;
+                    if self.id == "boat_cmd_01" {
+                        ResponseTemplate::new(404)
+                    } else {
+                        ResponseTemplate::new(200).set_body_json(json!({
+                            "id": self.id,
+                            "status": "terminated"
+                        }))
+                    }
+                } else {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "id": self.id,
+                        "status": "running"
+                    }))
+                }
+            }
+        }
+
+        struct DeleteSandboxResp {
+            id: String,
+            deleted: Arc<Mutex<BTreeSet<String>>>,
+        }
+        impl Respond for DeleteSandboxResp {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                self.deleted.lock().unwrap().insert(self.id.clone());
+                if self.id == "boat_cmd_01" {
+                    ResponseTemplate::new(202)
+                } else {
+                    ResponseTemplate::new(200)
+                }
+            }
+        }
+
         for id in ["boat_cmd_01", "boat_worker_01"] {
             Mock::given(method("GET"))
                 .and(path(format!("/api/v1/sandboxes/{id}")))
                 .and(bearer_token(TEST_BOAT_KEY))
-                .respond_with(
-                    ResponseTemplate::new(200)
-                        .set_body_json(json!({ "id": id, "status": "running" })),
-                )
+                .respond_with(GetSandboxResp {
+                    id: id.to_string(),
+                    deleted: Arc::clone(&deleted),
+                    post_delete_polls: Arc::clone(&post_delete_polls),
+                })
                 .mount(&server)
                 .await;
 
             Mock::given(method("DELETE"))
                 .and(path(format!("/api/v1/sandboxes/{id}")))
                 .and(bearer_token(TEST_BOAT_KEY))
-                .respond_with(ResponseTemplate::new(200))
+                .respond_with(DeleteSandboxResp {
+                    id: id.to_string(),
+                    deleted: Arc::clone(&deleted),
+                })
                 .mount(&server)
                 .await;
         }
@@ -1210,13 +1387,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let mut cfg = HourglassConfig::default();
-        cfg.providers.boat.enabled = true;
-        cfg.providers.boat.api_base_url = Some(format!("{}/api/v1", server.uri()));
-        let env_map = BTreeMap::from([("BOAT_API_KEY".to_string(), TEST_BOAT_KEY.to_string())]);
-        let creds = Arc::new(EnvConfigCredentialSource::with_env_map(cfg.clone(), env_map).unwrap());
-        let mut provider =
-            BoatProvider::with_config(creds, cfg.providers.boat, PricingCatalog::builtin().ok());
+        let mut provider = boat_for(&server.uri());
         provider
             .capabilities
             .egress_modes
@@ -1239,5 +1410,89 @@ mod tests {
         .await
         .expect("boat worker conformance");
         assert_eq!(worker_rcpts.len(), 4);
+        assert_eq!(*post_delete_polls.lock().unwrap(), 2);
+        assert_eq!(provider.active_session_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn boat_destroy_preserves_session_on_poll_exhaustion_and_status_5xx() {
+        let server = MockServer::start().await;
+        let phase: Arc<Mutex<&'static str>> = Arc::new(Mutex::new("stopping"));
+
+        Mock::given(method("POST"))
+            .and(path("/api/v1/sandboxes"))
+            .and(bearer_token(TEST_BOAT_KEY))
+            .respond_with(
+                ResponseTemplate::new(201)
+                    .set_body_json(json!({ "id": "boat_stuck_01", "status": "running" })),
+            )
+            .mount(&server)
+            .await;
+
+        Mock::given(method("DELETE"))
+            .and(path("/api/v1/sandboxes/boat_stuck_01"))
+            .and(bearer_token(TEST_BOAT_KEY))
+            .respond_with(ResponseTemplate::new(202))
+            .mount(&server)
+            .await;
+
+        struct StatusPhaseResp(Arc<Mutex<&'static str>>);
+        impl Respond for StatusPhaseResp {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                match *self.0.lock().unwrap() {
+                    "stopping" => ResponseTemplate::new(200)
+                        .set_body_json(json!({ "id": "boat_stuck_01", "status": "stopping" })),
+                    "500" => ResponseTemplate::new(500)
+                        .set_body_string(format!("internal error {}", DEFAULT_CANARY_SECRET)),
+                    "404" => ResponseTemplate::new(404),
+                    other => ResponseTemplate::new(200)
+                        .set_body_json(json!({ "id": "boat_stuck_01", "status": other })),
+                }
+            }
+        }
+
+        Mock::given(method("GET"))
+            .and(path("/api/v1/sandboxes/boat_stuck_01"))
+            .and(bearer_token(TEST_BOAT_KEY))
+            .respond_with(StatusPhaseResp(Arc::clone(&phase)))
+            .mount(&server)
+            .await;
+
+        let provider = boat_for(&server.uri());
+        let mut req = CreateSandboxRequest::command("ubuntu:24.04");
+        req.egress = EgressPolicy::Full;
+        let created = provider.create(&req).await.expect("create boat sandbox");
+        assert_eq!(created.data.sandbox_id, "boat_stuck_01");
+        assert_eq!(provider.active_session_count(), 1);
+
+        // (a) Stuck in non-terminal `"stopping"` state across all poll attempts -> Err + handle preserved.
+        let timeout_err = provider
+            .destroy("boat_stuck_01")
+            .await
+            .expect_err("stuck stopping state must fail destroy");
+        assert_eq!(timeout_err.failure_code(), FailureCode::ProvisionTimeout);
+        assert_eq!(timeout_err.diagnostic_step(), DiagnosticStep::Teardown);
+        assert!(!timeout_err.receipt().expect("failure receipt").outcome.ok);
+        assert!(provider.session("boat_stuck_01").is_some());
+
+        // (b) Status GET returning HTTP 500 -> Err(Provider5xx) + handle preserved + scrubbed body.
+        *phase.lock().unwrap() = "500";
+        let status_err = provider
+            .destroy("boat_stuck_01")
+            .await
+            .expect_err("500 during teardown poll must fail destroy");
+        assert_eq!(status_err.failure_code(), FailureCode::Provider5xx);
+        assert_eq!(status_err.diagnostic_step(), DiagnosticStep::Teardown);
+        assert_error_no_canary_leak(&status_err, DEFAULT_CANARY_SECRET, "boat teardown 500");
+        assert!(provider.session("boat_stuck_01").is_some());
+
+        // Retry succeeds once upstream confirms HTTP 404, removing the session.
+        *phase.lock().unwrap() = "404";
+        let destroyed = provider
+            .destroy("boat_stuck_01")
+            .await
+            .expect("retry after 404 confirmation must succeed");
+        assert!(destroyed.receipt.outcome.ok);
+        assert!(provider.session("boat_stuck_01").is_none());
     }
 }

@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -33,6 +33,10 @@ use crate::types::{
 /// Canonical provider identifier for Blaxel Sandboxes.
 pub const PROVIDER_ID: &str = "blaxel";
 
+const DEFAULT_BLAXEL_IMAGE: &str = "blaxel/base-image:latest";
+const DEFAULT_TEARDOWN_POLL_ATTEMPTS: usize = 50;
+const DEFAULT_TEARDOWN_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
 #[derive(Debug, Clone)]
 struct BlaxelSession {
     runtime_url: String,
@@ -49,6 +53,8 @@ pub struct BlaxelProvider {
     config: BlaxelProviderConfig,
     pricing_catalog: Option<PricingCatalog>,
     runtime_url_override: Option<String>,
+    teardown_poll_attempts: usize,
+    teardown_poll_interval: Duration,
     sessions: RwLock<HashMap<String, BlaxelSession>>,
 }
 
@@ -104,6 +110,8 @@ impl BlaxelProvider {
             config,
             pricing_catalog,
             runtime_url_override: None,
+            teardown_poll_attempts: DEFAULT_TEARDOWN_POLL_ATTEMPTS,
+            teardown_poll_interval: DEFAULT_TEARDOWN_POLL_INTERVAL,
             sessions: RwLock::new(HashMap::new()),
         }
     }
@@ -119,6 +127,21 @@ impl BlaxelProvider {
         let clean = url.into().trim().trim_end_matches('/').to_string();
         self.runtime_url_override = (!clean.is_empty()).then_some(clean);
         self
+    }
+
+    /// Overrides the teardown status-confirmation poll attempts and interval (clamped to `>= 1` attempt).
+    pub fn with_teardown_poll_policy(mut self, attempts: usize, interval: Duration) -> Self {
+        self.teardown_poll_attempts = attempts.max(1);
+        self.teardown_poll_interval = interval;
+        self
+    }
+
+    /// Returns the number of currently tracked sandbox sessions in memory.
+    pub fn active_session_count(&self) -> usize {
+        self.sessions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     fn resolve_creds(
@@ -203,6 +226,87 @@ impl BlaxelProvider {
             .unwrap_or_else(|e| e.into_inner())
             .get(sandbox_id)
             .cloned()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_runtime_url(
+        &self,
+        sandbox_id: &str,
+        session: Option<BlaxelSession>,
+        fallback_mode: WorkloadMode,
+        step: DiagnosticStep,
+        operation: SandboxOperation,
+        api_key: &str,
+        api_base: &str,
+        workspace: Option<&str>,
+    ) -> Result<String, HourglassError> {
+        if let Some(s) = session {
+            return Ok(s.runtime_url);
+        }
+        if let Some(override_url) = &self.runtime_url_override {
+            return Ok(override_url.clone());
+        }
+
+        let fallback_resources = ResourceSpec::default();
+        let url = format!("{api_base}/sandboxes/{sandbox_id}");
+        let response = Self::apply_headers(self.http.get(&url), api_key, workspace)
+            .send()
+            .await
+            .map_err(|err| {
+                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, step);
+                self.attach_failure_receipt(
+                    hg_err,
+                    Some(sandbox_id.to_string()),
+                    fallback_mode,
+                    operation,
+                    &fallback_resources,
+                )
+            })?;
+
+        if !response.status().is_success() {
+            let code = response.status().as_u16();
+            let _ = response.bytes().await;
+            let hg_err = map_upstream_http_status(PROVIDER_ID, code, Some(sandbox_id), step);
+            return Err(self.attach_failure_receipt(
+                hg_err,
+                Some(sandbox_id.to_string()),
+                fallback_mode,
+                operation,
+                &fallback_resources,
+            ));
+        }
+
+        let parsed: BlaxelSandboxResponse = response.json().await.map_err(|_| {
+            let err = HourglassError::provider(PROVIDER_ID, FailureCode::Provider5xx, step);
+            self.attach_failure_receipt(
+                err,
+                Some(sandbox_id.to_string()),
+                fallback_mode,
+                operation,
+                &fallback_resources,
+            )
+        })?;
+
+        let runtime_url = parsed
+            .metadata
+            .url
+            .as_deref()
+            .map(|u| u.trim().trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| format!("{api_base}/sandboxes/{sandbox_id}/runtime"));
+
+        let recovered = BlaxelSession {
+            runtime_url,
+            mode: fallback_mode,
+            resources: fallback_resources,
+            created_at: Instant::now(),
+        };
+
+        let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+        let entry = guard
+            .entry(sandbox_id.to_string())
+            .or_insert_with(|| recovered.clone());
+        Ok(entry.runtime_url.clone())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -386,14 +490,8 @@ impl SandboxProvider for BlaxelProvider {
 
         let generated_name = format!("hg-{}", &Uuid::now_v7().simple().to_string()[..16]);
         let trimmed_img = req.image.trim();
-        let image = if trimmed_img.is_empty()
-            || (req.mode == WorkloadMode::Command
-                && (trimmed_img.starts_with("alpine:")
-                    || trimmed_img.starts_with("ubuntu:")
-                    || trimmed_img.starts_with("debian:")
-                    || trimmed_img.starts_with("busybox:")))
-        {
-            "blaxel/base-image:latest"
+        let image = if trimmed_img.is_empty() {
+            DEFAULT_BLAXEL_IMAGE
         } else {
             trimmed_img
         };
@@ -568,10 +666,18 @@ impl SandboxProvider for BlaxelProvider {
             SandboxOperation::Exec,
             &resources_spec,
         )?;
-        let runtime_url = session
-            .map(|s| s.runtime_url)
-            .or_else(|| self.runtime_url_override.clone())
-            .unwrap_or_else(|| format!("{api_base}/sandboxes/{sandbox_id}/runtime"));
+        let runtime_url = self
+            .resolve_runtime_url(
+                sandbox_id,
+                session,
+                WorkloadMode::Command,
+                DiagnosticStep::Exec,
+                SandboxOperation::Exec,
+                &api_key,
+                &api_base,
+                workspace.as_deref(),
+            )
+            .await?;
 
         let payload = BlaxelProcessRequest {
             command: argv_to_posix_command(&req.argv, None),
@@ -698,10 +804,18 @@ impl SandboxProvider for BlaxelProvider {
             SandboxOperation::WriteFile,
             &resources_spec,
         )?;
-        let runtime_url = session
-            .map(|s| s.runtime_url)
-            .or_else(|| self.runtime_url_override.clone())
-            .unwrap_or_else(|| format!("{api_base}/sandboxes/{sandbox_id}/runtime"));
+        let runtime_url = self
+            .resolve_runtime_url(
+                sandbox_id,
+                session,
+                WorkloadMode::Command,
+                DiagnosticStep::FileIo,
+                SandboxOperation::WriteFile,
+                &api_key,
+                &api_base,
+                workspace.as_deref(),
+            )
+            .await?;
 
         let encoded_rel = encode_rel_path_segments(&rel_path);
         let url = format!("{runtime_url}/filesystem/workspace/{encoded_rel}");
@@ -817,10 +931,18 @@ impl SandboxProvider for BlaxelProvider {
             SandboxOperation::ReadFile,
             &resources_spec,
         )?;
-        let runtime_url = session
-            .map(|s| s.runtime_url)
-            .or_else(|| self.runtime_url_override.clone())
-            .unwrap_or_else(|| format!("{api_base}/sandboxes/{sandbox_id}/runtime"));
+        let runtime_url = self
+            .resolve_runtime_url(
+                sandbox_id,
+                session,
+                WorkloadMode::Command,
+                DiagnosticStep::FileIo,
+                SandboxOperation::ReadFile,
+                &api_key,
+                &api_base,
+                workspace.as_deref(),
+            )
+            .await?;
 
         let encoded_rel = encode_rel_path_segments(&rel_path);
         let url = format!("{runtime_url}/filesystem/workspace/{encoded_rel}");
@@ -1045,10 +1167,18 @@ impl SandboxProvider for BlaxelProvider {
             SandboxOperation::Drain,
             &resources_spec,
         )?;
-        let runtime_url = session
-            .map(|s| s.runtime_url)
-            .or_else(|| self.runtime_url_override.clone())
-            .unwrap_or_else(|| format!("{api_base}/sandboxes/{sandbox_id}/runtime"));
+        let runtime_url = self
+            .resolve_runtime_url(
+                sandbox_id,
+                session,
+                WorkloadMode::Worker,
+                DiagnosticStep::Drain,
+                SandboxOperation::Drain,
+                &api_key,
+                &api_base,
+                workspace.as_deref(),
+            )
+            .await?;
 
         let started = Instant::now();
         let url = format!("{runtime_url}/process");
@@ -1166,6 +1296,30 @@ impl SandboxProvider for BlaxelProvider {
                     )
                 })?;
 
+        if response.status() == reqwest::StatusCode::NOT_FOUND && session.is_some() {
+            let _ = response.bytes().await;
+            self.sessions
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(sandbox_id);
+            let teardown_ms = elapsed_ms(started).max(1);
+            let timings = ReceiptTimings {
+                teardown_ms: Some(teardown_ms),
+                ..ReceiptTimings::default()
+            };
+            let receipt = self.make_receipt(
+                Some(sandbox_id.to_string()),
+                mode,
+                SandboxOperation::Destroy,
+                false,
+                &resources_spec,
+                teardown_ms,
+                timings,
+                ReceiptOutcome::success(),
+            );
+            return Ok(OutcomeEnvelope::new((), receipt));
+        }
+
         if !response.status().is_success() {
             let code = response.status().as_u16();
             let _ = response.bytes().await;
@@ -1184,42 +1338,99 @@ impl SandboxProvider for BlaxelProvider {
             ));
         }
         let _ = response.bytes().await;
-        // Poll until Blaxel confirms 404 or terminal status (`TERMINATED` / `STOPPED` / `DELETED`)
-        // so asynchronous microVM shutdown completes before sealing the teardown receipt.
-        for _ in 0..30 {
-            if let Ok(check) =
+
+        // Poll until Blaxel positively confirms HTTP 404 or an explicit terminal status
+        // (`TERMINATED` / `STOPPED` / `DELETED`) before removing the handle or sealing the receipt.
+        let mut confirmed = false;
+        for attempt in 0..self.teardown_poll_attempts {
+            let check =
                 Self::apply_headers(self.http.get(&url), &api_key, workspace.as_deref())
                     .send()
                     .await
-            {
-                if check.status() == reqwest::StatusCode::NOT_FOUND {
-                    break;
-                }
-                if let Ok(sb) = check.json::<BlaxelSandboxResponse>().await {
-                    if !matches!(
-                        sb.status
-                            .as_deref()
-                            .map(|s| s.trim().to_ascii_uppercase())
-                            .as_deref(),
-                        Some(
-                            "RUNNING"
-                                | "DEPLOYED"
-                                | "STANDBY"
-                                | "DELETING"
-                                | "DEPLOYING"
-                                | "PENDING"
-                        ) | None
-                    ) {
-                        break;
-                    }
-                } else {
-                    break;
-                }
-            } else {
+                    .map_err(|err| {
+                        let hg_err = map_reqwest_transport_error(
+                            PROVIDER_ID,
+                            &err,
+                            DiagnosticStep::Teardown,
+                        );
+                        self.attach_failure_receipt(
+                            hg_err,
+                            Some(sandbox_id.to_string()),
+                            mode,
+                            SandboxOperation::Destroy,
+                            &resources_spec,
+                        )
+                    })?;
+
+            if check.status() == reqwest::StatusCode::NOT_FOUND {
+                let _ = check.bytes().await;
+                confirmed = true;
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            if !check.status().is_success() {
+                let code = check.status().as_u16();
+                let _ = check.bytes().await;
+                let hg_err = map_upstream_http_status(
+                    PROVIDER_ID,
+                    code,
+                    Some(sandbox_id),
+                    DiagnosticStep::Teardown,
+                );
+                return Err(self.attach_failure_receipt(
+                    hg_err,
+                    Some(sandbox_id.to_string()),
+                    mode,
+                    SandboxOperation::Destroy,
+                    &resources_spec,
+                ));
+            }
+
+            let sb: BlaxelSandboxResponse = check.json().await.map_err(|_| {
+                let err = HourglassError::provider(
+                    PROVIDER_ID,
+                    FailureCode::Provider5xx,
+                    DiagnosticStep::Teardown,
+                );
+                self.attach_failure_receipt(
+                    err,
+                    Some(sandbox_id.to_string()),
+                    mode,
+                    SandboxOperation::Destroy,
+                    &resources_spec,
+                )
+            })?;
+
+            if matches!(
+                sb.status
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_uppercase())
+                    .as_deref(),
+                Some("TERMINATED" | "STOPPED" | "DELETED")
+            ) {
+                confirmed = true;
+                break;
+            }
+
+            if attempt + 1 < self.teardown_poll_attempts {
+                tokio::time::sleep(self.teardown_poll_interval).await;
+            }
         }
+
+        if !confirmed {
+            let err = HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::ProvisionTimeout,
+                DiagnosticStep::Teardown,
+            );
+            return Err(self.attach_failure_receipt(
+                err,
+                Some(sandbox_id.to_string()),
+                mode,
+                SandboxOperation::Destroy,
+                &resources_spec,
+            ));
+        }
+
         self.sessions
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -1249,7 +1460,8 @@ mod tests {
     use super::*;
     use crate::config::HourglassConfig;
     use crate::conformance::{
-        assert_no_canary_leak, run_command_conformance, run_worker_conformance,
+        DEFAULT_CANARY_SECRET, assert_error_no_canary_leak, assert_no_canary_leak,
+        run_command_conformance, run_worker_conformance,
     };
     use crate::traits::EnvConfigCredentialSource;
     use serde_json::json;
@@ -1258,6 +1470,17 @@ mod tests {
     use wiremock::{Mock, MockServer, Request as WireRequest, Respond, ResponseTemplate};
 
     const TEST_BLAXEL_KEY: &str = "bl_test_secret_key_99";
+
+    fn blaxel_for(uri: &str) -> BlaxelProvider {
+        let mut cfg = HourglassConfig::default();
+        cfg.providers.blaxel.enabled = true;
+        cfg.providers.blaxel.api_base_url = Some(format!("{uri}/v0"));
+        cfg.providers.blaxel.workspace = Some("ws-1".to_string());
+        let env_map = BTreeMap::from([("BLAXEL_API_KEY".to_string(), TEST_BLAXEL_KEY.to_string())]);
+        let creds = Arc::new(EnvConfigCredentialSource::with_env_map(cfg.clone(), env_map).unwrap());
+        BlaxelProvider::with_config(creds, cfg.providers.blaxel, PricingCatalog::builtin().ok())
+            .with_teardown_poll_policy(3, Duration::from_millis(5))
+    }
 
     #[tokio::test]
     async fn blaxel_provider_passes_command_and_worker_conformance() {
@@ -1270,6 +1493,7 @@ mod tests {
             fn respond(&self, req: &WireRequest) -> ResponseTemplate {
                 assert!(!String::from_utf8_lossy(&req.body).contains(TEST_BLAXEL_KEY));
                 let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                assert_eq!(v["spec"]["runtime"]["image"], "alpine:3.20");
                 let name = if v["spec"].get("command").is_some() {
                     "blx-worker-01"
                 } else {
@@ -1475,5 +1699,236 @@ mod tests {
         .expect("blaxel worker conformance");
         assert_eq!(worker_rcpts.len(), 4);
         assert_eq!(*post_delete_polls.lock().unwrap(), 2);
+        assert_eq!(provider_with_none.active_session_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn blaxel_destroy_preserves_session_on_poll_exhaustion_and_status_5xx_and_honors_explicit_image() {
+        let server = MockServer::start().await;
+        let seen_images: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let phase: Arc<Mutex<&'static str>> = Arc::new(Mutex::new("DELETING"));
+
+        struct CreateImageCapture(Arc<Mutex<Vec<String>>>);
+        impl Respond for CreateImageCapture {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let img = v["spec"]["runtime"]["image"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                let mut guard = self.0.lock().unwrap();
+                guard.push(img);
+                let name = format!("blx-img-{:02}", guard.len());
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "metadata": { "name": name },
+                    "status": "DEPLOYED"
+                }))
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path("/v0/sandboxes"))
+            .and(bearer_token(TEST_BLAXEL_KEY))
+            .and(header("X-Blaxel-Workspace", "ws-1"))
+            .respond_with(CreateImageCapture(Arc::clone(&seen_images)))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("DELETE"))
+            .and(path("/v0/sandboxes/blx-img-01"))
+            .and(bearer_token(TEST_BLAXEL_KEY))
+            .and(header("X-Blaxel-Workspace", "ws-1"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+
+        struct StatusPhaseResp(Arc<Mutex<&'static str>>);
+        impl Respond for StatusPhaseResp {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                match *self.0.lock().unwrap() {
+                    "DELETING" => ResponseTemplate::new(200).set_body_json(json!({
+                        "metadata": { "name": "blx-img-01" },
+                        "status": "DELETING"
+                    })),
+                    "500" => ResponseTemplate::new(500)
+                        .set_body_string(format!("blaxel 500 {}", DEFAULT_CANARY_SECRET)),
+                    "TERMINATED" => ResponseTemplate::new(200).set_body_json(json!({
+                        "metadata": { "name": "blx-img-01" },
+                        "status": "TERMINATED"
+                    })),
+                    _ => ResponseTemplate::new(404),
+                }
+            }
+        }
+
+        Mock::given(method("GET"))
+            .and(path("/v0/sandboxes/blx-img-01"))
+            .and(bearer_token(TEST_BLAXEL_KEY))
+            .and(header("X-Blaxel-Workspace", "ws-1"))
+            .respond_with(StatusPhaseResp(Arc::clone(&phase)))
+            .mount(&server)
+            .await;
+
+        let provider = blaxel_for(&server.uri());
+
+        // Explicit OCI tag `ubuntu:22.04` is forwarded verbatim, while empty string falls back to default.
+        let mut ubuntu_req = CreateSandboxRequest::command("ubuntu:22.04");
+        ubuntu_req.egress = EgressPolicy::Full;
+        provider.create(&ubuntu_req).await.expect("create ubuntu");
+
+        let mut default_req = CreateSandboxRequest::command("   ");
+        default_req.egress = EgressPolicy::Full;
+        provider.create(&default_req).await.expect("create default");
+
+        assert_eq!(
+            *seen_images.lock().unwrap(),
+            vec![
+                "ubuntu:22.04".to_string(),
+                "blaxel/base-image:latest".to_string()
+            ]
+        );
+
+        // (a) Stuck in `"DELETING"` across all polls -> Err(ProvisionTimeout) + session preserved.
+        let timeout_err = provider
+            .destroy("blx-img-01")
+            .await
+            .expect_err("stuck DELETING must fail destroy");
+        assert_eq!(timeout_err.failure_code(), FailureCode::ProvisionTimeout);
+        assert_eq!(timeout_err.diagnostic_step(), DiagnosticStep::Teardown);
+        assert!(!timeout_err.receipt().expect("failure receipt").outcome.ok);
+        assert!(provider.session("blx-img-01").is_some());
+
+        // (b) Status GET returning HTTP 500 -> Err(Provider5xx) + session preserved + scrubbed body.
+        *phase.lock().unwrap() = "500";
+        let status_err = provider
+            .destroy("blx-img-01")
+            .await
+            .expect_err("500 during Blaxel teardown poll must fail destroy");
+        assert_eq!(status_err.failure_code(), FailureCode::Provider5xx);
+        assert_eq!(status_err.diagnostic_step(), DiagnosticStep::Teardown);
+        assert_error_no_canary_leak(&status_err, DEFAULT_CANARY_SECRET, "blaxel teardown 500");
+        assert!(provider.session("blx-img-01").is_some());
+
+        // Retry succeeds once upstream confirms `"TERMINATED"`, removing the handle.
+        *phase.lock().unwrap() = "TERMINATED";
+        let destroyed = provider
+            .destroy("blx-img-01")
+            .await
+            .expect("retry after TERMINATED must succeed");
+        assert!(destroyed.receipt.outcome.ok);
+        assert!(provider.session("blx-img-01").is_none());
+    }
+
+    #[tokio::test]
+    async fn blaxel_recovers_runtime_url_on_session_cache_miss() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let control_server = MockServer::start().await;
+        let runtime_server = MockServer::start().await;
+        let describe_calls = Arc::new(AtomicUsize::new(0));
+        let stored_files: Arc<Mutex<BTreeMap<String, Vec<u8>>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+
+        struct DescribeResp {
+            runtime_url: String,
+            calls: Arc<AtomicUsize>,
+        }
+        impl Respond for DescribeResp {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "metadata": {
+                        "name": "blx-stateless-01",
+                        "url": self.runtime_url
+                    },
+                    "status": "DEPLOYED"
+                }))
+            }
+        }
+
+        Mock::given(method("GET"))
+            .and(path("/v0/sandboxes/blx-stateless-01"))
+            .and(bearer_token(TEST_BLAXEL_KEY))
+            .and(header("X-Blaxel-Workspace", "ws-1"))
+            .respond_with(DescribeResp {
+                runtime_url: format!("{}/rt-custom", runtime_server.uri()),
+                calls: Arc::clone(&describe_calls),
+            })
+            .mount(&control_server)
+            .await;
+
+        struct FsPut(Arc<Mutex<BTreeMap<String, Vec<u8>>>>);
+        impl Respond for FsPut {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let parsed: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let content = parsed["content"].as_str().unwrap_or_default().as_bytes().to_vec();
+                self.0
+                    .lock()
+                    .unwrap()
+                    .insert(req.url.path().to_string(), content);
+                ResponseTemplate::new(200)
+            }
+        }
+
+        struct FsGet(Arc<Mutex<BTreeMap<String, Vec<u8>>>>);
+        impl Respond for FsGet {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                match self.0.lock().unwrap().get(req.url.path()) {
+                    Some(b) => ResponseTemplate::new(200).set_body_bytes(b.clone()),
+                    None => ResponseTemplate::new(404),
+                }
+            }
+        }
+
+        Mock::given(method("PUT"))
+            .and(path("/rt-custom/filesystem/workspace/note.txt"))
+            .and(bearer_token(TEST_BLAXEL_KEY))
+            .respond_with(FsPut(Arc::clone(&stored_files)))
+            .mount(&runtime_server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/rt-custom/filesystem/workspace/note.txt"))
+            .and(bearer_token(TEST_BLAXEL_KEY))
+            .respond_with(FsGet(Arc::clone(&stored_files)))
+            .mount(&runtime_server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/rt-custom/process"))
+            .and(bearer_token(TEST_BLAXEL_KEY))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "exitCode": 0,
+                "stdout": "recovered-blaxel-ok"
+            })))
+            .mount(&runtime_server)
+            .await;
+
+        let fresh_provider = blaxel_for(&control_server.uri());
+        assert_eq!(fresh_provider.active_session_count(), 0);
+
+        let exec_out = fresh_provider
+            .exec("blx-stateless-01", &ExecRequest::new(["/bin/sh", "-c", "echo ok"]))
+            .await
+            .expect("exec recovers metadata.url on cache miss");
+        assert_eq!(exec_out.data.stdout_utf8_lossy(), "recovered-blaxel-ok");
+        assert_eq!(describe_calls.load(Ordering::SeqCst), 1);
+
+        fresh_provider
+            .write_file(
+                "blx-stateless-01",
+                &FileWriteRequest {
+                    path: "/workspace/note.txt".to_string(),
+                    contents: b"hello-stateless".to_vec(),
+                },
+            )
+            .await
+            .expect("write_file uses recovered runtime URL");
+        let read_out = fresh_provider
+            .read_file("blx-stateless-01", "/workspace/note.txt")
+            .await
+            .expect("read_file uses recovered runtime URL");
+        assert_eq!(read_out.data.contents, b"hello-stateless");
+        assert_eq!(describe_calls.load(Ordering::SeqCst), 1);
     }
 }

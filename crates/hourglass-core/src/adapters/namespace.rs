@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -51,11 +51,18 @@ const DESTROY_INSTANCE_PATH: &str =
     "/namespace.cloud.compute.v1beta.ComputeService/DestroyInstance";
 const RUN_COMMAND_PATH: &str = "/namespace.cloud.compute.v1beta.CommandService/RunCommandSync";
 
-#[derive(Debug, Clone)]
+const MIN_MACOS_VCPU: u32 = 6;
+const MIN_MACOS_MEMORY_MB: u64 = 14_336;
+const MACOS_WORKSPACE_ROOT: &str = "/private/tmp/hourglass-workspace";
+const DEFAULT_TEARDOWN_POLL_INTERVAL_MS: u64 = 200;
+const DEFAULT_TEARDOWN_MAX_POLLS: u32 = 100;
+
+#[derive(Clone)]
 struct NamespaceSession {
     mode: WorkloadMode,
     command_endpoint: Option<String>,
     resources: ResourceSpec,
+    guest_env: BTreeMap<String, String>,
     created_at: Instant,
 }
 
@@ -66,6 +73,8 @@ pub struct NamespaceProvider {
     http: reqwest::Client,
     config: NamespaceProviderConfig,
     pricing_catalog: Option<PricingCatalog>,
+    teardown_poll_interval: Duration,
+    teardown_max_polls: u32,
     sessions: RwLock<HashMap<String, NamespaceSession>>,
 }
 
@@ -120,6 +129,8 @@ impl NamespaceProvider {
             http: reqwest::Client::new(),
             config,
             pricing_catalog,
+            teardown_poll_interval: Duration::from_millis(DEFAULT_TEARDOWN_POLL_INTERVAL_MS),
+            teardown_max_polls: DEFAULT_TEARDOWN_MAX_POLLS,
             sessions: RwLock::new(HashMap::new()),
         }
     }
@@ -127,6 +138,13 @@ impl NamespaceProvider {
     /// Overrides the [`PricingCatalog`] used to compute `catalog_estimated_cost_usd`.
     pub fn with_pricing_catalog(mut self, catalog: PricingCatalog) -> Self {
         self.pricing_catalog = Some(catalog);
+        self
+    }
+
+    #[cfg(test)]
+    fn with_teardown_polling(mut self, poll_interval: Duration, max_polls: u32) -> Self {
+        self.teardown_poll_interval = poll_interval;
+        self.teardown_max_polls = max_polls.max(1);
         self
     }
 
@@ -198,6 +216,7 @@ impl NamespaceProvider {
     async fn run_command_rpc(
         &self,
         instance_id: &str,
+        command_endpoint: Option<&str>,
         command: String,
         env: &BTreeMap<String, String>,
         timeout_ms: Option<u64>,
@@ -211,9 +230,9 @@ impl NamespaceProvider {
             operation,
             resources_spec,
         )?;
-        let cmd_base = self
-            .session(instance_id)
-            .and_then(|s| s.command_endpoint)
+        let cmd_base = command_endpoint
+            .map(str::to_string)
+            .or_else(|| self.session(instance_id).and_then(|s| s.command_endpoint))
             .unwrap_or(base_url);
         let url = format!("{cmd_base}{RUN_COMMAND_PATH}");
         let argv = ["/bin/sh".to_string(), "-lc".to_string(), command];
@@ -269,6 +288,99 @@ impl NamespaceProvider {
             )
         })?;
         Ok((parsed, elapsed_ms(started).max(1)))
+    }
+
+    async fn ensure_session(
+        &self,
+        instance_id: &str,
+        fallback_mode: WorkloadMode,
+        step: DiagnosticStep,
+        operation: SandboxOperation,
+    ) -> Result<NamespaceSession, HourglassError> {
+        if let Some(existing) = self.session(instance_id) {
+            return Ok(existing);
+        }
+
+        let fallback_resources = default_namespace_resources();
+        require_valid_sandbox_id(PROVIDER_ID, instance_id, step).map_err(|err| {
+            self.attach_failure_receipt(
+                err,
+                Some(instance_id.to_string()),
+                fallback_mode,
+                operation,
+                &fallback_resources,
+            )
+        })?;
+        let (token, base_url, _) = self.resolve_creds(
+            Some(instance_id.to_string()),
+            fallback_mode,
+            operation,
+            &fallback_resources,
+        )?;
+
+        let url = format!("{base_url}{DESCRIBE_INSTANCE_PATH}");
+        let response = self
+            .http
+            .post(&url)
+            .bearer_auth(&token)
+            .header("Connect-Protocol-Version", "1")
+            .json(&NamespaceInstanceIdRequest { instance_id })
+            .send()
+            .await
+            .map_err(|err| {
+                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, step);
+                self.attach_failure_receipt(
+                    hg_err,
+                    Some(instance_id.to_string()),
+                    fallback_mode,
+                    operation,
+                    &fallback_resources,
+                )
+            })?;
+
+        if !response.status().is_success() {
+            let code = response.status().as_u16();
+            let _ = response.bytes().await;
+            let hg_err = map_upstream_http_status(PROVIDER_ID, code, Some(instance_id), step);
+            return Err(self.attach_failure_receipt(
+                hg_err,
+                Some(instance_id.to_string()),
+                fallback_mode,
+                operation,
+                &fallback_resources,
+            ));
+        }
+
+        let parsed: NamespaceInstanceEnvelope = response.json().await.map_err(|_| {
+            let err = HourglassError::provider(PROVIDER_ID, FailureCode::Provider5xx, step);
+            self.attach_failure_receipt(
+                err,
+                Some(instance_id.to_string()),
+                fallback_mode,
+                operation,
+                &fallback_resources,
+            )
+        })?;
+
+        let resources = extract_resources_from_envelope(&parsed, &fallback_resources);
+        let command_endpoint = normalize_endpoint(
+            parsed
+                .extended_metadata
+                .and_then(|em| em.command_service_endpoint),
+        );
+        let recovered = NamespaceSession {
+            mode: fallback_mode,
+            command_endpoint,
+            resources,
+            guest_env: BTreeMap::new(),
+            created_at: Instant::now(),
+        };
+
+        let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+        let entry = guard
+            .entry(instance_id.to_string())
+            .or_insert_with(|| recovered.clone());
+        Ok(entry.clone())
     }
 
     fn session(&self, sandbox_id: &str) -> Option<NamespaceSession> {
@@ -338,12 +450,40 @@ struct NamespaceCreateInstanceRequest<'a> {
     shape: NamespaceShape<'a>,
     documented_purpose: &'static str,
     deadline: String,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    network_isolated: bool,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    env: &'a BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    entrypoint: Option<&'a [String]>,
+    network_policy: Option<NamespaceNetworkPolicy>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    applications: Vec<NamespaceApplicationRequest<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NamespaceNetworkPolicy {
+    egress: NamespaceEgressPolicySpec,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NamespaceEgressPolicySpec {
+    mode: &'static str,
+    rules: &'static [NamespaceEgressRule],
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NamespaceEgressRule {}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NamespaceApplicationRequest<'a> {
+    name: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    image_ref: Option<&'a str>,
+    command: &'a str,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    args: &'a [String],
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    environment: &'a BTreeMap<String, String>,
 }
 
 #[derive(Serialize)]
@@ -357,9 +497,20 @@ struct NamespaceShape<'a> {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct NamespaceResponseShape {
+    #[serde(default)]
+    virtual_cpu: Option<u32>,
+    #[serde(default)]
+    memory_megabytes: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct NamespaceInstanceEnvelope {
     #[serde(default)]
     instance_id: Option<String>,
+    #[serde(default)]
+    shape: Option<NamespaceResponseShape>,
     #[serde(default)]
     metadata: Option<NamespaceInstanceMeta>,
     #[serde(default)]
@@ -369,9 +520,12 @@ struct NamespaceInstanceEnvelope {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct NamespaceInstanceMeta {
+    #[serde(default)]
     instance_id: String,
     #[serde(default, alias = "status")]
     lifecycle: Option<String>,
+    #[serde(default)]
+    shape: Option<NamespaceResponseShape>,
 }
 
 #[derive(Deserialize)]
@@ -379,6 +533,12 @@ struct NamespaceInstanceMeta {
 struct NamespaceExtendedMeta {
     #[serde(default)]
     command_service_endpoint: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct NamespaceConnectErrorCode {
+    #[serde(default)]
+    code: String,
 }
 
 #[derive(Serialize)]
@@ -424,6 +584,73 @@ struct NamespaceRunCommandResponse {
     stderr: String,
 }
 
+fn default_namespace_resources() -> ResourceSpec {
+    ResourceSpec::new(f64::from(MIN_MACOS_VCPU), MIN_MACOS_MEMORY_MB)
+}
+
+fn provisioned_namespace_resources(requested: &ResourceSpec) -> ResourceSpec {
+    let vcpu = (requested.vcpu.ceil().max(0.0) as u32).max(MIN_MACOS_VCPU);
+    let memory_mb = requested.memory_mb.max(MIN_MACOS_MEMORY_MB);
+    ResourceSpec {
+        vcpu: f64::from(vcpu),
+        memory_mb,
+        disk_mb: requested.disk_mb,
+    }
+}
+
+fn extract_resources_from_envelope(
+    env: &NamespaceInstanceEnvelope,
+    fallback: &ResourceSpec,
+) -> ResourceSpec {
+    let shape = env
+        .metadata
+        .as_ref()
+        .and_then(|m| m.shape.as_ref())
+        .or(env.shape.as_ref());
+    match shape {
+        Some(s) => {
+            let vcpu = s
+                .virtual_cpu
+                .filter(|&v| v > 0)
+                .map(|v| f64::from(v.max(MIN_MACOS_VCPU)))
+                .unwrap_or_else(|| fallback.vcpu.max(f64::from(MIN_MACOS_VCPU)));
+            let memory_mb = s
+                .memory_megabytes
+                .filter(|&m| m > 0)
+                .map(|m| m.max(MIN_MACOS_MEMORY_MB))
+                .unwrap_or_else(|| fallback.memory_mb.max(MIN_MACOS_MEMORY_MB));
+            ResourceSpec {
+                vcpu,
+                memory_mb,
+                disk_mb: fallback.disk_mb,
+            }
+        }
+        None => ResourceSpec {
+            vcpu: fallback.vcpu.max(f64::from(MIN_MACOS_VCPU)),
+            memory_mb: fallback.memory_mb.max(MIN_MACOS_MEMORY_MB),
+            disk_mb: fallback.disk_mb,
+        },
+    }
+}
+
+fn normalize_endpoint(raw: Option<String>) -> Option<String> {
+    raw.map(|u| u.trim().trim_end_matches('/').to_string())
+        .filter(|u| !u.is_empty())
+}
+
+fn is_connect_not_found_body(body: &[u8]) -> bool {
+    serde_json::from_slice::<NamespaceConnectErrorCode>(body)
+        .map(|err| err.code.trim().eq_ignore_ascii_case("not_found"))
+        .unwrap_or(false)
+}
+
+fn is_terminal_destroyed_lifecycle(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(|s| s.trim().to_ascii_uppercase()).as_deref(),
+        Some("DESTROYED" | "STOPPED" | "TERMINATED")
+    )
+}
+
 fn decode_connect_bytes_field(raw: &str) -> Vec<u8> {
     if raw.is_empty() {
         return Vec::new();
@@ -436,9 +663,72 @@ fn decode_connect_bytes_field(raw: &str) -> Vec<u8> {
 
 fn map_macos_workspace_path(canonical_workspace_path: &str) -> String {
     match canonical_workspace_path.strip_prefix("/workspace") {
-        Some(rest) => format!("/private/tmp/hourglass-workspace{rest}"),
+        Some(rest) => format!("{MACOS_WORKSPACE_ROOT}{rest}"),
         None => canonical_workspace_path.to_string(),
     }
+}
+
+fn map_macos_workspace_cwd(raw_cwd: Option<&str>) -> String {
+    match raw_cwd.map(str::trim).filter(|c| !c.is_empty()) {
+        None | Some("/workspace") => MACOS_WORKSPACE_ROOT.to_string(),
+        Some(dir) => match dir.strip_prefix("/workspace/") {
+            Some("") => MACOS_WORKSPACE_ROOT.to_string(),
+            Some(rest) => format!("{MACOS_WORKSPACE_ROOT}/{rest}"),
+            None => dir.to_string(),
+        },
+    }
+}
+
+fn rewrite_macos_workspace_arg(arg: &str) -> String {
+    const PREFIX: &str = "/workspace";
+    if !arg.contains(PREFIX) {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 32);
+    let mut cursor = 0;
+    while let Some(rel_idx) = arg[cursor..].find(PREFIX) {
+        let idx = cursor + rel_idx;
+        let after_idx = idx + PREFIX.len();
+
+        let prev_ok = if idx == 0 {
+            true
+        } else {
+            let prev = arg[..idx].chars().next_back().unwrap_or(' ');
+            !(prev.is_ascii_alphanumeric() || matches!(prev, '_' | '.' | '-' | '/'))
+        };
+        let next_ok = if after_idx == arg.len() {
+            true
+        } else {
+            let next = arg[after_idx..].chars().next().unwrap_or(' ');
+            next == '/' || !(next.is_ascii_alphanumeric() || matches!(next, '_' | '.' | '-'))
+        };
+
+        if prev_ok && next_ok {
+            out.push_str(&arg[cursor..idx]);
+            out.push_str(MACOS_WORKSPACE_ROOT);
+            cursor = after_idx;
+        } else {
+            let step = arg[idx..]
+                .chars()
+                .next()
+                .map(char::len_utf8)
+                .unwrap_or(1);
+            out.push_str(&arg[cursor..idx + step]);
+            cursor = idx + step;
+        }
+    }
+    out.push_str(&arg[cursor..]);
+    out
+}
+
+fn build_macos_exec_command(argv: &[String], cwd: Option<&str>) -> String {
+    let mapped_cwd = map_macos_workspace_cwd(cwd);
+    let rewritten_argv: Vec<String> = argv
+        .iter()
+        .map(|arg| rewrite_macos_workspace_arg(arg))
+        .collect();
+    let posix_cmd = argv_to_posix_command(&rewritten_argv, Some(&mapped_cwd));
+    format!("mkdir -p {MACOS_WORKSPACE_ROOT} && {posix_cmd}")
 }
 
 fn map_namespace_state(raw: Option<&str>) -> SandboxState {
@@ -446,7 +736,9 @@ fn map_namespace_state(raw: Option<&str>) -> SandboxState {
         Some("READY") | Some("RUNNING") | None => SandboxState::Running,
         Some("ACCEPTED") | Some("CREATE_PENDING") | Some("STARTING") => SandboxState::Pending,
         Some("SUSPENDING") | Some("DESTROYING") => SandboxState::Draining,
-        Some("SUSPENDED") | Some("DESTROYED") | Some("STOPPED") => SandboxState::Stopped,
+        Some("SUSPENDED") | Some("DESTROYED") | Some("STOPPED") | Some("TERMINATED") => {
+            SandboxState::Stopped
+        }
         _ => SandboxState::Failed,
     }
 }
@@ -465,9 +757,16 @@ impl SandboxProvider for NamespaceProvider {
             WorkloadMode::Command => SandboxOperation::Create,
             WorkloadMode::Worker => SandboxOperation::SpawnWorker,
         };
-        let network_isolated = match &req.egress {
-            EgressPolicy::None => true,
-            EgressPolicy::Full => false,
+        let mut effective_resources = provisioned_namespace_resources(&req.resources);
+
+        let network_policy = match &req.egress {
+            EgressPolicy::None => Some(NamespaceNetworkPolicy {
+                egress: NamespaceEgressPolicySpec {
+                    mode: "BLOCK",
+                    rules: &[],
+                },
+            }),
+            EgressPolicy::Full => None,
             EgressPolicy::Allowlist(_) => {
                 let err = HourglassError::provider(
                     PROVIDER_ID,
@@ -479,19 +778,54 @@ impl SandboxProvider for NamespaceProvider {
                     None,
                     req.mode,
                     operation,
-                    &req.resources,
+                    &effective_resources,
                 ));
             }
         };
 
-        let (token, base_url, macos_arch) =
-            self.resolve_creds(None, req.mode, operation, &req.resources)?;
+        if req.mode == WorkloadMode::Worker
+            && (req.entrypoint.is_empty() || req.entrypoint[0].trim().is_empty())
+        {
+            let err = HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::WorkerEntrypointFailed,
+                DiagnosticStep::WorkerBoot,
+            );
+            return Err(self.attach_failure_receipt(
+                err,
+                None,
+                req.mode,
+                operation,
+                &effective_resources,
+            ));
+        }
 
-        let vcpu = (req.resources.vcpu.ceil() as u32).max(6);
-        let memory_mb = req.resources.memory_mb.max(14_336);
+        let (token, base_url, macos_arch) =
+            self.resolve_creds(None, req.mode, operation, &effective_resources)?;
+
+        let vcpu = effective_resources.vcpu as u32;
+        let memory_mb = effective_resources.memory_mb;
         let deadline = (chrono::Utc::now()
             + chrono::Duration::seconds(i64::try_from(req.ttl_secs.max(60)).unwrap_or(3600)))
         .to_rfc3339();
+
+        let guest_env_ref = req.env.expose_for_guest_injection();
+        let image_ref = Some(req.image.trim()).filter(|s| !s.is_empty());
+        let applications = if !req.entrypoint.is_empty() && !req.entrypoint[0].trim().is_empty() {
+            let app_name = match req.mode {
+                WorkloadMode::Worker => "hourglass-worker",
+                WorkloadMode::Command => "hourglass-command",
+            };
+            vec![NamespaceApplicationRequest {
+                name: app_name,
+                image_ref,
+                command: &req.entrypoint[0],
+                args: &req.entrypoint[1..],
+                environment: guest_env_ref,
+            }]
+        } else {
+            Vec::new()
+        };
 
         let payload = NamespaceCreateInstanceRequest {
             shape: NamespaceShape {
@@ -502,10 +836,8 @@ impl SandboxProvider for NamespaceProvider {
             },
             documented_purpose: "hourglass ephemeral macOS sandbox",
             deadline,
-            network_isolated,
-            env: req.env.expose_for_guest_injection(),
-            entrypoint: (req.mode == WorkloadMode::Worker && !req.entrypoint.is_empty())
-                .then_some(req.entrypoint.as_slice()),
+            network_policy,
+            applications,
         };
 
         let url = format!("{base_url}{CREATE_INSTANCE_PATH}");
@@ -521,7 +853,7 @@ impl SandboxProvider for NamespaceProvider {
             .map_err(|err| {
                 let hg_err =
                     map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Provision);
-                self.attach_failure_receipt(hg_err, None, req.mode, operation, &req.resources)
+                self.attach_failure_receipt(hg_err, None, req.mode, operation, &effective_resources)
             })?;
 
         if !response.status().is_success() {
@@ -533,7 +865,7 @@ impl SandboxProvider for NamespaceProvider {
                 None,
                 req.mode,
                 operation,
-                &req.resources,
+                &effective_resources,
             ));
         }
 
@@ -543,17 +875,18 @@ impl SandboxProvider for NamespaceProvider {
                 FailureCode::Provider5xx,
                 DiagnosticStep::Provision,
             );
-            self.attach_failure_receipt(err, None, req.mode, operation, &req.resources)
+            self.attach_failure_receipt(err, None, req.mode, operation, &effective_resources)
         })?;
+        effective_resources = extract_resources_from_envelope(&created, &effective_resources);
         let mut lifecycle = created
             .metadata
             .as_ref()
             .and_then(|m| m.lifecycle.clone());
-        let mut command_endpoint = created
-            .extended_metadata
-            .and_then(|em| em.command_service_endpoint)
-            .map(|u| u.trim().trim_end_matches('/').to_string())
-            .filter(|u| !u.is_empty());
+        let mut command_endpoint = normalize_endpoint(
+            created
+                .extended_metadata
+                .and_then(|em| em.command_service_endpoint),
+        );
         let instance_id = created
             .instance_id
             .or_else(|| created.metadata.map(|m| m.instance_id))
@@ -570,7 +903,7 @@ impl SandboxProvider for NamespaceProvider {
                 None,
                 req.mode,
                 operation,
-                &req.resources,
+                &effective_resources,
             ));
         }
 
@@ -593,15 +926,17 @@ impl SandboxProvider for NamespaceProvider {
             {
                 if wait_resp.status().is_success() {
                     if let Ok(wait_env) = wait_resp.json::<NamespaceInstanceEnvelope>().await {
+                        effective_resources =
+                            extract_resources_from_envelope(&wait_env, &effective_resources);
                         if let Some(lc) = wait_env.metadata.and_then(|m| m.lifecycle) {
                             lifecycle = Some(lc);
                         }
                         if command_endpoint.is_none() {
-                            command_endpoint = wait_env
-                                .extended_metadata
-                                .and_then(|em| em.command_service_endpoint)
-                                .map(|u| u.trim().trim_end_matches('/').to_string())
-                                .filter(|u| !u.is_empty());
+                            command_endpoint = normalize_endpoint(
+                                wait_env
+                                    .extended_metadata
+                                    .and_then(|em| em.command_service_endpoint),
+                            );
                         }
                     }
                 }
@@ -617,7 +952,8 @@ impl SandboxProvider for NamespaceProvider {
                 NamespaceSession {
                     mode: req.mode,
                     command_endpoint,
-                    resources: req.resources.clone(),
+                    resources: effective_resources.clone(),
+                    guest_env: guest_env_ref.clone(),
                     created_at: Instant::now(),
                 },
             );
@@ -638,7 +974,7 @@ impl SandboxProvider for NamespaceProvider {
             req.mode,
             operation,
             true,
-            &req.resources,
+            &effective_resources,
             provision_ms,
             timings,
             ReceiptOutcome::success(),
@@ -651,28 +987,17 @@ impl SandboxProvider for NamespaceProvider {
         sandbox_id: &str,
         req: &ExecRequest,
     ) -> Result<OutcomeEnvelope<ExecOutput>, HourglassError> {
-        let session = self.session(sandbox_id);
-        let resources_spec = session
-            .as_ref()
-            .map(|s| s.resources.clone())
-            .unwrap_or_default();
-        if let Some(s) = &session {
-            if s.mode != WorkloadMode::Command {
-                return Err(HourglassError::config(
-                    ConfigErrorKind::UnsupportedWorkloadMode {
-                        provider_id: PROVIDER_ID.to_string(),
-                        mode: WorkloadMode::Command,
-                    },
-                ));
-            }
-        }
+        let prelim_resources = self
+            .session(sandbox_id)
+            .map(|s| s.resources)
+            .unwrap_or_else(default_namespace_resources);
         require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Exec).map_err(|err| {
             self.attach_failure_receipt(
                 err,
                 Some(sandbox_id.to_string()),
                 WorkloadMode::Command,
                 SandboxOperation::Exec,
-                &resources_spec,
+                &prelim_resources,
             )
         })?;
         validate_exec_argv(PROVIDER_ID, &req.argv).map_err(|err| {
@@ -681,20 +1006,51 @@ impl SandboxProvider for NamespaceProvider {
                 Some(sandbox_id.to_string()),
                 WorkloadMode::Command,
                 SandboxOperation::Exec,
-                &resources_spec,
+                &prelim_resources,
             )
         })?;
 
-        let cmd = argv_to_posix_command(&req.argv, req.cwd.as_deref());
+        let session = self
+            .ensure_session(
+                sandbox_id,
+                WorkloadMode::Command,
+                DiagnosticStep::Exec,
+                SandboxOperation::Exec,
+            )
+            .await?;
+        if session.mode != WorkloadMode::Command {
+            let err = HourglassError::config(ConfigErrorKind::UnsupportedWorkloadMode {
+                provider_id: PROVIDER_ID.to_string(),
+                mode: WorkloadMode::Command,
+            });
+            return Err(self.attach_failure_receipt(
+                err,
+                Some(sandbox_id.to_string()),
+                session.mode,
+                SandboxOperation::Exec,
+                &session.resources,
+            ));
+        }
+
+        let cmd = build_macos_exec_command(&req.argv, req.cwd.as_deref());
+        let mut merged_env = session.guest_env.clone();
+        merged_env
+            .entry("HOURGLASS_WORKSPACE".to_string())
+            .or_insert_with(|| MACOS_WORKSPACE_ROOT.to_string());
+        for (k, v) in req.env.expose_for_guest_injection() {
+            merged_env.insert(k.clone(), v.clone());
+        }
+
         let (parsed, exec_ms) = self
             .run_command_rpc(
                 sandbox_id,
+                session.command_endpoint.as_deref(),
                 cmd,
-                req.env.expose_for_guest_injection(),
+                &merged_env,
                 req.timeout_ms,
                 DiagnosticStep::Exec,
                 SandboxOperation::Exec,
-                &resources_spec,
+                &session.resources,
             )
             .await?;
 
@@ -707,7 +1063,7 @@ impl SandboxProvider for NamespaceProvider {
             WorkloadMode::Command,
             SandboxOperation::Exec,
             false,
-            &resources_spec,
+            &session.resources,
             exec_ms,
             timings,
             ReceiptOutcome::success(),
@@ -732,10 +1088,10 @@ impl SandboxProvider for NamespaceProvider {
         sandbox_id: &str,
         req: &FileWriteRequest,
     ) -> Result<OutcomeEnvelope<()>, HourglassError> {
-        let resources_spec = self
+        let prelim_resources = self
             .session(sandbox_id)
             .map(|s| s.resources)
-            .unwrap_or_default();
+            .unwrap_or_else(default_namespace_resources);
         let (canonical_path, _) =
             normalize_workspace_path(&req.path, PROVIDER_ID).map_err(|err| {
                 self.attach_failure_receipt(
@@ -743,7 +1099,7 @@ impl SandboxProvider for NamespaceProvider {
                     Some(sandbox_id.to_string()),
                     WorkloadMode::Command,
                     SandboxOperation::WriteFile,
-                    &resources_spec,
+                    &prelim_resources,
                 )
             })?;
         require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::FileIo).map_err(
@@ -753,22 +1109,32 @@ impl SandboxProvider for NamespaceProvider {
                     Some(sandbox_id.to_string()),
                     WorkloadMode::Command,
                     SandboxOperation::WriteFile,
-                    &resources_spec,
+                    &prelim_resources,
                 )
             },
         )?;
+
+        let session = self
+            .ensure_session(
+                sandbox_id,
+                WorkloadMode::Command,
+                DiagnosticStep::FileIo,
+                SandboxOperation::WriteFile,
+            )
+            .await?;
 
         let guest_path = map_macos_workspace_path(&canonical_path);
         let cmd = build_base64_write_command(&guest_path, &req.contents);
         let (parsed, file_io_ms) = self
             .run_command_rpc(
                 sandbox_id,
+                session.command_endpoint.as_deref(),
                 cmd,
                 &BTreeMap::new(),
                 Some(30_000),
                 DiagnosticStep::FileIo,
                 SandboxOperation::WriteFile,
-                &resources_spec,
+                &session.resources,
             )
             .await?;
         let write_exit = parsed
@@ -787,7 +1153,7 @@ impl SandboxProvider for NamespaceProvider {
                 Some(sandbox_id.to_string()),
                 WorkloadMode::Command,
                 SandboxOperation::WriteFile,
-                &resources_spec,
+                &session.resources,
             ));
         }
 
@@ -800,7 +1166,7 @@ impl SandboxProvider for NamespaceProvider {
             WorkloadMode::Command,
             SandboxOperation::WriteFile,
             false,
-            &resources_spec,
+            &session.resources,
             file_io_ms,
             timings,
             ReceiptOutcome::success(),
@@ -813,17 +1179,17 @@ impl SandboxProvider for NamespaceProvider {
         sandbox_id: &str,
         path: &str,
     ) -> Result<OutcomeEnvelope<FileReadResponse>, HourglassError> {
-        let resources_spec = self
+        let prelim_resources = self
             .session(sandbox_id)
             .map(|s| s.resources)
-            .unwrap_or_default();
+            .unwrap_or_else(default_namespace_resources);
         let (canonical_path, _) = normalize_workspace_path(path, PROVIDER_ID).map_err(|err| {
             self.attach_failure_receipt(
                 err,
                 Some(sandbox_id.to_string()),
                 WorkloadMode::Command,
                 SandboxOperation::ReadFile,
-                &resources_spec,
+                &prelim_resources,
             )
         })?;
         require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::FileIo).map_err(
@@ -833,22 +1199,32 @@ impl SandboxProvider for NamespaceProvider {
                     Some(sandbox_id.to_string()),
                     WorkloadMode::Command,
                     SandboxOperation::ReadFile,
-                    &resources_spec,
+                    &prelim_resources,
                 )
             },
         )?;
+
+        let session = self
+            .ensure_session(
+                sandbox_id,
+                WorkloadMode::Command,
+                DiagnosticStep::FileIo,
+                SandboxOperation::ReadFile,
+            )
+            .await?;
 
         let guest_path = map_macos_workspace_path(&canonical_path);
         let cmd = build_base64_read_command(&guest_path);
         let (parsed, file_io_ms) = self
             .run_command_rpc(
                 sandbox_id,
+                session.command_endpoint.as_deref(),
                 cmd,
                 &BTreeMap::new(),
                 Some(30_000),
                 DiagnosticStep::FileIo,
                 SandboxOperation::ReadFile,
-                &resources_spec,
+                &session.resources,
             )
             .await?;
         let read_exit = parsed
@@ -867,7 +1243,7 @@ impl SandboxProvider for NamespaceProvider {
                 Some(sandbox_id.to_string()),
                 WorkloadMode::Command,
                 SandboxOperation::ReadFile,
-                &resources_spec,
+                &session.resources,
             ));
         }
 
@@ -887,7 +1263,7 @@ impl SandboxProvider for NamespaceProvider {
                 Some(sandbox_id.to_string()),
                 WorkloadMode::Command,
                 SandboxOperation::ReadFile,
-                &resources_spec,
+                &session.resources,
             )
         })?;
 
@@ -900,7 +1276,7 @@ impl SandboxProvider for NamespaceProvider {
             WorkloadMode::Command,
             SandboxOperation::ReadFile,
             false,
-            &resources_spec,
+            &session.resources,
             file_io_ms,
             timings,
             ReceiptOutcome::success(),
@@ -923,10 +1299,10 @@ impl SandboxProvider for NamespaceProvider {
             .as_ref()
             .map(|s| s.mode)
             .unwrap_or(WorkloadMode::Command);
-        let resources_spec = session
+        let mut resources_spec = session
             .as_ref()
             .map(|s| s.resources.clone())
-            .unwrap_or_default();
+            .unwrap_or_else(default_namespace_resources);
         require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Status).map_err(
             |err| {
                 self.attach_failure_receipt(
@@ -1000,7 +1376,26 @@ impl SandboxProvider for NamespaceProvider {
                 &resources_spec,
             )
         })?;
+        resources_spec = extract_resources_from_envelope(&parsed, &resources_spec);
         let lifecycle = parsed.metadata.as_ref().and_then(|m| m.lifecycle.clone());
+        let recovered_endpoint = normalize_endpoint(
+            parsed
+                .extended_metadata
+                .and_then(|em| em.command_service_endpoint),
+        );
+        if session.is_none() {
+            self.sessions
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(sandbox_id.to_string())
+                .or_insert_with(|| NamespaceSession {
+                    mode,
+                    command_endpoint: recovered_endpoint,
+                    resources: resources_spec.clone(),
+                    guest_env: BTreeMap::new(),
+                    created_at: Instant::now(),
+                });
+        }
         let active_ms = session
             .as_ref()
             .map(|s| elapsed_ms(s.created_at).max(1))
@@ -1038,7 +1433,7 @@ impl SandboxProvider for NamespaceProvider {
         let resources_spec = self
             .session(sandbox_id)
             .map(|s| s.resources)
-            .unwrap_or_default();
+            .unwrap_or_else(default_namespace_resources);
         require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Drain).map_err(|err| {
             self.attach_failure_receipt(
                 err,
@@ -1130,10 +1525,10 @@ impl SandboxProvider for NamespaceProvider {
             .as_ref()
             .map(|s| s.mode)
             .unwrap_or(WorkloadMode::Command);
-        let resources_spec = session
+        let mut resources_spec = session
             .as_ref()
             .map(|s| s.resources.clone())
-            .unwrap_or_default();
+            .unwrap_or_else(default_namespace_resources);
         require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Teardown).map_err(
             |err| {
                 self.attach_failure_receipt(
@@ -1176,28 +1571,42 @@ impl SandboxProvider for NamespaceProvider {
                 )
             })?;
 
+        let mut confirmed_destroyed = false;
         if !response.status().is_success() {
             let code = response.status().as_u16();
+            let body = response.bytes().await.unwrap_or_default();
+            if session.is_some() && (code == 404 || (code < 500 && is_connect_not_found_body(&body)))
+            {
+                confirmed_destroyed = true;
+            } else {
+                let hg_err = map_upstream_http_status(
+                    PROVIDER_ID,
+                    code,
+                    Some(sandbox_id),
+                    DiagnosticStep::Teardown,
+                );
+                return Err(self.attach_failure_receipt(
+                    hg_err,
+                    Some(sandbox_id.to_string()),
+                    mode,
+                    SandboxOperation::Destroy,
+                    &resources_spec,
+                ));
+            }
+        } else {
             let _ = response.bytes().await;
-            let hg_err = map_upstream_http_status(
-                PROVIDER_ID,
-                code,
-                Some(sandbox_id),
-                DiagnosticStep::Teardown,
-            );
-            return Err(self.attach_failure_receipt(
-                hg_err,
-                Some(sandbox_id.to_string()),
-                mode,
-                SandboxOperation::Destroy,
-                &resources_spec,
-            ));
         }
-        let _ = response.bytes().await;
-        // Wait until DescribeInstance leaves DESTROYING so the 6x14 Apple Silicon quota slot is released.
+
+        // Require positive terminal confirmation (`404` / Connect `not_found` or explicit
+        // `DESTROYED`/`STOPPED`/`TERMINATED`) before releasing session state or emitting a success receipt.
         let desc_url = format!("{base_url}{DESCRIBE_INSTANCE_PATH}");
-        for _ in 0..40 {
-            if let Ok(desc_resp) = self
+        let max_polls = if confirmed_destroyed {
+            0
+        } else {
+            self.teardown_max_polls.max(1)
+        };
+        for attempt in 0..max_polls {
+            let desc_resp = self
                 .http
                 .post(&desc_url)
                 .bearer_auth(&token)
@@ -1207,27 +1616,91 @@ impl SandboxProvider for NamespaceProvider {
                 })
                 .send()
                 .await
-            {
-                if desc_resp.status() == reqwest::StatusCode::NOT_FOUND {
-                    break;
-                }
-                if let Ok(env) = desc_resp.json::<NamespaceInstanceEnvelope>().await {
-                    let lc = env
-                        .metadata
-                        .and_then(|m| m.lifecycle)
-                        .unwrap_or_default()
-                        .to_ascii_uppercase();
-                    if lc != "DESTROYING" {
-                        break;
-                    }
-                } else {
-                    break;
-                }
-            } else {
+                .map_err(|err| {
+                    let hg_err =
+                        map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Teardown);
+                    self.attach_failure_receipt(
+                        hg_err,
+                        Some(sandbox_id.to_string()),
+                        mode,
+                        SandboxOperation::Destroy,
+                        &resources_spec,
+                    )
+                })?;
+
+            if desc_resp.status() == reqwest::StatusCode::NOT_FOUND {
+                let _ = desc_resp.bytes().await;
+                confirmed_destroyed = true;
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+            if !desc_resp.status().is_success() {
+                let code = desc_resp.status().as_u16();
+                let body = desc_resp.bytes().await.unwrap_or_default();
+                if code < 500 && is_connect_not_found_body(&body) {
+                    confirmed_destroyed = true;
+                    break;
+                }
+                let hg_err = map_upstream_http_status(
+                    PROVIDER_ID,
+                    code,
+                    Some(sandbox_id),
+                    DiagnosticStep::Teardown,
+                );
+                return Err(self.attach_failure_receipt(
+                    hg_err,
+                    Some(sandbox_id.to_string()),
+                    mode,
+                    SandboxOperation::Destroy,
+                    &resources_spec,
+                ));
+            }
+
+            let env = desc_resp
+                .json::<NamespaceInstanceEnvelope>()
+                .await
+                .map_err(|_| {
+                    let err = HourglassError::provider(
+                        PROVIDER_ID,
+                        FailureCode::Provider5xx,
+                        DiagnosticStep::Teardown,
+                    );
+                    self.attach_failure_receipt(
+                        err,
+                        Some(sandbox_id.to_string()),
+                        mode,
+                        SandboxOperation::Destroy,
+                        &resources_spec,
+                    )
+                })?;
+
+            resources_spec = extract_resources_from_envelope(&env, &resources_spec);
+            let lifecycle = env.metadata.as_ref().and_then(|m| m.lifecycle.as_deref());
+            if is_terminal_destroyed_lifecycle(lifecycle) {
+                confirmed_destroyed = true;
+                break;
+            }
+
+            if attempt + 1 < max_polls {
+                tokio::time::sleep(self.teardown_poll_interval).await;
+            }
         }
+
+        if !confirmed_destroyed {
+            let err = HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::ProvisionTimeout,
+                DiagnosticStep::Teardown,
+            );
+            return Err(self.attach_failure_receipt(
+                err,
+                Some(sandbox_id.to_string()),
+                mode,
+                SandboxOperation::Destroy,
+                &resources_spec,
+            ));
+        }
+
         self.sessions
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -1257,22 +1730,43 @@ mod tests {
     use super::*;
     use crate::config::HourglassConfig;
     use crate::conformance::{
-        assert_no_canary_leak, run_command_conformance, run_worker_conformance,
+        DEFAULT_CANARY_SECRET, assert_error_no_canary_leak, assert_no_canary_leak,
+        run_command_conformance, run_worker_conformance,
     };
     use crate::router::filter_eligible_providers;
     use crate::traits::EnvConfigCredentialSource;
     use crate::types::CapabilityRequirements;
     use serde_json::json;
+    use std::collections::HashSet;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use wiremock::matchers::{bearer_token, header, method, path};
     use wiremock::{Mock, MockServer, Request as WireRequest, Respond, ResponseTemplate};
 
     const TEST_NS_TOKEN: &str = "ns_test_apple_silicon_token_42";
 
+    fn build_test_provider(base_url: String) -> NamespaceProvider {
+        let mut cfg = HourglassConfig::default();
+        cfg.providers.namespace.enabled = true;
+        cfg.providers.namespace.api_base_url = Some(base_url);
+        let env_map = BTreeMap::from([(
+            "NAMESPACE_API_TOKEN".to_string(),
+            TEST_NS_TOKEN.to_string(),
+        )]);
+        let creds = Arc::new(EnvConfigCredentialSource::with_env_map(cfg.clone(), env_map).unwrap());
+        NamespaceProvider::with_config(
+            creds,
+            cfg.providers.namespace,
+            PricingCatalog::builtin().ok(),
+        )
+        .with_teardown_polling(Duration::from_millis(5), 4)
+    }
+
     #[tokio::test]
     async fn namespace_macos_provider_satisfies_macos_capability_gate_and_conformance() {
         let server = MockServer::start().await;
         let stored_b64: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+        let destroyed_ids: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
 
         struct CreateResp;
         impl Respond for CreateResp {
@@ -1281,13 +1775,40 @@ mod tests {
                 let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
                 assert_eq!(v["shape"]["os"], "macos");
                 assert_eq!(v["shape"]["machineArch"], "arm64");
-                let id = if v.get("entrypoint").is_some() {
+                assert_eq!(v["shape"]["virtualCpu"], 6);
+                assert_eq!(v["shape"]["memoryMegabytes"], 14_336);
+                // Undocumented top-level fields must never be serialized.
+                assert!(v.get("networkIsolated").is_none());
+                assert!(v.get("entrypoint").is_none());
+                assert!(v.get("env").is_none());
+                // Default conformance request uses EgressPolicy::None -> documented BLOCK policy.
+                assert_eq!(
+                    v["networkPolicy"],
+                    json!({
+                        "egress": {
+                            "mode": "BLOCK",
+                            "rules": []
+                        }
+                    })
+                );
+
+                let id = if let Some(apps) = v.get("applications").and_then(|a| a.as_array()) {
+                    assert_eq!(apps.len(), 1);
+                    assert_eq!(apps[0]["name"], "hourglass-worker");
+                    assert_eq!(apps[0]["imageRef"], "macos-sequoia-xcode:latest");
+                    assert_eq!(apps[0]["command"], "/bin/sh");
+                    assert_eq!(apps[0]["args"], json!(["-c", "sleep 30"]));
+                    assert_eq!(
+                        apps[0]["environment"]["WORKER_SESSION_TOKEN"],
+                        DEFAULT_CANARY_SECRET
+                    );
+                    assert!(apps[0]["environment"].get("NAMESPACE_API_TOKEN").is_none());
                     "nsc_macos_worker_01"
                 } else {
                     "nsc_macos_cmd_01"
                 };
                 ResponseTemplate::new(200).set_body_json(json!({
-                    "metadata": { "instanceId": id, "lifecycle": "READY" }
+                    "metadata": { "instanceId": id, "status": "READY" }
                 }))
             }
         }
@@ -1310,7 +1831,7 @@ mod tests {
                     .and_then(|s| s.as_str())
                     .or_else(|| v["command"].as_str())
                     .unwrap_or("");
-                if cmd.contains("mkdir -p") && cmd.contains("base64") {
+                if cmd.contains("printf '%s' ") && cmd.contains("base64") {
                     let after_printf = cmd.split("printf '%s' ").nth(1).unwrap_or("");
                     let token = after_printf
                         .split(" |")
@@ -1345,12 +1866,26 @@ mod tests {
             .mount(&server)
             .await;
 
+        struct DescribeResp(Arc<Mutex<HashSet<String>>>);
+        impl Respond for DescribeResp {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let id = v["instanceId"].as_str().unwrap_or("nsc_macos_cmd_01");
+                let status = if self.0.lock().unwrap().contains(id) {
+                    "DESTROYED"
+                } else {
+                    "READY"
+                };
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "metadata": { "instanceId": id, "status": status }
+                }))
+            }
+        }
+
         Mock::given(method("POST"))
             .and(path(DESCRIBE_INSTANCE_PATH))
             .and(bearer_token(TEST_NS_TOKEN))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "metadata": { "instanceId": "nsc_macos_cmd_01", "lifecycle": "READY" }
-            })))
+            .respond_with(DescribeResp(Arc::clone(&destroyed_ids)))
             .mount(&server)
             .await;
 
@@ -1361,26 +1896,25 @@ mod tests {
             .mount(&server)
             .await;
 
+        struct DestroyResp(Arc<Mutex<HashSet<String>>>);
+        impl Respond for DestroyResp {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                if let Some(id) = v["instanceId"].as_str() {
+                    self.0.lock().unwrap().insert(id.to_string());
+                }
+                ResponseTemplate::new(200).set_body_json(json!({}))
+            }
+        }
+
         Mock::given(method("POST"))
             .and(path(DESTROY_INSTANCE_PATH))
             .and(bearer_token(TEST_NS_TOKEN))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .respond_with(DestroyResp(Arc::clone(&destroyed_ids)))
             .mount(&server)
             .await;
 
-        let mut cfg = HourglassConfig::default();
-        cfg.providers.namespace.enabled = true;
-        cfg.providers.namespace.api_base_url = Some(server.uri());
-        let env_map = BTreeMap::from([(
-            "NAMESPACE_API_TOKEN".to_string(),
-            TEST_NS_TOKEN.to_string(),
-        )]);
-        let creds = Arc::new(EnvConfigCredentialSource::with_env_map(cfg.clone(), env_map).unwrap());
-        let provider = NamespaceProvider::with_config(
-            creds,
-            cfg.providers.namespace,
-            PricingCatalog::builtin().ok(),
-        );
+        let provider = build_test_provider(server.uri());
 
         // Verify Capability Gate routes `os_environment = Macos` exclusively to Namespace.
         let mut macos_req = CreateSandboxRequest::command("macos-sequoia-xcode:latest");
@@ -1399,6 +1933,9 @@ mod tests {
         for r in &rcpts {
             assert_eq!(r.provider, "namespace");
             assert_eq!(r.cost.billing_model, BillingModel::Uptime);
+            assert_eq!(r.resources.vcpu, 6.0);
+            assert_eq!(r.resources.memory_mb, 14_336);
+            assert!(r.cost.catalog_estimated_cost_usd > 0.0);
             assert_no_canary_leak(r, TEST_NS_TOKEN, "namespace control token");
         }
 
@@ -1410,5 +1947,500 @@ mod tests {
         .await
         .expect("namespace macOS worker conformance");
         assert_eq!(worker_rcpts.len(), 4);
+        for r in &worker_rcpts {
+            assert_eq!(r.resources.vcpu, 6.0);
+            assert_eq!(r.resources.memory_mb, 14_336);
+            assert!(r.cost.catalog_estimated_cost_usd > 0.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn namespace_create_enforces_egress_policy_worker_applications_and_provisioned_shape_costs() {
+        let server = MockServer::start().await;
+        let captured_creates: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let seq = Arc::new(AtomicUsize::new(0));
+
+        struct CaptureCreate(Arc<Mutex<Vec<serde_json::Value>>>, Arc<AtomicUsize>);
+        impl Respond for CaptureCreate {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let raw = String::from_utf8_lossy(&req.body);
+                assert!(!raw.contains(TEST_NS_TOKEN));
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                self.0.lock().unwrap().push(v);
+                let idx = self.1.fetch_add(1, Ordering::SeqCst) + 1;
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "metadata": {
+                        "instanceId": format!("nsc_shape_{idx}"),
+                        "status": "READY"
+                    }
+                }))
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path(CREATE_INSTANCE_PATH))
+            .and(bearer_token(TEST_NS_TOKEN))
+            .respond_with(CaptureCreate(Arc::clone(&captured_creates), Arc::clone(&seq)))
+            .mount(&server)
+            .await;
+
+        let provider = build_test_provider(server.uri());
+
+        // 1. Default 1 vCPU / 512 MiB Command request with EgressPolicy::None:
+        //    - Serializes networkPolicy.egress.mode == "BLOCK"
+        //    - Receipts reflect provisioned 6.0 vCPU / 14,336 MiB shape and 6x catalog cost.
+        let default_req = CreateSandboxRequest::command("macos-sequoia-xcode:latest");
+        assert_eq!(default_req.resources.vcpu, 1.0);
+        assert_eq!(default_req.resources.memory_mb, 512);
+        let created_none = provider.create(&default_req).await.expect("create egress=none");
+        assert_eq!(created_none.receipt.resources.vcpu, 6.0);
+        assert_eq!(created_none.receipt.resources.memory_mb, 14_336);
+        let prov_ms = created_none.receipt.timings.provision_ms.unwrap();
+        let expected_cost = 6.0 * (prov_ms as f64 / 1000.0) * 0.00025;
+        assert!(
+            (created_none.receipt.cost.catalog_estimated_cost_usd - expected_cost).abs() < 1e-12,
+            "expected {expected_cost}, got {}",
+            created_none.receipt.cost.catalog_estimated_cost_usd
+        );
+
+        // 2. Worker request with EgressPolicy::Full, custom OCI image, multi-arg entrypoint, and guest env:
+        //    - Omits networkPolicy when EgressPolicy::Full
+        //    - Serializes applications[0] with imageRef, command, args, and environment.
+        let mut worker_req = CreateSandboxRequest::worker(
+            "nscr.io/acme/macos-runner:sha256-deadbeef",
+            vec![
+                "./macos-worker".to_string(),
+                "--queue".to_string(),
+                "ios-builds".to_string(),
+            ],
+        );
+        worker_req.egress = EgressPolicy::Full;
+        worker_req.env.insert("RUNNER_QUEUE_SECRET", "guest_secret_val_99");
+        let created_worker = provider
+            .spawn_worker(&worker_req)
+            .await
+            .expect("spawn_worker egress=full");
+        assert_no_canary_leak(&created_worker, "guest_secret_val_99", "worker create envelope");
+        assert_eq!(created_worker.receipt.resources.vcpu, 6.0);
+        assert_eq!(created_worker.receipt.resources.memory_mb, 14_336);
+
+        let payloads = captured_creates.lock().unwrap().clone();
+        assert_eq!(payloads.len(), 2);
+
+        // Verify payload #1 (Command, EgressPolicy::None)
+        assert!(payloads[0].get("networkIsolated").is_none());
+        assert!(payloads[0].get("applications").is_none());
+        assert_eq!(
+            payloads[0]["networkPolicy"],
+            json!({
+                "egress": {
+                    "mode": "BLOCK",
+                    "rules": []
+                }
+            })
+        );
+
+        // Verify payload #2 (Worker, EgressPolicy::Full)
+        assert!(payloads[1].get("networkIsolated").is_none());
+        assert!(payloads[1].get("networkPolicy").is_none());
+        assert!(payloads[1].get("entrypoint").is_none());
+        assert!(payloads[1].get("env").is_none());
+        assert_eq!(
+            payloads[1]["applications"],
+            json!([{
+                "name": "hourglass-worker",
+                "imageRef": "nscr.io/acme/macos-runner:sha256-deadbeef",
+                "command": "./macos-worker",
+                "args": ["--queue", "ios-builds"],
+                "environment": {
+                    "RUNNER_QUEUE_SECRET": "guest_secret_val_99"
+                }
+            }])
+        );
+
+        // 3. Worker request with empty entrypoint fails fast before RPC.
+        let empty_worker = CreateSandboxRequest::worker("nscr.io/acme/macos-runner:latest", vec![]);
+        let err = provider
+            .spawn_worker(&empty_worker)
+            .await
+            .expect_err("empty worker entrypoint must fail");
+        assert_eq!(err.failure_code(), FailureCode::WorkerEntrypointFailed);
+        assert_eq!(err.diagnostic_step(), DiagnosticStep::WorkerBoot);
+    }
+
+    #[tokio::test]
+    async fn namespace_destroy_requires_terminal_confirmation_and_preserves_session_for_retry() {
+        let server = MockServer::start().await;
+
+        #[derive(Clone, Copy)]
+        enum DescribeBehavior {
+            StuckDestroyingAndRunning,
+            Http500,
+            DestroyingThenDestroyed,
+            Http404,
+        }
+
+        let mode_state: Arc<Mutex<DescribeBehavior>> =
+            Arc::new(Mutex::new(DescribeBehavior::StuckDestroyingAndRunning));
+        let poll_counter = Arc::new(AtomicUsize::new(0));
+
+        Mock::given(method("POST"))
+            .and(path(CREATE_INSTANCE_PATH))
+            .and(bearer_token(TEST_NS_TOKEN))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "metadata": { "instanceId": "nsc_teardown_01", "status": "READY" }
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path(DESTROY_INSTANCE_PATH))
+            .and(bearer_token(TEST_NS_TOKEN))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(&server)
+            .await;
+
+        struct StatefulDescribe(Arc<Mutex<DescribeBehavior>>, Arc<AtomicUsize>);
+        impl Respond for StatefulDescribe {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                let behavior = *self.0.lock().unwrap();
+                let n = self.1.fetch_add(1, Ordering::SeqCst);
+                match behavior {
+                    DescribeBehavior::StuckDestroyingAndRunning => {
+                        let st = if n.is_multiple_of(2) {
+                            "DESTROYING"
+                        } else {
+                            "RUNNING"
+                        };
+                        ResponseTemplate::new(200).set_body_json(json!({
+                            "metadata": { "instanceId": "nsc_teardown_01", "status": st }
+                        }))
+                    }
+                    DescribeBehavior::Http500 => ResponseTemplate::new(500).set_body_string(
+                        format!("internal upstream error token={TEST_NS_TOKEN}"),
+                    ),
+                    DescribeBehavior::DestroyingThenDestroyed => {
+                        let st = if n == 0 { "DESTROYING" } else { "DESTROYED" };
+                        ResponseTemplate::new(200).set_body_json(json!({
+                            "metadata": { "instanceId": "nsc_teardown_01", "status": st }
+                        }))
+                    }
+                    DescribeBehavior::Http404 => ResponseTemplate::new(404).set_body_json(json!({
+                        "code": "not_found",
+                        "message": "instance not found"
+                    })),
+                }
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path(DESCRIBE_INSTANCE_PATH))
+            .and(bearer_token(TEST_NS_TOKEN))
+            .respond_with(StatefulDescribe(
+                Arc::clone(&mode_state),
+                Arc::clone(&poll_counter),
+            ))
+            .mount(&server)
+            .await;
+
+        let provider = build_test_provider(server.uri());
+        let created = provider
+            .create(&CreateSandboxRequest::command("macos-sequoia-xcode:latest"))
+            .await
+            .expect("create");
+        let id = created.data.sandbox_id;
+        assert!(provider.session(&id).is_some());
+
+        // Attempt 1: Instance stays in DESTROYING / RUNNING across all 4 polls -> ProvisionTimeout, session preserved!
+        let timeout_err = provider
+            .destroy(&id)
+            .await
+            .expect_err("destroy must fail when instance never reaches terminal state");
+        assert_eq!(timeout_err.failure_code(), FailureCode::ProvisionTimeout);
+        assert_eq!(timeout_err.diagnostic_step(), DiagnosticStep::Teardown);
+        assert!(!timeout_err.receipt().expect("failure receipt").outcome.ok);
+        assert!(
+            provider.session(&id).is_some(),
+            "session handle must remain registered after poll exhaustion"
+        );
+
+        // Attempt 2: DescribeInstance returns 500 -> Provider5xx, scrubbed error, session preserved!
+        *mode_state.lock().unwrap() = DescribeBehavior::Http500;
+        let err_500 = provider
+            .destroy(&id)
+            .await
+            .expect_err("destroy must fail on DescribeInstance 500");
+        assert_eq!(err_500.failure_code(), FailureCode::Provider5xx);
+        assert_eq!(err_500.diagnostic_step(), DiagnosticStep::Teardown);
+        assert_error_no_canary_leak(&err_500, TEST_NS_TOKEN, "teardown 500 scrubbing");
+        assert!(
+            provider.session(&id).is_some(),
+            "session handle must remain registered after DescribeInstance 500"
+        );
+
+        // Attempt 3: Retry succeeds once DescribeInstance transitions DESTROYING -> DESTROYED.
+        poll_counter.store(0, Ordering::SeqCst);
+        *mode_state.lock().unwrap() = DescribeBehavior::DestroyingThenDestroyed;
+        let destroyed = provider
+            .destroy(&id)
+            .await
+            .expect("retry succeeds once DESTROYED");
+        assert!(destroyed.receipt.outcome.ok);
+        assert_eq!(destroyed.receipt.resources.vcpu, 6.0);
+        assert!(provider.session(&id).is_none());
+
+        // Verify HTTP 404 on DescribeInstance also confirms terminal deletion cleanly.
+        let created_404 = provider
+            .create(&CreateSandboxRequest::command("macos-sequoia-xcode:latest"))
+            .await
+            .expect("create second");
+        *mode_state.lock().unwrap() = DescribeBehavior::Http404;
+        provider
+            .destroy(&created_404.data.sandbox_id)
+            .await
+            .expect("404 confirms terminal deletion");
+        assert!(provider.session(&created_404.data.sandbox_id).is_none());
+    }
+
+    #[tokio::test]
+    async fn namespace_exposes_unified_workspace_across_write_file_read_file_and_exec() {
+        type RecordedCmdLog = Arc<Mutex<Vec<(String, BTreeMap<String, String>)>>>;
+
+        let server = MockServer::start().await;
+        let guest_fs: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::new()));
+        let recorded_cmds: RecordedCmdLog = Arc::new(Mutex::new(Vec::new()));
+
+        Mock::given(method("POST"))
+            .and(path(CREATE_INSTANCE_PATH))
+            .and(bearer_token(TEST_NS_TOKEN))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "metadata": { "instanceId": "nsc_ws_01", "status": "READY" }
+            })))
+            .mount(&server)
+            .await;
+
+        struct WorkspaceCmdMock {
+            fs: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+            cmds: RecordedCmdLog,
+        }
+        impl Respond for WorkspaceCmdMock {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let cmd = v["command"]["command"][2]
+                    .as_str()
+                    .expect("shell command string")
+                    .to_string();
+                let env_map: BTreeMap<String, String> = v["command"]
+                    .get("env")
+                    .cloned()
+                    .and_then(|e| serde_json::from_value(e).ok())
+                    .unwrap_or_default();
+                self.cmds.lock().unwrap().push((cmd.clone(), env_map.clone()));
+
+                // 1. write_file command
+                if cmd.contains("printf '%s' ") && cmd.contains("base64") {
+                    let b64_part = cmd
+                        .split("printf '%s' ")
+                        .nth(1)
+                        .unwrap()
+                        .split(" |")
+                        .next()
+                        .unwrap()
+                        .trim_matches('\'');
+                    let dest_path = cmd.rsplit(" > ").next().unwrap().trim_matches('\'');
+                    let bytes = BASE64_STANDARD.decode(b64_part.as_bytes()).unwrap();
+                    self.fs.lock().unwrap().insert(dest_path.to_string(), bytes);
+                    return ResponseTemplate::new(200)
+                        .set_body_json(json!({ "exitStatus": { "code": 0 }, "stdout": "" }));
+                }
+
+                // 2. read_file command
+                if cmd.starts_with("test -f ") {
+                    let src_path = cmd
+                        .strip_prefix("test -f ")
+                        .unwrap()
+                        .split(" && ")
+                        .next()
+                        .unwrap()
+                        .trim_matches('\'');
+                    if let Some(bytes) = self.fs.lock().unwrap().get(src_path) {
+                        let b64_txt = BASE64_STANDARD.encode(bytes);
+                        return ResponseTemplate::new(200).set_body_json(json!({
+                            "exitStatus": { "code": 0 },
+                            "stdout": BASE64_STANDARD.encode(b64_txt.as_bytes())
+                        }));
+                    }
+                    return ResponseTemplate::new(200)
+                        .set_body_json(json!({ "exitStatus": { "code": 1 }, "stdout": "" }));
+                }
+
+                // 3. exec command: parse `mkdir -p /private/tmp/hourglass-workspace && cd <cwd> && <inner>`
+                let after_mkdir = cmd
+                    .strip_prefix("mkdir -p /private/tmp/hourglass-workspace && cd ")
+                    .expect("exec must create and cd into mapped macOS workspace");
+                let (cwd_token, rest_cmd) = after_mkdir.split_once(" && ").unwrap();
+                let cwd = cwd_token.trim_matches('\'');
+
+                let target_file = if rest_cmd == "cat input.txt" {
+                    format!("{cwd}/input.txt")
+                } else if rest_cmd.contains("/private/tmp/hourglass-workspace/input.txt") {
+                    "/private/tmp/hourglass-workspace/input.txt".to_string()
+                } else {
+                    String::new()
+                };
+
+                if let Some(bytes) = self.fs.lock().unwrap().get(&target_file) {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "exitStatus": { "code": 0 },
+                        "stdout": BASE64_STANDARD.encode(bytes)
+                    }))
+                } else {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "exitStatus": { "code": 1 },
+                        "stderr": BASE64_STANDARD.encode(b"No such file")
+                    }))
+                }
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path(RUN_COMMAND_PATH))
+            .and(bearer_token(TEST_NS_TOKEN))
+            .respond_with(WorkspaceCmdMock {
+                fs: Arc::clone(&guest_fs),
+                cmds: Arc::clone(&recorded_cmds),
+            })
+            .mount(&server)
+            .await;
+
+        let provider = build_test_provider(server.uri());
+        let created = provider
+            .create(&CreateSandboxRequest::command("macos-sequoia-xcode:latest"))
+            .await
+            .unwrap();
+        let id = created.data.sandbox_id;
+
+        provider
+            .write_file(
+                &id,
+                &FileWriteRequest {
+                    path: "/workspace/input.txt".to_string(),
+                    contents: b"hello-unified-workspace".to_vec(),
+                },
+            )
+            .await
+            .expect("write_file");
+
+        // Exec #1: explicit `cwd = Some("/workspace")` reading relative `input.txt`
+        let mut exec_cwd = ExecRequest::new(["cat", "input.txt"]);
+        exec_cwd.cwd = Some("/workspace".to_string());
+        let out_cwd = provider.exec(&id, &exec_cwd).await.expect("exec in /workspace");
+        assert_eq!(out_cwd.data.exit_code, 0);
+        assert_eq!(out_cwd.data.stdout, b"hello-unified-workspace");
+
+        // Exec #2: default `cwd = None` and explicit `/workspace/input.txt` inside shell script
+        let exec_abs = ExecRequest::new([
+            "/bin/sh",
+            "-c",
+            "cat /workspace/input.txt && test /Users/runner/workspace != /workspaces/other",
+        ]);
+        let out_abs = provider
+            .exec(&id, &exec_abs)
+            .await
+            .expect("exec reading /workspace/input.txt");
+        assert_eq!(out_abs.data.exit_code, 0);
+        assert_eq!(out_abs.data.stdout, b"hello-unified-workspace");
+
+        let cmds = recorded_cmds.lock().unwrap().clone();
+        assert_eq!(
+            cmds[1].1.get("HOURGLASS_WORKSPACE").map(String::as_str),
+            Some("/private/tmp/hourglass-workspace")
+        );
+        // Verify standalone `/workspace/input.txt` was rewritten while `/Users/runner/workspace` and `/workspaces/other` stayed intact.
+        assert!(cmds[2].0.contains("/private/tmp/hourglass-workspace/input.txt"));
+        assert!(cmds[2].0.contains("/Users/runner/workspace"));
+        assert!(cmds[2].0.contains("/workspaces/other"));
+
+        let read_back = provider
+            .read_file(&id, "/workspace/input.txt")
+            .await
+            .expect("read_file");
+        assert_eq!(read_back.data.contents, b"hello-unified-workspace");
+    }
+
+    #[tokio::test]
+    async fn namespace_recovers_command_endpoint_and_shape_on_session_cache_miss() {
+        let control_server = MockServer::start().await;
+        let command_server = MockServer::start().await;
+        let cmd_url = command_server.uri();
+
+        Mock::given(method("POST"))
+            .and(path(CREATE_INSTANCE_PATH))
+            .and(bearer_token(TEST_NS_TOKEN))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "metadata": {
+                    "instanceId": "nsc_split_endpoint_01",
+                    "status": "READY",
+                    "shape": { "virtualCpu": 8, "memoryMegabytes": 16_384 }
+                },
+                "extendedMetadata": {
+                    "commandServiceEndpoint": cmd_url
+                }
+            })))
+            .mount(&control_server)
+            .await;
+
+        let cmd_url_for_describe = command_server.uri();
+        Mock::given(method("POST"))
+            .and(path(DESCRIBE_INSTANCE_PATH))
+            .and(bearer_token(TEST_NS_TOKEN))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "metadata": {
+                    "instanceId": "nsc_split_endpoint_01",
+                    "status": "READY",
+                    "shape": { "virtualCpu": 8, "memoryMegabytes": 16_384 }
+                },
+                "extendedMetadata": {
+                    "commandServiceEndpoint": cmd_url_for_describe
+                }
+            })))
+            .expect(1)
+            .mount(&control_server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path(RUN_COMMAND_PATH))
+            .and(bearer_token(TEST_NS_TOKEN))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "exitStatus": { "code": 0 },
+                "stdout": BASE64_STANDARD.encode(b"from-dedicated-cmd-endpoint")
+            })))
+            .expect(1)
+            .mount(&command_server)
+            .await;
+
+        // Provider #1 creates the instance.
+        let provider_create = build_test_provider(control_server.uri());
+        let created = provider_create
+            .create(&CreateSandboxRequest::command("macos-sequoia-xcode:latest"))
+            .await
+            .expect("create on control_server");
+        assert_eq!(created.receipt.resources.vcpu, 8.0);
+        assert_eq!(created.receipt.resources.memory_mb, 16_384);
+
+        // Provider #2 (fresh process / empty session cache!) recovers commandServiceEndpoint via DescribeInstance
+        // and dispatches RunCommandSync to `command_server` (not `control_server`).
+        let provider_exec = build_test_provider(control_server.uri());
+        assert!(provider_exec.session(&created.data.sandbox_id).is_none());
+        let exec_out = provider_exec
+            .exec(
+                &created.data.sandbox_id,
+                &ExecRequest::new(["echo", "recovered"]),
+            )
+            .await
+            .expect("exec on fresh NamespaceProvider");
+        assert_eq!(exec_out.data.stdout, b"from-dedicated-cmd-endpoint");
+        assert_eq!(exec_out.receipt.resources.vcpu, 8.0);
+        assert_eq!(exec_out.receipt.resources.memory_mb, 16_384);
     }
 }

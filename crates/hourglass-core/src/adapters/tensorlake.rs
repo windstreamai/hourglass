@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -33,6 +33,9 @@ use crate::types::{
 /// Canonical provider identifier for Tensorlake Sandboxes.
 pub const PROVIDER_ID: &str = "tensorlake";
 
+const DEFAULT_EXEC_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
 #[derive(Debug, Clone)]
 struct TensorlakeSession {
     proxy_url: String,
@@ -48,6 +51,8 @@ pub struct TensorlakeProvider {
     config: TensorlakeProviderConfig,
     pricing_catalog: Option<PricingCatalog>,
     proxy_url_override: Option<String>,
+    default_exec_timeout: Duration,
+    process_poll_interval: Duration,
     sessions: RwLock<HashMap<String, TensorlakeSession>>,
 }
 
@@ -106,6 +111,8 @@ impl TensorlakeProvider {
             config,
             pricing_catalog,
             proxy_url_override: None,
+            default_exec_timeout: DEFAULT_EXEC_TIMEOUT,
+            process_poll_interval: DEFAULT_PROCESS_POLL_INTERVAL,
             sessions: RwLock::new(HashMap::new()),
         }
     }
@@ -120,6 +127,13 @@ impl TensorlakeProvider {
     pub fn with_proxy_url_override(mut self, url: impl Into<String>) -> Self {
         let clean = url.into().trim().trim_end_matches('/').to_string();
         self.proxy_url_override = (!clean.is_empty()).then_some(clean);
+        self
+    }
+
+    /// Overrides the default `exec` deadline and `/api/v1/processes/{pid}` status poll interval.
+    pub fn with_exec_timing(mut self, default_timeout: Duration, poll_interval: Duration) -> Self {
+        self.default_exec_timeout = default_timeout;
+        self.process_poll_interval = poll_interval;
         self
     }
 
@@ -203,6 +217,95 @@ impl TensorlakeProvider {
             .unwrap_or_else(|e| e.into_inner())
             .get(sandbox_id)
             .cloned()
+    }
+
+    /// Returns the number of currently tracked sandbox sessions in memory.
+    pub fn active_session_count(&self) -> usize {
+        self.sessions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_proxy_url(
+        &self,
+        sandbox_id: &str,
+        session: Option<TensorlakeSession>,
+        step: DiagnosticStep,
+        operation: SandboxOperation,
+        api_key: &str,
+        api_base: &str,
+        sandbox_domain: &str,
+    ) -> Result<String, HourglassError> {
+        if let Some(s) = session {
+            return Ok(s.proxy_url);
+        }
+        if let Some(override_url) = &self.proxy_url_override {
+            return Ok(override_url.clone());
+        }
+
+        let fallback_resources = ResourceSpec::default();
+        let url = format!("{api_base}/sandboxes/{sandbox_id}");
+        let response = self
+            .http
+            .get(&url)
+            .bearer_auth(api_key)
+            .send()
+            .await
+            .map_err(|err| {
+                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, step);
+                self.attach_failure_receipt(
+                    hg_err,
+                    Some(sandbox_id.to_string()),
+                    WorkloadMode::Command,
+                    operation,
+                    &fallback_resources,
+                )
+            })?;
+
+        if !response.status().is_success() {
+            let code = response.status().as_u16();
+            let _ = response.bytes().await;
+            let hg_err = map_upstream_http_status(PROVIDER_ID, code, Some(sandbox_id), step);
+            return Err(self.attach_failure_receipt(
+                hg_err,
+                Some(sandbox_id.to_string()),
+                WorkloadMode::Command,
+                operation,
+                &fallback_resources,
+            ));
+        }
+
+        let parsed: TensorlakeSandboxResponse = response.json().await.map_err(|_| {
+            let err = HourglassError::provider(PROVIDER_ID, FailureCode::Provider5xx, step);
+            self.attach_failure_receipt(
+                err,
+                Some(sandbox_id.to_string()),
+                WorkloadMode::Command,
+                operation,
+                &fallback_resources,
+            )
+        })?;
+
+        let proxy_url = parsed
+            .url
+            .as_deref()
+            .map(|u| u.trim().trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| format!("https://{sandbox_id}.{sandbox_domain}"));
+
+        let recovered = TensorlakeSession {
+            proxy_url,
+            resources: fallback_resources,
+            created_at: Instant::now(),
+        };
+
+        let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+        let entry = guard
+            .entry(sandbox_id.to_string())
+            .or_insert_with(|| recovered.clone());
+        Ok(entry.proxy_url.clone())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -306,6 +409,8 @@ struct TensorlakeProcessResponse {
     #[serde(default)]
     pid: Option<u64>,
     #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
     exit_code: Option<i32>,
     #[serde(default)]
     stdout: Option<String>,
@@ -366,16 +471,7 @@ impl SandboxProvider for TensorlakeProvider {
             EgressPolicy::Allowlist(list) => (true, Some(list.as_slice())),
         };
         let trimmed_img = req.image.trim();
-        let image = if trimmed_img.is_empty()
-            || trimmed_img.starts_with("alpine:")
-            || trimmed_img.starts_with("ubuntu:")
-            || trimmed_img.starts_with("debian:")
-            || trimmed_img.starts_with("busybox:")
-        {
-            None
-        } else {
-            Some(trimmed_img)
-        };
+        let image = (!trimmed_img.is_empty()).then_some(trimmed_img);
 
         let payload = TensorlakeCreateRequest {
             image,
@@ -530,15 +626,34 @@ impl SandboxProvider for TensorlakeProvider {
             )
         })?;
 
-        let (api_key, _api_base, sandbox_domain) = self.resolve_creds(
+        if req.timeout_ms == Some(0) {
+            let err = HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::ExecTimeout,
+                DiagnosticStep::Exec,
+            );
+            let timings = ReceiptTimings {
+                exec_ms: Some(0),
+                ..ReceiptTimings::default()
+            };
+            let rcpt = self.make_receipt(
+                Some(sandbox_id.to_string()),
+                WorkloadMode::Command,
+                SandboxOperation::Exec,
+                false,
+                &resources_spec,
+                0,
+                timings,
+                err.to_receipt_outcome(),
+            );
+            return Err(err.with_receipt(rcpt));
+        }
+
+        let (api_key, api_base, sandbox_domain) = self.resolve_creds(
             Some(sandbox_id.to_string()),
             SandboxOperation::Exec,
             &resources_spec,
         )?;
-        let proxy_url = session
-            .map(|s| s.proxy_url)
-            .or_else(|| self.proxy_url_override.clone())
-            .unwrap_or_else(|| format!("https://{sandbox_id}.{sandbox_domain}"));
 
         let payload = TensorlakeProcessRequest {
             command: &req.argv[0],
@@ -550,119 +665,280 @@ impl SandboxProvider for TensorlakeProvider {
             timeout_ms: req.timeout_ms,
         };
 
-        let url = format!("{proxy_url}/api/v1/processes");
+        let exec_timeout = req
+            .timeout_ms
+            .map(Duration::from_millis)
+            .unwrap_or(self.default_exec_timeout);
+
         let started = Instant::now();
-        let response = self
-            .http
-            .post(&url)
-            .bearer_auth(&api_key)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|err| {
-                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Exec);
-                self.attach_failure_receipt(
-                    hg_err,
-                    Some(sandbox_id.to_string()),
-                    WorkloadMode::Command,
+
+        let exec_fut = async {
+            let proxy_url = self
+                .resolve_proxy_url(
+                    sandbox_id,
+                    session,
+                    DiagnosticStep::Exec,
                     SandboxOperation::Exec,
-                    &resources_spec,
+                    &api_key,
+                    &api_base,
+                    &sandbox_domain,
+                )
+                .await?;
+            let url = format!("{proxy_url}/api/v1/processes");
+            let response = self
+                .http
+                .post(&url)
+                .bearer_auth(&api_key)
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|err| {
+                    map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Exec)
+                })?;
+
+            if !response.status().is_success() {
+                let code = response.status().as_u16();
+                let _ = response.bytes().await;
+                return Err(map_upstream_http_status(
+                    PROVIDER_ID,
+                    code,
+                    Some(sandbox_id),
+                    DiagnosticStep::Exec,
+                ));
+            }
+
+            let parsed: TensorlakeProcessResponse = response.json().await.map_err(|_| {
+                HourglassError::provider(
+                    PROVIDER_ID,
+                    FailureCode::Provider5xx,
+                    DiagnosticStep::Exec,
                 )
             })?;
 
-        if !response.status().is_success() {
-            let code = response.status().as_u16();
-            let _ = response.bytes().await;
-            let hg_err = map_upstream_http_status(
-                PROVIDER_ID,
-                code,
-                Some(sandbox_id),
-                DiagnosticStep::Exec,
-            );
-            return Err(self.attach_failure_receipt(
-                hg_err,
-                Some(sandbox_id.to_string()),
-                WorkloadMode::Command,
-                SandboxOperation::Exec,
-                &resources_spec,
-            ));
-        }
+            match (parsed.stdout, parsed.pid, parsed.exit_code) {
+                (Some(out), _, Some(code)) => Ok((code, out, parsed.stderr.unwrap_or_default())),
+                (inline_stdout, Some(pid), initial_exit) => {
+                    let mut out_buf = inline_stdout.unwrap_or_default();
+                    let mut err_buf = parsed.stderr.unwrap_or_default();
+                    let mut confirmed_exit = initial_exit;
 
-        let parsed: TensorlakeProcessResponse = response.json().await.map_err(|_| {
-            let err = HourglassError::provider(
-                PROVIDER_ID,
-                FailureCode::Provider5xx,
-                DiagnosticStep::Exec,
-            );
-            self.attach_failure_receipt(
-                err,
-                Some(sandbox_id.to_string()),
-                WorkloadMode::Command,
-                SandboxOperation::Exec,
-                &resources_spec,
-            )
-        })?;
-
-        let (exit_code, stdout_str, stderr_str) = match (parsed.stdout, parsed.pid) {
-            (Some(out), _) => (
-                parsed.exit_code.unwrap_or(0),
-                out,
-                parsed.stderr.unwrap_or_default(),
-            ),
-            (None, Some(pid)) => {
-                let mut out_buf = String::new();
-                let mut err_buf = String::new();
-                let mut exit = parsed.exit_code;
-
-                let follow_url = format!("{proxy_url}/api/v1/processes/{pid}/output/follow");
-                if let Ok(follow_resp) = self.http.get(&follow_url).bearer_auth(&api_key).send().await {
-                    if follow_resp.status().is_success() {
-                        if let Ok(text) = follow_resp.text().await {
-                            for raw_line in text.lines() {
-                                let line = raw_line.trim();
-                                if let Some(data_json) = line.strip_prefix("data:") {
-                                    if let Ok(ev) = serde_json::from_str::<TensorlakeFollowEvent>(data_json.trim()) {
-                                        if let Some(l) = ev.line {
-                                            if ev.stream.as_deref() == Some("stderr") {
-                                                err_buf.push_str(&l);
-                                                err_buf.push('\n');
-                                            } else {
-                                                out_buf.push_str(&l);
-                                                out_buf.push('\n');
+                    let follow_url = format!("{proxy_url}/api/v1/processes/{pid}/output/follow");
+                    if let Ok(follow_resp) =
+                        self.http.get(&follow_url).bearer_auth(&api_key).send().await
+                    {
+                        if follow_resp.status().is_success() {
+                            if let Ok(text) = follow_resp.text().await {
+                                for raw_line in text.lines() {
+                                    let line = raw_line.trim();
+                                    if let Some(data_json) = line.strip_prefix("data:") {
+                                        if let Ok(ev) = serde_json::from_str::<TensorlakeFollowEvent>(
+                                            data_json.trim(),
+                                        ) {
+                                            if let Some(l) = ev.line {
+                                                if ev.stream.as_deref() == Some("stderr") {
+                                                    err_buf.push_str(&l);
+                                                    err_buf.push('\n');
+                                                } else {
+                                                    out_buf.push_str(&l);
+                                                    out_buf.push('\n');
+                                                }
                                             }
-                                        }
-                                        if ev.exit_code.is_some() {
-                                            exit = ev.exit_code;
+                                            if ev.exit_code.is_some() {
+                                                confirmed_exit = ev.exit_code;
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
-                    }
-                }
-
-                if exit.is_none() {
-                    let info_url = format!("{proxy_url}/api/v1/processes/{pid}");
-                    for _ in 0..20 {
-                        if let Ok(info_resp) = self.http.get(&info_url).bearer_auth(&api_key).send().await {
-                            if let Ok(info) = info_resp.json::<TensorlakeProcessResponse>().await {
-                                if let Some(code) = info.exit_code {
-                                    exit = Some(code);
-                                    break;
-                                }
+                        } else {
+                            let f_code = follow_resp.status().as_u16();
+                            let _ = follow_resp.bytes().await;
+                            if matches!(f_code, 401 | 403 | 429) {
+                                return Err(map_upstream_http_status(
+                                    PROVIDER_ID,
+                                    f_code,
+                                    Some(sandbox_id),
+                                    DiagnosticStep::Exec,
+                                ));
                             }
                         }
-                        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
                     }
+
+                    if confirmed_exit.is_none() {
+                        let info_url = format!("{proxy_url}/api/v1/processes/{pid}");
+                        loop {
+                            let info_resp = self
+                                .http
+                                .get(&info_url)
+                                .bearer_auth(&api_key)
+                                .send()
+                                .await
+                                .map_err(|err| {
+                                    map_reqwest_transport_error(
+                                        PROVIDER_ID,
+                                        &err,
+                                        DiagnosticStep::Exec,
+                                    )
+                                })?;
+
+                            if !info_resp.status().is_success() {
+                                let code = info_resp.status().as_u16();
+                                let _ = info_resp.bytes().await;
+                                return Err(map_upstream_http_status(
+                                    PROVIDER_ID,
+                                    code,
+                                    Some(sandbox_id),
+                                    DiagnosticStep::Exec,
+                                ));
+                            }
+
+                            let info: TensorlakeProcessResponse =
+                                info_resp.json().await.map_err(|_| {
+                                    HourglassError::provider(
+                                        PROVIDER_ID,
+                                        FailureCode::Provider5xx,
+                                        DiagnosticStep::Exec,
+                                    )
+                                })?;
+
+                            let status_norm = info
+                                .status
+                                .as_deref()
+                                .map(|s| s.trim().to_ascii_lowercase());
+                            match status_norm.as_deref() {
+                                Some("exited" | "signaled" | "completed") => {
+                                    let Some(code) = info.exit_code else {
+                                        return Err(HourglassError::provider(
+                                            PROVIDER_ID,
+                                            FailureCode::Provider5xx,
+                                            DiagnosticStep::Exec,
+                                        ));
+                                    };
+                                    if out_buf.is_empty() {
+                                        if let Some(s) = info.stdout {
+                                            out_buf = s;
+                                        }
+                                    }
+                                    if err_buf.is_empty() {
+                                        if let Some(s) = info.stderr {
+                                            err_buf = s;
+                                        }
+                                    }
+                                    confirmed_exit = Some(code);
+                                    break;
+                                }
+                                None => {
+                                    if let Some(code) = info.exit_code {
+                                        if out_buf.is_empty() {
+                                            if let Some(s) = info.stdout {
+                                                out_buf = s;
+                                            }
+                                        }
+                                        if err_buf.is_empty() {
+                                            if let Some(s) = info.stderr {
+                                                err_buf = s;
+                                            }
+                                        }
+                                        confirmed_exit = Some(code);
+                                        break;
+                                    }
+                                }
+                                Some("failed" | "error" | "killed" | "terminated") => {
+                                    if let Some(code) = info.exit_code {
+                                        if out_buf.is_empty() {
+                                            if let Some(s) = info.stdout {
+                                                out_buf = s;
+                                            }
+                                        }
+                                        if err_buf.is_empty() {
+                                            if let Some(s) = info.stderr {
+                                                err_buf = s;
+                                            }
+                                        }
+                                        confirmed_exit = Some(code);
+                                        break;
+                                    }
+                                    return Err(HourglassError::provider(
+                                        PROVIDER_ID,
+                                        FailureCode::Provider5xx,
+                                        DiagnosticStep::Exec,
+                                    ));
+                                }
+                                _ => {}
+                            }
+
+                            tokio::time::sleep(self.process_poll_interval).await;
+                        }
+                    }
+
+                    let code = confirmed_exit.ok_or_else(|| {
+                        HourglassError::provider(
+                            PROVIDER_ID,
+                            FailureCode::ExecTimeout,
+                            DiagnosticStep::Exec,
+                        )
+                    })?;
+                    Ok((code, out_buf, err_buf))
                 }
-                (exit.unwrap_or(0), out_buf, err_buf)
+                (None, None, Some(code)) => Ok((code, String::new(), parsed.stderr.unwrap_or_default())),
+                (_, None, None) => Err(HourglassError::provider(
+                    PROVIDER_ID,
+                    FailureCode::Provider5xx,
+                    DiagnosticStep::Exec,
+                )),
             }
-            (None, None) => (
-                parsed.exit_code.unwrap_or(0),
-                String::new(),
-                parsed.stderr.unwrap_or_default(),
-            ),
         };
+
+        let (exit_code, stdout_str, stderr_str) =
+            match tokio::time::timeout(exec_timeout, exec_fut).await {
+                Ok(Ok(tuple)) => tuple,
+                Ok(Err(hg_err)) => {
+                    let exec_ms = elapsed_ms(started).max(1);
+                    let timings = ReceiptTimings {
+                        exec_ms: Some(exec_ms),
+                        ..ReceiptTimings::default()
+                    };
+                    let metered_ms = if hg_err.failure_code() == FailureCode::ExecTimeout {
+                        exec_ms
+                    } else {
+                        0
+                    };
+                    let rcpt = self.make_receipt(
+                        Some(sandbox_id.to_string()),
+                        WorkloadMode::Command,
+                        SandboxOperation::Exec,
+                        false,
+                        &resources_spec,
+                        metered_ms,
+                        timings,
+                        hg_err.to_receipt_outcome(),
+                    );
+                    return Err(hg_err.with_receipt(rcpt));
+                }
+                Err(_deadline_elapsed) => {
+                    let exec_ms = elapsed_ms(started).max(1);
+                    let err = HourglassError::provider(
+                        PROVIDER_ID,
+                        FailureCode::ExecTimeout,
+                        DiagnosticStep::Exec,
+                    );
+                    let timings = ReceiptTimings {
+                        exec_ms: Some(exec_ms),
+                        ..ReceiptTimings::default()
+                    };
+                    let rcpt = self.make_receipt(
+                        Some(sandbox_id.to_string()),
+                        WorkloadMode::Command,
+                        SandboxOperation::Exec,
+                        false,
+                        &resources_spec,
+                        exec_ms,
+                        timings,
+                        err.to_receipt_outcome(),
+                    );
+                    return Err(err.with_receipt(rcpt));
+                }
+            };
 
         let exec_ms = elapsed_ms(started).max(1);
         let timings = ReceiptTimings {
@@ -721,15 +997,22 @@ impl SandboxProvider for TensorlakeProvider {
             },
         )?;
 
-        let (api_key, _api_base, sandbox_domain) = self.resolve_creds(
+        let (api_key, api_base, sandbox_domain) = self.resolve_creds(
             Some(sandbox_id.to_string()),
             SandboxOperation::WriteFile,
             &resources_spec,
         )?;
-        let proxy_url = session
-            .map(|s| s.proxy_url)
-            .or_else(|| self.proxy_url_override.clone())
-            .unwrap_or_else(|| format!("https://{sandbox_id}.{sandbox_domain}"));
+        let proxy_url = self
+            .resolve_proxy_url(
+                sandbox_id,
+                session,
+                DiagnosticStep::FileIo,
+                SandboxOperation::WriteFile,
+                &api_key,
+                &api_base,
+                &sandbox_domain,
+            )
+            .await?;
 
         let encoded = percent_encode_component(&canonical_path);
         let url = format!("{proxy_url}/api/v1/files?path={encoded}");
@@ -822,15 +1105,22 @@ impl SandboxProvider for TensorlakeProvider {
             },
         )?;
 
-        let (api_key, _api_base, sandbox_domain) = self.resolve_creds(
+        let (api_key, api_base, sandbox_domain) = self.resolve_creds(
             Some(sandbox_id.to_string()),
             SandboxOperation::ReadFile,
             &resources_spec,
         )?;
-        let proxy_url = session
-            .map(|s| s.proxy_url)
-            .or_else(|| self.proxy_url_override.clone())
-            .unwrap_or_else(|| format!("https://{sandbox_id}.{sandbox_domain}"));
+        let proxy_url = self
+            .resolve_proxy_url(
+                sandbox_id,
+                session,
+                DiagnosticStep::FileIo,
+                SandboxOperation::ReadFile,
+                &api_key,
+                &api_base,
+                &sandbox_domain,
+            )
+            .await?;
 
         let encoded = percent_encode_component(&canonical_path);
         let url = format!("{proxy_url}/api/v1/files?path={encoded}");
@@ -1123,14 +1413,32 @@ impl SandboxProvider for TensorlakeProvider {
 mod tests {
     use super::*;
     use crate::config::HourglassConfig;
-    use crate::conformance::{assert_no_canary_leak, run_command_conformance};
+    use crate::conformance::{
+        DEFAULT_CANARY_SECRET, assert_error_no_canary_leak, assert_no_canary_leak,
+        run_command_conformance,
+    };
     use crate::traits::EnvConfigCredentialSource;
     use serde_json::json;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use wiremock::matchers::{bearer_token, method, path};
     use wiremock::{Mock, MockServer, Request as WireRequest, Respond, ResponseTemplate};
 
     const TEST_TL_KEY: &str = "tl_test_secret_key_55";
+
+    fn tensorlake_for(uri: &str) -> TensorlakeProvider {
+        let mut cfg = HourglassConfig::default();
+        cfg.providers.tensorlake.enabled = true;
+        cfg.providers.tensorlake.api_base_url = Some(uri.to_string());
+        let env_map = BTreeMap::from([("TENSORLAKE_API_KEY".to_string(), TEST_TL_KEY.to_string())]);
+        let creds = Arc::new(EnvConfigCredentialSource::with_env_map(cfg.clone(), env_map).unwrap());
+        TensorlakeProvider::with_config(
+            creds,
+            cfg.providers.tensorlake,
+            PricingCatalog::builtin().ok(),
+        )
+        .with_exec_timing(Duration::from_secs(5), Duration::from_millis(5))
+    }
 
     #[tokio::test]
     async fn tensorlake_provider_passes_command_conformance() {
@@ -1142,6 +1450,8 @@ mod tests {
         impl Respond for CreateResp {
             fn respond(&self, req: &WireRequest) -> ResponseTemplate {
                 assert!(!String::from_utf8_lossy(&req.body).contains(TEST_TL_KEY));
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                assert_eq!(v["image"], "alpine:3.20");
                 ResponseTemplate::new(201).set_body_json(json!({
                     "id": "tl_sbx_01",
                     "status": "running",
@@ -1229,16 +1539,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let mut cfg = HourglassConfig::default();
-        cfg.providers.tensorlake.enabled = true;
-        cfg.providers.tensorlake.api_base_url = Some(uri);
-        let env_map = BTreeMap::from([("TENSORLAKE_API_KEY".to_string(), TEST_TL_KEY.to_string())]);
-        let creds = Arc::new(EnvConfigCredentialSource::with_env_map(cfg.clone(), env_map).unwrap());
-        let provider = TensorlakeProvider::with_config(
-            creds,
-            cfg.providers.tensorlake,
-            PricingCatalog::builtin().ok(),
-        );
+        let provider = tensorlake_for(&uri);
 
         let rcpts = run_command_conformance(&provider, "alpine:3.20")
             .await
@@ -1248,5 +1549,274 @@ mod tests {
             assert_eq!(r.cost.billing_model, BillingModel::ActiveCpu);
             assert_no_canary_leak(r, TEST_TL_KEY, "tensorlake control key");
         }
+    }
+
+    #[tokio::test]
+    async fn tensorlake_exec_rejects_unconfirmed_outcome_on_dropped_stream_and_honors_explicit_image() {
+        let server = MockServer::start().await;
+        let uri = server.uri();
+        let seen_images: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let proc_mode: Arc<Mutex<&'static str>> = Arc::new(Mutex::new("running"));
+        let poll_count = Arc::new(AtomicUsize::new(0));
+
+        struct CreateImageCapture {
+            uri: String,
+            seen: Arc<Mutex<Vec<Option<String>>>>,
+        }
+        impl Respond for CreateImageCapture {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let img = v.get("image").and_then(|i| i.as_str()).map(str::to_string);
+                let mut guard = self.seen.lock().unwrap();
+                guard.push(img);
+                let id = format!("tl_exec_{:02}", guard.len());
+                ResponseTemplate::new(201).set_body_json(json!({
+                    "id": id,
+                    "status": "running",
+                    "url": format!("{}/proxy/{id}", self.uri)
+                }))
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path("/sandboxes"))
+            .and(bearer_token(TEST_TL_KEY))
+            .respond_with(CreateImageCapture {
+                uri: uri.clone(),
+                seen: Arc::clone(&seen_images),
+            })
+            .mount(&server)
+            .await;
+
+        // Start process returns pid=77 with no inline exit_code/stdout.
+        Mock::given(method("POST"))
+            .and(path("/proxy/tl_exec_01/api/v1/processes"))
+            .and(bearer_token(TEST_TL_KEY))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "pid": 77,
+                "status": "running"
+            })))
+            .mount(&server)
+            .await;
+
+        // Dropped/truncated SSE stream emits partial stdout line without an exit_code frame.
+        Mock::given(method("GET"))
+            .and(path("/proxy/tl_exec_01/api/v1/processes/77/output/follow"))
+            .and(bearer_token(TEST_TL_KEY))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("data: {\"line\":\"partial-out\",\"stream\":\"stdout\"}\n"),
+            )
+            .mount(&server)
+            .await;
+
+        struct ProcInfoResponder {
+            mode: Arc<Mutex<&'static str>>,
+            polls: Arc<AtomicUsize>,
+        }
+        impl Respond for ProcInfoResponder {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                let n = self.polls.fetch_add(1, Ordering::SeqCst);
+                match *self.mode.lock().unwrap() {
+                    "running" => ResponseTemplate::new(200).set_body_json(json!({
+                        "pid": 77,
+                        "status": "running",
+                        "exit_code": null
+                    })),
+                    "500" => ResponseTemplate::new(500)
+                        .set_body_string(format!("tensorlake proc 500 {}", DEFAULT_CANARY_SECRET)),
+                    "converge" => {
+                        if n == 0 {
+                            ResponseTemplate::new(200).set_body_json(json!({
+                                "pid": 77,
+                                "status": "running",
+                                "exit_code": null
+                            }))
+                        } else {
+                            ResponseTemplate::new(200).set_body_json(json!({
+                                "pid": 77,
+                                "status": "exited",
+                                "exit_code": 17
+                            }))
+                        }
+                    }
+                    _ => ResponseTemplate::new(404),
+                }
+            }
+        }
+
+        Mock::given(method("GET"))
+            .and(path("/proxy/tl_exec_01/api/v1/processes/77"))
+            .and(bearer_token(TEST_TL_KEY))
+            .respond_with(ProcInfoResponder {
+                mode: Arc::clone(&proc_mode),
+                polls: Arc::clone(&poll_count),
+            })
+            .mount(&server)
+            .await;
+
+        let provider = tensorlake_for(&uri);
+
+        // Verify explicit OCI image tag `ubuntu:22.04` is preserved verbatim and empty string uses provider default (`None`).
+        provider
+            .create(&CreateSandboxRequest::command("ubuntu:22.04"))
+            .await
+            .expect("create ubuntu");
+        provider
+            .create(&CreateSandboxRequest::command("   "))
+            .await
+            .expect("create default");
+        assert_eq!(
+            *seen_images.lock().unwrap(),
+            vec![Some("ubuntu:22.04".to_string()), None]
+        );
+
+        // (a) Dropped SSE stream + `/api/v1/processes/77` remaining `"running"` (`exit_code: null`) -> Err(ExecTimeout), NEVER Ok(exit_code: 0).
+        let mut timeout_req = ExecRequest::new(["/bin/sh", "-c", "sleep 10"]);
+        timeout_req.timeout_ms = Some(40);
+        let timeout_err = provider
+            .exec("tl_exec_01", &timeout_req)
+            .await
+            .expect_err("unconfirmed running process must fail with ExecTimeout");
+        assert_eq!(timeout_err.failure_code(), FailureCode::ExecTimeout);
+        assert_eq!(timeout_err.diagnostic_step(), DiagnosticStep::Exec);
+        assert!(!timeout_err.receipt().expect("failure receipt").outcome.ok);
+        assert!(poll_count.load(Ordering::SeqCst) >= 1);
+
+        // (b) Dropped SSE stream + `/api/v1/processes/77` returning HTTP 500 -> Err(Provider5xx) + scrubbed body.
+        *proc_mode.lock().unwrap() = "500";
+        let err_5xx = provider
+            .exec("tl_exec_01", &ExecRequest::new(["/bin/sh", "-c", "false"]))
+            .await
+            .expect_err("500 during process status poll must fail");
+        assert_eq!(err_5xx.failure_code(), FailureCode::Provider5xx);
+        assert_eq!(err_5xx.diagnostic_step(), DiagnosticStep::Exec);
+        assert_error_no_canary_leak(&err_5xx, DEFAULT_CANARY_SECRET, "tensorlake exec 500");
+
+        // (c) Dropped SSE stream + `/api/v1/processes/77` converging from `"running"` -> `"exited"` with `exit_code: 17` -> Ok(17).
+        poll_count.store(0, Ordering::SeqCst);
+        *proc_mode.lock().unwrap() = "converge";
+        let converged = provider
+            .exec("tl_exec_01", &ExecRequest::new(["/bin/sh", "-c", "exit 17"]))
+            .await
+            .expect("terminal exited status with exit_code must succeed");
+        assert_eq!(converged.data.exit_code, 17);
+        assert_eq!(converged.data.stdout_utf8_lossy(), "partial-out\n");
+    }
+
+    #[tokio::test]
+    async fn tensorlake_recovers_proxy_url_on_session_cache_miss() {
+        let control_server = MockServer::start().await;
+        let proxy_server = MockServer::start().await;
+        let describe_calls = Arc::new(AtomicUsize::new(0));
+        let stored_files: Arc<Mutex<BTreeMap<String, Vec<u8>>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+
+        struct DescribeResp {
+            proxy_url: String,
+            calls: Arc<AtomicUsize>,
+        }
+        impl Respond for DescribeResp {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "id": "tl_stateless_01",
+                    "status": "running",
+                    "url": self.proxy_url
+                }))
+            }
+        }
+
+        Mock::given(method("GET"))
+            .and(path("/sandboxes/tl_stateless_01"))
+            .and(bearer_token(TEST_TL_KEY))
+            .respond_with(DescribeResp {
+                proxy_url: format!("{}/proxy-custom", proxy_server.uri()),
+                calls: Arc::clone(&describe_calls),
+            })
+            .mount(&control_server)
+            .await;
+
+        struct FilePut(Arc<Mutex<BTreeMap<String, Vec<u8>>>>);
+        impl Respond for FilePut {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let p = req
+                    .url
+                    .query_pairs()
+                    .find(|(k, _)| k == "path")
+                    .map(|(_, v)| v.into_owned())
+                    .unwrap_or_default();
+                self.0.lock().unwrap().insert(p, req.body.clone());
+                ResponseTemplate::new(200)
+            }
+        }
+
+        struct FileGet(Arc<Mutex<BTreeMap<String, Vec<u8>>>>);
+        impl Respond for FileGet {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let p = req
+                    .url
+                    .query_pairs()
+                    .find(|(k, _)| k == "path")
+                    .map(|(_, v)| v.into_owned())
+                    .unwrap_or_default();
+                match self.0.lock().unwrap().get(&p) {
+                    Some(b) => ResponseTemplate::new(200).set_body_bytes(b.clone()),
+                    None => ResponseTemplate::new(404),
+                }
+            }
+        }
+
+        Mock::given(method("PUT"))
+            .and(path("/proxy-custom/api/v1/files"))
+            .and(bearer_token(TEST_TL_KEY))
+            .respond_with(FilePut(Arc::clone(&stored_files)))
+            .mount(&proxy_server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/proxy-custom/api/v1/files"))
+            .and(bearer_token(TEST_TL_KEY))
+            .respond_with(FileGet(Arc::clone(&stored_files)))
+            .mount(&proxy_server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/proxy-custom/api/v1/processes"))
+            .and(bearer_token(TEST_TL_KEY))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "exit_code": 0,
+                "stdout": "recovered-tensorlake-ok",
+                "stderr": ""
+            })))
+            .mount(&proxy_server)
+            .await;
+
+        let fresh_provider = tensorlake_for(&control_server.uri());
+        assert_eq!(fresh_provider.active_session_count(), 0);
+
+        let exec_out = fresh_provider
+            .exec("tl_stateless_01", &ExecRequest::new(["/bin/sh", "-c", "echo ok"]))
+            .await
+            .expect("exec recovers proxy URL on cache miss");
+        assert_eq!(exec_out.data.stdout_utf8_lossy(), "recovered-tensorlake-ok");
+        assert_eq!(describe_calls.load(Ordering::SeqCst), 1);
+
+        fresh_provider
+            .write_file(
+                "tl_stateless_01",
+                &FileWriteRequest {
+                    path: "/workspace/stateless.bin".to_string(),
+                    contents: b"\x00\xfftl".to_vec(),
+                },
+            )
+            .await
+            .expect("write_file uses recovered proxy URL");
+        let read_out = fresh_provider
+            .read_file("tl_stateless_01", "/workspace/stateless.bin")
+            .await
+            .expect("read_file uses recovered proxy URL");
+        assert_eq!(read_out.data.contents, b"\x00\xfftl");
+        assert_eq!(describe_calls.load(Ordering::SeqCst), 1);
     }
 }
