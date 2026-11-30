@@ -2,7 +2,7 @@
 
 # Hourglass
 
-**OpenRouter for Sandboxes** — an open-source capability-gated Rust router, CLI, HTTP/SSE gateway, and MCP tool server for AI agent sandbox execution.
+**Sandbox Router for Software Factories and AI Agents**
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
 
