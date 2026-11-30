@@ -1385,9 +1385,11 @@ mod tests {
             }),
         );
 
-        let mut cfg = HourglassConfig::default();
-        cfg.default_strategy = RoutingStrategySpec::Explicit {
-            provider: "cloudflare".to_string(),
+        let cfg = HourglassConfig {
+            default_strategy: RoutingStrategySpec::Explicit {
+                provider: "cloudflare".to_string(),
+            },
+            ..HourglassConfig::default()
         };
         let service = Arc::new(
             GatewayService::with_ledger_and_providers(

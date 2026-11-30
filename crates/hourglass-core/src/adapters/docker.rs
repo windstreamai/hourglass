@@ -1041,6 +1041,7 @@ impl DockerProvider {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn make_receipt(
         &self,
         sandbox_id: Option<String>,

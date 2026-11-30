@@ -13,13 +13,19 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use clap::{Args, Subcommand, ValueEnum};
+use hourglass_core::adapters::blaxel::BlaxelProvider;
+use hourglass_core::adapters::boat::BoatProvider;
 use hourglass_core::adapters::cloudflare::CloudflareProvider;
+use hourglass_core::adapters::daytona::DaytonaProvider;
 use hourglass_core::adapters::docker::{
     CliDockerRuntime, DockerCommandFailure, DockerExecSpec, DockerProvider, DockerRuntime,
     PROVIDER_ID as DOCKER_PROVIDER_ID,
 };
 use hourglass_core::adapters::e2b::E2bProvider;
 use hourglass_core::adapters::fly::FlyProvider;
+use hourglass_core::adapters::modal::ModalProvider;
+use hourglass_core::adapters::namespace::NamespaceProvider;
+use hourglass_core::adapters::tensorlake::TensorlakeProvider;
 use hourglass_core::router::SandboxRouter;
 use hourglass_core::telemetry::{
     LocalLedgerSink, MultiReceiptSink, NoopReceiptSink, is_safe_receipt_identifier,
@@ -29,10 +35,10 @@ use hourglass_core::{
     BillingModel, CapabilityDescriptor, ConfigErrorKind, CreateSandboxRequest, CredentialSource,
     DEFAULT_PRICING_CATALOG_VERSION, DiagnosticStep, EgressPolicy, EnvConfigCredentialSource,
     ExecOutput, ExecRequest, FailureCode, FileReadResponse, FileWriteRequest, HourglassConfig,
-    HourglassError, IsolationTier, OutcomeEnvelope, PricingCatalog, ProviderCredentials,
-    ProviderRateCard, Receipt, ReceiptCost, ReceiptOutcome, ReceiptResources, ReceiptSink,
-    ReceiptTimings, RequestAuthContext, ResourceSpec, RoutingStrategySpec, SandboxHandle,
-    SandboxOperation, SandboxProvider, SandboxState, SandboxStatus, SecretEnvMap,
+    HourglassError, IsolationTier, OsEnvironment, OutcomeEnvelope, PricingCatalog,
+    ProviderCredentials, ProviderRateCard, Receipt, ReceiptCost, ReceiptOutcome, ReceiptResources,
+    ReceiptSink, ReceiptTimings, RequestAuthContext, ResourceSpec, RoutingStrategySpec,
+    SandboxHandle, SandboxOperation, SandboxProvider, SandboxState, SandboxStatus, SecretEnvMap,
     TelemetrySinkKind, WorkloadMode,
 };
 use serde::{Deserialize, Serialize};
@@ -45,8 +51,19 @@ use crate::format::{
 /// Default runtime configuration path checked in the working directory when `--config` is omitted.
 pub const DEFAULT_CONFIG_PATH: &str = "hourglass.toml";
 
-/// Canonical v0.1.0 built-in provider IDs in display order.
-pub const CANONICAL_PROVIDER_IDS: [&str; 4] = ["docker", "fly", "e2b", "cloudflare"];
+/// Canonical built-in provider IDs in display order.
+pub const CANONICAL_PROVIDER_IDS: [&str; 10] = [
+    "docker",
+    "fly",
+    "e2b",
+    "cloudflare",
+    "modal",
+    "daytona",
+    "blaxel",
+    "tensorlake",
+    "boat",
+    "namespace",
+];
 
 const CLI_SANDBOX_STATE_FILENAME: &str = "cli_sandboxes.json";
 const DEFAULT_DOCKER_EXEC_TIMEOUT_MS: u64 = 60_000;
@@ -99,6 +116,25 @@ impl From<CliIsolationTier> for IsolationTier {
             CliIsolationTier::Container => Self::Container,
             CliIsolationTier::Gvisor => Self::GVisor,
             CliIsolationTier::MicroVm => Self::MicroVm,
+        }
+    }
+}
+
+/// Guest OS environment selector for `hourglass sandbox create`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CliOsEnvironment {
+    Linux,
+    Macos,
+    IsolateRuntime,
+}
+
+impl From<CliOsEnvironment> for OsEnvironment {
+    fn from(value: CliOsEnvironment) -> Self {
+        match value {
+            CliOsEnvironment::Linux => Self::Linux,
+            CliOsEnvironment::Macos => Self::Macos,
+            CliOsEnvironment::IsolateRuntime => Self::IsolateRuntime,
         }
     }
 }
@@ -192,6 +228,10 @@ pub struct SandboxCreateArgs {
     /// Optional minimum isolation tier required by the Capability Gate.
     #[arg(long, value_enum, value_name = "TIER")]
     pub min_isolation: Option<CliIsolationTier>,
+
+    /// Optional guest OS environment required by the Capability Gate (`linux`, `macos`, `isolate-runtime`).
+    #[arg(long, value_enum, value_name = "OS")]
+    pub os: Option<CliOsEnvironment>,
 }
 
 /// Arguments for `hourglass sandbox exec`.
@@ -489,6 +529,12 @@ pub fn build_providers_report(
     probe_cfg.providers.fly.enabled = true;
     probe_cfg.providers.e2b.enabled = true;
     probe_cfg.providers.cloudflare.enabled = true;
+    probe_cfg.providers.modal.enabled = true;
+    probe_cfg.providers.daytona.enabled = true;
+    probe_cfg.providers.blaxel.enabled = true;
+    probe_cfg.providers.tensorlake.enabled = true;
+    probe_cfg.providers.boat.enabled = true;
+    probe_cfg.providers.namespace.enabled = true;
 
     let probe_creds = match env_overrides {
         Some(map) => EnvConfigCredentialSource::with_env_map(probe_cfg, map)?,
@@ -500,6 +546,12 @@ pub fn build_providers_report(
         FlyProvider::default_capabilities(),
         E2bProvider::default_capabilities(),
         CloudflareProvider::default_capabilities(),
+        ModalProvider::default_capabilities(),
+        DaytonaProvider::default_capabilities(),
+        BlaxelProvider::default_capabilities(),
+        TensorlakeProvider::default_capabilities(),
+        BoatProvider::default_capabilities(),
+        NamespaceProvider::default_capabilities(),
     ];
 
     let ctx = RequestAuthContext::default();
@@ -660,6 +712,7 @@ impl StatelessCliDockerProvider {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn make_receipt(
         &self,
         sandbox_id: Option<String>,
@@ -1372,6 +1425,12 @@ pub fn build_cli_providers(
             "fly" => effective_cfg.providers.fly.enabled = true,
             "e2b" => effective_cfg.providers.e2b.enabled = true,
             "cloudflare" => effective_cfg.providers.cloudflare.enabled = true,
+            "modal" => effective_cfg.providers.modal.enabled = true,
+            "daytona" => effective_cfg.providers.daytona.enabled = true,
+            "blaxel" => effective_cfg.providers.blaxel.enabled = true,
+            "tensorlake" => effective_cfg.providers.tensorlake.enabled = true,
+            "boat" => effective_cfg.providers.boat.enabled = true,
+            "namespace" => effective_cfg.providers.namespace.enabled = true,
             other => {
                 return Err(HourglassError::config(ConfigErrorKind::UnknownProvider {
                     provider_id: other.to_string(),
@@ -1409,6 +1468,46 @@ pub fn build_cli_providers(
             CloudflareProvider::new(Arc::clone(&creds)).with_pricing_catalog(catalog.clone()),
         ));
     }
+    if effective_cfg.providers.modal.enabled {
+        providers.push(Arc::new(
+            ModalProvider::new(Arc::clone(&creds)).with_pricing_catalog(catalog.clone()),
+        ));
+    }
+    if effective_cfg.providers.daytona.enabled {
+        providers.push(Arc::new(DaytonaProvider::with_config(
+            Arc::clone(&creds),
+            effective_cfg.providers.daytona.clone(),
+            Some(catalog.clone()),
+        )));
+    }
+    if effective_cfg.providers.blaxel.enabled {
+        providers.push(Arc::new(BlaxelProvider::with_config(
+            Arc::clone(&creds),
+            effective_cfg.providers.blaxel.clone(),
+            Some(catalog.clone()),
+        )));
+    }
+    if effective_cfg.providers.tensorlake.enabled {
+        providers.push(Arc::new(TensorlakeProvider::with_config(
+            Arc::clone(&creds),
+            effective_cfg.providers.tensorlake.clone(),
+            Some(catalog.clone()),
+        )));
+    }
+    if effective_cfg.providers.boat.enabled {
+        providers.push(Arc::new(BoatProvider::with_config(
+            Arc::clone(&creds),
+            effective_cfg.providers.boat.clone(),
+            Some(catalog.clone()),
+        )));
+    }
+    if effective_cfg.providers.namespace.enabled {
+        providers.push(Arc::new(NamespaceProvider::with_config(
+            Arc::clone(&creds),
+            effective_cfg.providers.namespace.clone(),
+            Some(catalog.clone()),
+        )));
+    }
 
     Ok(providers)
 }
@@ -1443,8 +1542,17 @@ pub async fn run_sandbox_command(
     catalog: &PricingCatalog,
 ) -> Result<String, HourglassError> {
     let explicit_provider = explicit_provider_from_action(&args.action);
-    let explicit_slice: Vec<String> = explicit_provider.into_iter().collect();
     let (sink, state_store) = build_cli_sink_and_state_store(config, args.ledger.as_deref())?;
+    let mut explicit_slice: Vec<String> = explicit_provider.into_iter().collect();
+    if let (Some(store), Some(target_id)) =
+        (&state_store, target_sandbox_id_from_action(&args.action))
+    {
+        if let Some(persisted) = store.get(target_id) {
+            if !explicit_slice.contains(&persisted.provider_id) {
+                explicit_slice.push(persisted.provider_id);
+            }
+        }
+    }
     let providers = build_cli_providers(config, catalog, &explicit_slice, state_store.clone())?;
 
     let router = SandboxRouter::builder()
@@ -1501,6 +1609,7 @@ pub async fn run_sandbox_with_router(
                 req.drain_grace_secs = Some(grace);
             }
             req.capabilities.min_isolation_tier = create_args.min_isolation.map(Into::into);
+            req.capabilities.os_environment = create_args.os.map(Into::into);
 
             let strategy_override = create_args
                 .provider
@@ -1519,12 +1628,17 @@ pub async fn run_sandbox_with_router(
             };
 
             if let Some(store) = state_store {
+                let provisioned_resources = ResourceSpec {
+                    vcpu: envelope.receipt.resources.vcpu,
+                    memory_mb: envelope.receipt.resources.memory_mb,
+                    disk_mb: req.resources.disk_mb,
+                };
                 let _ = store.upsert(PersistedSandboxRecord {
                     sandbox_id: envelope.data.sandbox_id.clone(),
                     provider_id: envelope.data.provider_id.clone(),
                     provider_instance_id: envelope.data.provider_instance_id.clone(),
                     mode: envelope.data.mode,
-                    resources: req.resources,
+                    resources: provisioned_resources,
                     drain_grace_secs: req.drain_grace_secs,
                 });
             }
@@ -1701,6 +1815,18 @@ fn explicit_provider_from_action(action: &SandboxSubcommand) -> Option<String> {
         .map(str::to_string)
 }
 
+fn target_sandbox_id_from_action(action: &SandboxSubcommand) -> Option<&str> {
+    match action {
+        SandboxSubcommand::Create(_) => None,
+        SandboxSubcommand::Exec(a) => Some(a.sandbox_id.as_str()),
+        SandboxSubcommand::WriteFile(a) => Some(a.sandbox_id.as_str()),
+        SandboxSubcommand::ReadFile(a) => Some(a.sandbox_id.as_str()),
+        SandboxSubcommand::Status(a)
+        | SandboxSubcommand::Drain(a)
+        | SandboxSubcommand::Destroy(a) => Some(a.sandbox_id.as_str()),
+    }
+}
+
 fn resolve_target_provider(
     router: &SandboxRouter,
     sandbox_id: &str,
@@ -1730,5 +1856,523 @@ pub fn combine_ledger_with_configured_sink(
     match sink_from_config(&config.telemetry) {
         Ok(external) => Arc::new(MultiReceiptSink::new(vec![ledger_sink, external])),
         Err(_) => ledger_sink,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tempfile::TempDir;
+    use wiremock::matchers::{bearer_token, method, path};
+    use wiremock::{Mock, MockServer, Request as WireRequest, Respond, ResponseTemplate};
+
+    const CREATE_INSTANCE_PATH: &str =
+        "/namespace.cloud.compute.v1beta.ComputeService/CreateInstance";
+    const DESCRIBE_INSTANCE_PATH: &str =
+        "/namespace.cloud.compute.v1beta.ComputeService/DescribeInstance";
+    const DESTROY_INSTANCE_PATH: &str =
+        "/namespace.cloud.compute.v1beta.ComputeService/DestroyInstance";
+    const RUN_COMMAND_PATH: &str =
+        "/namespace.cloud.compute.v1beta.CommandService/RunCommandSync";
+
+    #[tokio::test]
+    async fn namespace_cli_invocations_recover_distinct_command_endpoint_across_fresh_routers() {
+        const NS_TOKEN: &str = "ns_cli_cross_process_token_77";
+
+        let control_server = MockServer::start().await;
+        let command_server = MockServer::start().await;
+        let cmd_endpoint = command_server.uri();
+
+        let destroyed = Arc::new(AtomicBool::new(false));
+        let fail_describe = Arc::new(AtomicBool::new(false));
+        let fs_map: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::new()));
+
+        Mock::given(method("POST"))
+            .and(path(CREATE_INSTANCE_PATH))
+            .and(bearer_token(NS_TOKEN))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "metadata": {
+                    "instanceId": "nsc_cli_cross_01",
+                    "status": "READY",
+                    "shape": { "virtualCpu": 6, "memoryMegabytes": 14_336 }
+                },
+                "extendedMetadata": {
+                    "commandServiceEndpoint": cmd_endpoint
+                }
+            })))
+            .expect(1)
+            .mount(&control_server)
+            .await;
+
+        struct ControlDescribe {
+            cmd_endpoint: String,
+            destroyed: Arc<AtomicBool>,
+            fail_describe: Arc<AtomicBool>,
+        }
+        impl Respond for ControlDescribe {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                if self.fail_describe.load(Ordering::SeqCst) {
+                    return ResponseTemplate::new(500).set_body_string("describe unavailable");
+                }
+                let status = if self.destroyed.load(Ordering::SeqCst) {
+                    "DESTROYED"
+                } else {
+                    "READY"
+                };
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "metadata": {
+                        "instanceId": "nsc_cli_cross_01",
+                        "status": status,
+                        "shape": { "virtualCpu": 6, "memoryMegabytes": 14_336 }
+                    },
+                    "extendedMetadata": {
+                        "commandServiceEndpoint": self.cmd_endpoint
+                    }
+                }))
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path(DESCRIBE_INSTANCE_PATH))
+            .and(bearer_token(NS_TOKEN))
+            .respond_with(ControlDescribe {
+                cmd_endpoint: command_server.uri(),
+                destroyed: Arc::clone(&destroyed),
+                fail_describe: Arc::clone(&fail_describe),
+            })
+            .mount(&control_server)
+            .await;
+
+        let destroyed_on_delete = Arc::clone(&destroyed);
+        Mock::given(method("POST"))
+            .and(path(DESTROY_INSTANCE_PATH))
+            .and(bearer_token(NS_TOKEN))
+            .respond_with(move |_req: &WireRequest| {
+                destroyed_on_delete.store(true, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({}))
+            })
+            .mount(&control_server)
+            .await;
+
+        struct DedicatedCommandServer(Arc<Mutex<BTreeMap<String, Vec<u8>>>>);
+        impl Respond for DedicatedCommandServer {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let cmd = v["command"]["command"][2].as_str().unwrap_or("");
+                if cmd.contains("printf '%s' ") && cmd.contains("base64") {
+                    let b64_part = cmd
+                        .split("printf '%s' ")
+                        .nth(1)
+                        .unwrap()
+                        .split(" |")
+                        .next()
+                        .unwrap()
+                        .trim_matches('\'');
+                    let dest = cmd.rsplit(" > ").next().unwrap().trim_matches('\'');
+                    let bytes = BASE64_STANDARD.decode(b64_part.as_bytes()).unwrap();
+                    self.0.lock().unwrap().insert(dest.to_string(), bytes);
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({ "exitStatus": { "code": 0 }, "stdout": "" }))
+                } else {
+                    let bytes = self
+                        .0
+                        .lock()
+                        .unwrap()
+                        .get("/private/tmp/hourglass-workspace/input.txt")
+                        .cloned()
+                        .unwrap_or_default();
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "exitStatus": { "code": 0 },
+                        "stdout": BASE64_STANDARD.encode(&bytes)
+                    }))
+                }
+            }
+        }
+
+        // Only `command_server` mounts RUN_COMMAND_PATH; falling back to `control_server` would 404!
+        Mock::given(method("POST"))
+            .and(path(RUN_COMMAND_PATH))
+            .and(bearer_token(NS_TOKEN))
+            .respond_with(DedicatedCommandServer(Arc::clone(&fs_map)))
+            .expect(2)
+            .mount(&command_server)
+            .await;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let ledger_path = tmp.path().join("cli.db");
+        let state_store = CliSandboxStateStore::from_ledger_path(&ledger_path).unwrap();
+        let catalog = PricingCatalog::builtin().unwrap();
+
+        let build_fresh_cli_router = || {
+            let mut cfg = HourglassConfig::default();
+            cfg.providers.namespace.enabled = true;
+            cfg.providers.namespace.api_base_url = Some(control_server.uri());
+            let env_map = BTreeMap::from([(
+                "NAMESPACE_API_TOKEN".to_string(),
+                NS_TOKEN.to_string(),
+            )]);
+            let creds: Arc<dyn CredentialSource> =
+                Arc::new(EnvConfigCredentialSource::with_env_map(cfg.clone(), env_map).unwrap());
+            let ns_provider: Arc<dyn SandboxProvider> = Arc::new(NamespaceProvider::with_config(
+                creds,
+                cfg.providers.namespace,
+                Some(catalog.clone()),
+            ));
+            let sink: Arc<dyn ReceiptSink> = Arc::new(LocalLedgerSink::open(&ledger_path).unwrap());
+            SandboxRouter::builder()
+                .provider(ns_provider)
+                .receipt_sink(sink)
+                .pricing_catalog(catalog.clone())
+                .build()
+        };
+
+        // CLI Process #1: `hourglass sandbox create --provider namespace`
+        let create_out = run_sandbox_with_router(
+            &SandboxCommandArgs {
+                format: EnvelopeOutputFormat::Json,
+                ledger: None,
+                action: SandboxSubcommand::Create(SandboxCreateArgs {
+                    provider: Some("namespace".to_string()),
+                    mode: CliWorkloadMode::Command,
+                    image: "macos-sequoia-xcode:latest".to_string(),
+                    entrypoint: Vec::new(),
+                    env_vars: Vec::new(),
+                    egress: CliEgressMode::None,
+                    egress_allowlist: Vec::new(),
+                    vcpu: 1.0,
+                    memory_mb: 512,
+                    ttl_secs: 300,
+                    drain_grace_secs: None,
+                    min_isolation: None,
+                    os: Some(CliOsEnvironment::Macos),
+                }),
+            },
+            &build_fresh_cli_router(),
+            Some(&state_store),
+        )
+        .await
+        .expect("CLI process #1 create");
+
+        let created_env: OutcomeEnvelope<SandboxHandle> =
+            serde_json::from_str(&create_out).unwrap();
+        let sandbox_id = created_env.data.sandbox_id;
+        assert_eq!(sandbox_id, "nsc_cli_cross_01");
+        let persisted = state_store.get(&sandbox_id).expect("persisted record");
+        assert_eq!(persisted.resources.vcpu, 6.0);
+        assert_eq!(persisted.resources.memory_mb, 14_336);
+
+        // CLI Process #2 (fresh NamespaceProvider + Router, no `--provider` flag): `write-file`
+        let write_out = run_sandbox_with_router(
+            &SandboxCommandArgs {
+                format: EnvelopeOutputFormat::Json,
+                ledger: None,
+                action: SandboxSubcommand::WriteFile(SandboxWriteFileArgs {
+                    sandbox_id: sandbox_id.clone(),
+                    provider: None,
+                    path: "/workspace/input.txt".to_string(),
+                    contents: Some("separate-cli-process-ok".to_string()),
+                    input: None,
+                }),
+            },
+            &build_fresh_cli_router(),
+            Some(&state_store),
+        )
+        .await
+        .expect("CLI process #2 write-file via recovered command_server");
+        let write_env: OutcomeEnvelope<CliFileWriteAck> = serde_json::from_str(&write_out).unwrap();
+        assert_eq!(write_env.receipt.resources.vcpu, 6.0);
+
+        // CLI Process #3 (another fresh NamespaceProvider + Router): `exec` in `/workspace`
+        let exec_out = run_sandbox_with_router(
+            &SandboxCommandArgs {
+                format: EnvelopeOutputFormat::Json,
+                ledger: None,
+                action: SandboxSubcommand::Exec(SandboxExecArgs {
+                    sandbox_id: sandbox_id.clone(),
+                    provider: None,
+                    cwd: Some("/workspace".to_string()),
+                    env_vars: Vec::new(),
+                    timeout_ms: None,
+                    argv: vec!["cat".to_string(), "input.txt".to_string()],
+                }),
+            },
+            &build_fresh_cli_router(),
+            Some(&state_store),
+        )
+        .await
+        .expect("CLI process #3 exec via recovered command_server");
+        let exec_env: OutcomeEnvelope<CliExecOutputData> = serde_json::from_str(&exec_out).unwrap();
+        assert_eq!(exec_env.data.stdout_utf8, "separate-cli-process-ok");
+        assert_eq!(exec_env.receipt.resources.vcpu, 6.0);
+        assert_eq!(exec_env.receipt.resources.memory_mb, 14_336);
+
+        // CLI Process #4: failed terminal confirmation on `destroy` preserves `cli_sandboxes.json` for retry.
+        fail_describe.store(true, Ordering::SeqCst);
+        let destroy_err = run_sandbox_with_router(
+            &SandboxCommandArgs {
+                format: EnvelopeOutputFormat::Json,
+                ledger: None,
+                action: SandboxSubcommand::Destroy(SandboxTargetArgs {
+                    sandbox_id: sandbox_id.clone(),
+                    provider: None,
+                }),
+            },
+            &build_fresh_cli_router(),
+            Some(&state_store),
+        )
+        .await
+        .expect_err("destroy must fail when DescribeInstance returns 500");
+        assert_eq!(destroy_err.failure_code(), FailureCode::Provider5xx);
+        assert!(
+            state_store.get(&sandbox_id).is_some(),
+            "persisted CLI record must be preserved when destroy confirmation fails"
+        );
+
+        // CLI Process #5: retry `destroy` succeeds once DescribeInstance confirms DESTROYED.
+        fail_describe.store(false, Ordering::SeqCst);
+        let destroy_out = run_sandbox_with_router(
+            &SandboxCommandArgs {
+                format: EnvelopeOutputFormat::Json,
+                ledger: None,
+                action: SandboxSubcommand::Destroy(SandboxTargetArgs {
+                    sandbox_id: sandbox_id.clone(),
+                    provider: None,
+                }),
+            },
+            &build_fresh_cli_router(),
+            Some(&state_store),
+        )
+        .await
+        .expect("CLI process #5 destroy retry");
+        let destroy_env: OutcomeEnvelope<CliDestroyAck> =
+            serde_json::from_str(&destroy_out).unwrap();
+        assert!(destroy_env.data.destroyed);
+        assert!(state_store.get(&sandbox_id).is_none());
+    }
+
+    #[tokio::test]
+    async fn namespace_cli_subprocesses_recover_distinct_command_endpoint_across_os_processes() {
+        const NS_SUBPROC_TOKEN: &str = "ns_real_os_subprocess_token_88";
+        const MARKER_BEGIN: &str = "HG_SUBPROC_JSON_BEGIN";
+        const MARKER_END: &str = "HG_SUBPROC_JSON_END";
+
+        // Child OS process entrypoint re-entering `load_runtime_config` + `run_sandbox_command`
+        // with zero shared in-memory state from the parent process.
+        if let Ok(op) = std::env::var("HG_TEST_SUBPROC_OP") {
+            let cfg_path = std::env::var("HG_TEST_CONFIG_PATH").expect("HG_TEST_CONFIG_PATH");
+            let ledger_path = std::env::var("HG_TEST_LEDGER_PATH").expect("HG_TEST_LEDGER_PATH");
+            let cfg = load_runtime_config(Some(Path::new(&cfg_path))).expect("load temp config");
+            assert!(
+                !cfg.providers.namespace.enabled,
+                "namespace must be disabled in hourglass.toml to verify state_store auto-enable"
+            );
+            let catalog = PricingCatalog::builtin().expect("builtin catalog");
+
+            let action = match op.as_str() {
+                "create" => SandboxSubcommand::Create(SandboxCreateArgs {
+                    provider: Some("namespace".to_string()),
+                    mode: CliWorkloadMode::Command,
+                    image: "macos-sequoia-xcode:latest".to_string(),
+                    entrypoint: Vec::new(),
+                    env_vars: Vec::new(),
+                    egress: CliEgressMode::None,
+                    egress_allowlist: Vec::new(),
+                    vcpu: 1.0,
+                    memory_mb: 512,
+                    ttl_secs: 300,
+                    drain_grace_secs: None,
+                    min_isolation: None,
+                    os: Some(CliOsEnvironment::Macos),
+                }),
+                "exec" => {
+                    let sbx_id =
+                        std::env::var("HG_TEST_SANDBOX_ID").expect("HG_TEST_SANDBOX_ID for exec");
+                    SandboxSubcommand::Exec(SandboxExecArgs {
+                        sandbox_id: sbx_id,
+                        provider: None, // Omitted! Must resolve from cli_sandboxes.json across OS processes.
+                        cwd: Some("/workspace".to_string()),
+                        env_vars: Vec::new(),
+                        timeout_ms: None,
+                        argv: vec!["echo".to_string(), "os-subprocess-ok".to_string()],
+                    })
+                }
+                "destroy" => {
+                    let sbx_id = std::env::var("HG_TEST_SANDBOX_ID")
+                        .expect("HG_TEST_SANDBOX_ID for destroy");
+                    SandboxSubcommand::Destroy(SandboxTargetArgs {
+                        sandbox_id: sbx_id,
+                        provider: None, // Omitted! Must resolve from cli_sandboxes.json across OS processes.
+                    })
+                }
+                other => panic!("unexpected HG_TEST_SUBPROC_OP `{other}`"),
+            };
+
+            let out = run_sandbox_command(
+                &SandboxCommandArgs {
+                    format: EnvelopeOutputFormat::Json,
+                    ledger: Some(ledger_path),
+                    action,
+                },
+                &cfg,
+                &catalog,
+            )
+            .await
+            .expect("child process run_sandbox_command");
+            println!("{MARKER_BEGIN}\n{out}\n{MARKER_END}");
+            return;
+        }
+
+        let control_server = MockServer::start().await;
+        let command_server = MockServer::start().await;
+        let destroyed = Arc::new(AtomicBool::new(false));
+
+        let cmd_uri_create = command_server.uri();
+        Mock::given(method("POST"))
+            .and(path(CREATE_INSTANCE_PATH))
+            .and(bearer_token(NS_SUBPROC_TOKEN))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "metadata": {
+                    "instanceId": "nsc_os_subproc_01",
+                    "status": "READY",
+                    "shape": { "virtualCpu": 6, "memoryMegabytes": 14_336 }
+                },
+                "extendedMetadata": {
+                    "commandServiceEndpoint": cmd_uri_create
+                }
+            })))
+            .expect(1)
+            .mount(&control_server)
+            .await;
+
+        struct SubprocDescribe {
+            cmd_endpoint: String,
+            destroyed: Arc<AtomicBool>,
+        }
+        impl Respond for SubprocDescribe {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                let status = if self.destroyed.load(Ordering::SeqCst) {
+                    "DESTROYED"
+                } else {
+                    "READY"
+                };
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "metadata": {
+                        "instanceId": "nsc_os_subproc_01",
+                        "status": status,
+                        "shape": { "virtualCpu": 6, "memoryMegabytes": 14_336 }
+                    },
+                    "extendedMetadata": {
+                        "commandServiceEndpoint": self.cmd_endpoint
+                    }
+                }))
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path(DESCRIBE_INSTANCE_PATH))
+            .and(bearer_token(NS_SUBPROC_TOKEN))
+            .respond_with(SubprocDescribe {
+                cmd_endpoint: command_server.uri(),
+                destroyed: Arc::clone(&destroyed),
+            })
+            .mount(&control_server)
+            .await;
+
+        let destroyed_flag = Arc::clone(&destroyed);
+        Mock::given(method("POST"))
+            .and(path(DESTROY_INSTANCE_PATH))
+            .and(bearer_token(NS_SUBPROC_TOKEN))
+            .respond_with(move |_req: &WireRequest| {
+                destroyed_flag.store(true, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({}))
+            })
+            .expect(1)
+            .mount(&control_server)
+            .await;
+
+        // Only `command_server` mounts RUN_COMMAND_PATH; hitting `control_server` would 404.
+        Mock::given(method("POST"))
+            .and(path(RUN_COMMAND_PATH))
+            .and(bearer_token(NS_SUBPROC_TOKEN))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "exitStatus": { "code": 0 },
+                "stdout": BASE64_STANDARD.encode(b"os-subprocess-ok")
+            })))
+            .expect(1)
+            .mount(&command_server)
+            .await;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg_path = tmp.path().join("hourglass.toml");
+        let ledger_path = tmp.path().join("receipts.db");
+        let toml_text = format!(
+            "[providers.docker]\nenabled = true\n\n[providers.namespace]\nenabled = false\napi_base_url = \"{}\"\n",
+            control_server.uri()
+        );
+        fs::write(&cfg_path, toml_text).expect("write temp hourglass.toml");
+
+        let exe = std::env::current_exe().expect("current test executable");
+        let run_child = |op: &str, sandbox_id: Option<&str>| {
+            let exe = exe.clone();
+            let cfg_str = cfg_path.to_str().unwrap().to_string();
+            let ledger_str = ledger_path.to_str().unwrap().to_string();
+            let op_owned = op.to_string();
+            let sbx_owned = sandbox_id.map(str::to_string);
+            async move {
+                let mut cmd = tokio::process::Command::new(exe);
+                cmd.arg("--exact")
+                    .arg("commands::tests::namespace_cli_subprocesses_recover_distinct_command_endpoint_across_os_processes")
+                    .arg("--nocapture")
+                    .env("NAMESPACE_API_TOKEN", NS_SUBPROC_TOKEN)
+                    .env("HG_TEST_SUBPROC_OP", &op_owned)
+                    .env("HG_TEST_CONFIG_PATH", &cfg_str)
+                    .env("HG_TEST_LEDGER_PATH", &ledger_str);
+                if let Some(id) = &sbx_owned {
+                    cmd.env("HG_TEST_SANDBOX_ID", id);
+                }
+                let output = cmd.output().await.expect("spawn child test process");
+                let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+                let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+                assert!(
+                    output.status.success(),
+                    "child `{op_owned}` failed (status={:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                    output.status
+                );
+                stdout
+                    .split_once(MARKER_BEGIN)
+                    .and_then(|(_, rest)| rest.split_once(MARKER_END))
+                    .map(|(json_body, _)| json_body.trim().to_string())
+                    .unwrap_or_else(|| panic!("missing JSON markers in child `{op_owned}` stdout:\n{stdout}"))
+            }
+        };
+
+        // OS Process #1: `create --provider namespace`
+        let create_json = run_child("create", None).await;
+        let created_env: OutcomeEnvelope<SandboxHandle> =
+            serde_json::from_str(&create_json).expect("parse child #1 create JSON");
+        let sandbox_id = created_env.data.sandbox_id;
+        assert_eq!(sandbox_id, "nsc_os_subproc_01");
+        assert_eq!(created_env.receipt.resources.vcpu, 6.0);
+        assert_eq!(created_env.receipt.resources.memory_mb, 14_336);
+
+        // OS Process #2: `exec <id>` WITHOUT `--provider` (while `namespace.enabled = false` in hourglass.toml!)
+        let exec_json = run_child("exec", Some(&sandbox_id)).await;
+        let exec_env: OutcomeEnvelope<CliExecOutputData> =
+            serde_json::from_str(&exec_json).expect("parse child #2 exec JSON");
+        assert_eq!(exec_env.data.exit_code, 0);
+        assert_eq!(exec_env.data.stdout_utf8, "os-subprocess-ok");
+        assert_eq!(exec_env.receipt.resources.vcpu, 6.0);
+        assert_eq!(exec_env.receipt.resources.memory_mb, 14_336);
+
+        // OS Process #3: `destroy <id>` WITHOUT `--provider`
+        let destroy_json = run_child("destroy", Some(&sandbox_id)).await;
+        let destroy_env: OutcomeEnvelope<CliDestroyAck> =
+            serde_json::from_str(&destroy_json).expect("parse child #3 destroy JSON");
+        assert!(destroy_env.data.destroyed);
+
+        let store = CliSandboxStateStore::from_ledger_path(&ledger_path).unwrap();
+        assert!(store.get(&sandbox_id).is_none());
     }
 }

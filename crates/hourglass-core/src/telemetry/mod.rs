@@ -192,6 +192,7 @@ mod tests {
         ReceiptTimings, ResourceSpec, SandboxOperation, WorkloadMode,
     };
 
+    #[allow(clippy::too_many_arguments)]
     fn sample_receipt(
         provider: &str,
         mode: WorkloadMode,
@@ -231,7 +232,7 @@ mod tests {
     #[test]
     fn catalog_cost_calculator_covers_local_uptime_and_active_cpu_against_providers_toml() {
         let catalog = PricingCatalog::builtin().expect("load root providers.toml");
-        assert_eq!(catalog.pricing_catalog_version, "2026.11.1");
+        assert_eq!(catalog.pricing_catalog_version, "2026.11.2");
 
         // 1. BillingModel::Local (Docker) -> strictly $0.0 regardless of vCPU / RAM / duration.
         let docker_res =
@@ -281,7 +282,7 @@ mod tests {
         // Expected: 20 vcpu_s * 0.00000075 (0.000015) + 20 mem_gb_s * 0.00000193 (0.0000386) + 100 disk_gb_s * 0.00000006 (0.000006)
         // = 0.00005960 USD
         assert_eq!(stamped_fly.cost.billing_model, BillingModel::Uptime);
-        assert_eq!(stamped_fly.cost.pricing_catalog_version, "2026.11.1");
+        assert_eq!(stamped_fly.cost.pricing_catalog_version, "2026.11.2");
         assert_approx_eq(stamped_fly.cost.catalog_estimated_cost_usd, 0.00005960, 1e-12);
         // Must NEVER overwrite provider_reported_cost_usd!
         assert_eq!(stamped_fly.cost.provider_reported_cost_usd, Some(0.00006000));

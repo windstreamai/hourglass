@@ -527,6 +527,7 @@
       "OsEnvironment": {
         "enum": [
           "linux",
+          "macos",
           "isolate_runtime"
         ],
         "type": "string"
@@ -1175,13 +1176,13 @@
     }
   },
   "info": {
-    "description": "Capability-gated HTTP/SSE gateway for AI agent sandboxes across Docker, Fly Machines, E2B, and Cloudflare Containers with scrubbed cost, latency, and reliability receipts.",
+    "description": "Capability-gated HTTP/SSE gateway for AI agent sandboxes across Docker, Fly Machines, E2B, Cloudflare Containers, Modal, Daytona, Blaxel, Tensorlake, Boat.dev, and Namespace Cloud (macOS) with scrubbed cost, latency, and reliability receipts.",
     "license": {
       "identifier": "Apache-2.0",
       "name": "Apache-2.0"
     },
     "title": "Hourglass Sandbox Router API",
-    "version": "0.1.0"
+    "version": "0.2.0"
   },
   "openapi": "3.1.0",
   "paths": {

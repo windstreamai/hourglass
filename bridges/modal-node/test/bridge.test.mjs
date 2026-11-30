@@ -1,0 +1,270 @@
+import assert from "node:assert/strict";
+import { Readable } from "node:stream";
+import test from "node:test";
+import {
+  createModalBridgeDriver,
+  createModalBridgeHttpServer,
+  createModalBridgeRequestListener,
+} from "../src/modal-driver.mjs";
+
+const TEST_BRIDGE_KEY = "hg_modal_bridge_key_test_12345";
+const CANARY_MODAL_SECRET = "as-modal-secret-canary-99999";
+
+function createFakeModalClient({ pollSequence = [null, 137], throwOnCreate = false } = {}) {
+  const files = new Map();
+  let pollIdx = 0;
+
+  return {
+    apps: {
+      async fromName(name) {
+        return { appId: `ap_${name}` };
+      },
+    },
+    images: {
+      fromRegistry(tag) {
+        return { tag };
+      },
+    },
+    sandboxes: {
+      async create(_app, _img, opts) {
+        if (throwOnCreate) {
+          throw new Error(`Modal gRPC failure token=${CANARY_MODAL_SECRET}`);
+        }
+        assert.equal(opts.env?.[CANARY_MODAL_SECRET], undefined);
+        return {
+          sandboxId: "sb-modal-gvisor-01",
+          async exec(argv) {
+            const joined = argv.join(" ");
+            if (joined.includes("base64 -d >")) {
+              const b64 = joined.split("printf '%s' ")[1].split(" |")[0].replaceAll("'", "");
+              const target = joined.split("> ")[1].trim().replaceAll("'", "");
+              files.set(target, Buffer.from(b64, "base64"));
+              return {
+                stdout: { async readText() { return ""; } },
+                stderr: { async readText() { return ""; } },
+                async wait() { return 0; },
+              };
+            }
+            if (joined.includes("test -f ")) {
+              const target = joined.split("test -f ")[1].split(" &&")[0].trim().replaceAll("'", "");
+              const buf = files.get(target);
+              return {
+                stdout: { async readText() { return buf ? buf.toString("base64") : ""; } },
+                stderr: { async readText() { return ""; } },
+                async wait() { return buf ? 0 : 1; },
+              };
+            }
+            return {
+              stdout: { async readText() { return "Linux 4.19.0-gvisor x86_64\n"; } },
+              stderr: { async readText() { return ""; } },
+              async wait() { return 0; },
+            };
+          },
+          async terminate() {},
+          async poll() {
+            const val = pollSequence[Math.min(pollIdx, pollSequence.length - 1)];
+            pollIdx += 1;
+            return val;
+          },
+          detach() {},
+        };
+      },
+    },
+  };
+}
+
+function makeBridgeClient(driverOpts) {
+  const modalClient = createFakeModalClient(driverOpts);
+  const driver = createModalBridgeDriver({
+    modalClient,
+    teardownPollAttempts: 4,
+    teardownPollIntervalMs: 5,
+  });
+  // Verify http.Server factory also constructs cleanly.
+  const server = createModalBridgeHttpServer({ driver, apiKey: TEST_BRIDGE_KEY });
+  assert.ok(server);
+  const listener = createModalBridgeRequestListener({ driver, apiKey: TEST_BRIDGE_KEY });
+
+  return async function callBridge(path, { method = "GET", headers = {}, body } = {}) {
+    const rawChunks =
+      body === undefined
+        ? []
+        : [Buffer.isBuffer(body) || body instanceof Uint8Array ? Buffer.from(body) : Buffer.from(String(body), "utf8")];
+    const req = Readable.from(rawChunks);
+    req.method = method;
+    req.url = path;
+    req.headers = Object.fromEntries(
+      Object.entries(headers).map(([k, v]) => [k.toLowerCase(), String(v)]),
+    );
+
+    let status = 200;
+    let resHeaders = {};
+    const outChunks = [];
+    const res = {
+      writeHead(code, hdrs = {}) {
+        status = code;
+        resHeaders = { ...hdrs };
+      },
+      write(chunk) {
+        outChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8"));
+      },
+      end(chunk) {
+        if (chunk !== undefined) {
+          outChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8"));
+        }
+      },
+    };
+
+    await listener(req, res);
+    const buf = Buffer.concat(outChunks);
+    return {
+      status,
+      headers: resHeaders,
+      async json() {
+        return JSON.parse(buf.toString("utf8"));
+      },
+      async text() {
+        return buf.toString("utf8");
+      },
+      async bytes() {
+        return new Uint8Array(buf);
+      },
+    };
+  };
+}
+
+test("sandbox creation converts requested vCPUs to Modal physical cores", async (t) => {
+  const modalClient = createFakeModalClient();
+  const create = t.mock.method(modalClient.sandboxes, "create");
+  const driver = createModalBridgeDriver({ modalClient });
+
+  for (const [request, expectedCores] of [
+    [{}, 0.5],
+    [{ vcpu: 1 }, 0.5],
+    [{ vcpu: 0.5 }, 0.25],
+    [{ mode: "worker", vcpu: 4 }, 2],
+    [{ vcpu: 0 }, 0.5],
+  ]) {
+    await driver.createSandbox(request);
+    const options = create.mock.calls.at(-1).arguments[2];
+    assert.equal(options.cpu, expectedCores, JSON.stringify(request));
+  }
+});
+
+test("Modal bridge enforces Bearer auth, /workspace confinement, SSE exec, and async gVisor null->137 teardown convergence", async () => {
+  const callBridge = makeBridgeClient({ pollSequence: [null, null, 137] });
+
+  const health = await callBridge("/health");
+  assert.equal(health.status, 200);
+
+  const unauth = await callBridge("/v1/sandbox", { method: "POST", body: "{}" });
+  assert.equal(unauth.status, 401);
+
+  const headers = {
+    authorization: `Bearer ${TEST_BRIDGE_KEY}`,
+    "content-type": "application/json",
+  };
+
+  const createdResp = await callBridge("/v1/sandbox", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      mode: "command",
+      image: "alpine:3.20",
+      env: { WORKLOAD_VAR: "ok" },
+      enable_internet: false,
+    }),
+  });
+  assert.equal(createdResp.status, 201);
+  const created = await createdResp.json();
+  assert.equal(created.id, "sb-modal-gvisor-01");
+
+  // Reject path traversal outside /workspace (both raw `..` and encoded `%2e%2e`)
+  for (const badPath of [
+    `/v1/sandbox/${created.id}/file/../etc/passwd`,
+    `/v1/sandbox/${created.id}/file/%2e%2e/etc/passwd`,
+  ]) {
+    const traversal = await callBridge(badPath, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${TEST_BRIDGE_KEY}` },
+      body: "bad",
+    });
+    assert.equal(traversal.status, 400);
+  }
+
+  // Binary file round-trip
+  const binaryPayload = Uint8Array.from([0, 255, 104, 103]);
+  const putResp = await callBridge(`/v1/sandbox/${created.id}/file/sub/data.bin`, {
+    method: "PUT",
+    headers: { authorization: `Bearer ${TEST_BRIDGE_KEY}` },
+    body: binaryPayload,
+  });
+  assert.equal(putResp.status, 200);
+
+  const getResp = await callBridge(`/v1/sandbox/${created.id}/file/sub/data.bin`, {
+    headers: { authorization: `Bearer ${TEST_BRIDGE_KEY}` },
+  });
+  assert.equal(getResp.status, 200);
+  assert.deepEqual(await getResp.bytes(), binaryPayload);
+
+  // JSON exec + SSE exec
+  const execResp = await callBridge(`/v1/sandbox/${created.id}/exec`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ argv: ["uname", "-srm"] }),
+  });
+  assert.equal(execResp.status, 200);
+  const execJson = await execResp.json();
+  assert.equal(
+    Buffer.from(execJson.stdout_b64, "base64").toString("utf8"),
+    "Linux 4.19.0-gvisor x86_64\n",
+  );
+
+  const sseResp = await callBridge(`/v1/sandbox/${created.id}/exec`, {
+    method: "POST",
+    headers: { ...headers, accept: "text/event-stream" },
+    body: JSON.stringify({ argv: ["uname", "-srm"] }),
+  });
+  assert.equal(sseResp.status, 200);
+  const sseText = await sseResp.text();
+  assert.match(sseText, /event: stdout/);
+  assert.match(sseText, /event: exit/);
+
+  // Teardown converges across `null -> null -> 137`
+  const delResp = await callBridge(`/v1/sandbox/${created.id}`, {
+    method: "DELETE",
+    headers: { authorization: `Bearer ${TEST_BRIDGE_KEY}` },
+  });
+  assert.equal(delResp.status, 200);
+});
+
+test("Modal bridge fails closed when poll() never converges and scrubs upstream gRPC secrets", async () => {
+  const callNonConverging = makeBridgeClient({ pollSequence: [null, null, null, null] });
+  const headers = {
+    authorization: `Bearer ${TEST_BRIDGE_KEY}`,
+    "content-type": "application/json",
+  };
+  const createdResp = await callNonConverging("/v1/sandbox", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ mode: "command", image: "alpine:3.20" }),
+  });
+  const { id } = await createdResp.json();
+
+  const delResp = await callNonConverging(`/v1/sandbox/${id}`, {
+    method: "DELETE",
+    headers,
+  });
+  assert.equal(delResp.status, 502);
+  assert.match(await delResp.text(), /teardown_unconfirmed/);
+
+  const callThrowing = makeBridgeClient({ throwOnCreate: true });
+  const resp = await callThrowing("/v1/sandbox", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ mode: "command", image: "alpine:3.20" }),
+  });
+  assert.equal(resp.status, 502);
+  const raw = await resp.text();
+  assert.ok(!raw.includes(CANARY_MODAL_SECRET), "canary secret must never leak");
+});

@@ -544,7 +544,7 @@ impl SandboxProvider for FakeSandboxProvider {
             provider_id: self.capabilities.provider_id.clone(),
             mode: req.mode,
             state: SandboxState::Running,
-            provider_instance_id: Some(format!("fake-{}", &sandbox_id)),
+            provider_instance_id: Some(format!("fake-{sandbox_id}")),
         };
         let receipt = self.make_receipt(
             Some(sandbox_id),

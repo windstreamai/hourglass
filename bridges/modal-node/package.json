@@ -1,0 +1,18 @@
+{
+  "name": "@hourglass/modal-sandbox-bridge",
+  "version": "0.2.0",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "description": "Companion Node.js HTTP/SSE bridge wrapping Modal Sandboxes HTTP/2 gRPC SDK for Hourglass",
+  "scripts": {
+    "start": "node src/server.mjs",
+    "test": "node --test test/bridge.test.mjs"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "dependencies": {
+    "modal": "^0.11.2"
+  }
+}

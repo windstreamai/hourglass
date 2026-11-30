@@ -187,7 +187,7 @@ impl RoutingStrategy for FallbackChainStrategy {
 
 enum WeightedSampler {
     ThreadRandom,
-    SeededRng(Mutex<StdRng>),
+    SeededRng(Box<Mutex<StdRng>>),
     RoundRobin(AtomicU64),
 }
 
@@ -255,7 +255,7 @@ impl WeightedSplitStrategy {
         validate_weights(&weights)?;
         Ok(Self {
             weights,
-            sampler: WeightedSampler::SeededRng(Mutex::new(StdRng::seed_from_u64(seed))),
+            sampler: WeightedSampler::SeededRng(Box::new(Mutex::new(StdRng::seed_from_u64(seed)))),
         })
     }
 
