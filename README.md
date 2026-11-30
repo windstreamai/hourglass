@@ -7,11 +7,11 @@
 [![CI](https://github.com/windstreamai/hourglass/actions/workflows/ci.yml/badge.svg)](https://github.com/windstreamai/hourglass/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
 
-On one Mac, **starting a Docker sandbox took 3.4× as long as running `echo ok` inside it**. Across 30 trials, the medians were 116 ms to start and 34 ms to execute.
-
-Hourglass is an open-source sandbox router for software factories and AI agents. Licensed under `Apache-2.0`, it routes workloads across local Docker and cloud sandbox providers with capability gating before dispatch, confirmed terminal teardowns, and scrubbed latency and cost receipts on every operation.
+Hourglass is an open-source sandbox router for software factories and AI agents. It routes workloads across local Docker and cloud sandbox providers with capability gating before dispatch, confirmed terminal teardowns, and scrubbed latency and cost receipts on every operation.
 
 ## One command in a fresh sandbox
+
+On one Mac, **starting a Docker sandbox took 3.4× as long as running `echo ok` inside it**. Across 30 trials, the medians were 116 ms to start and 34 ms to execute.
 
 Each trial started a new `alpine:3.20` container, wrote a 1 KiB file, read it back and verified the contents, ran `sh -lc 'echo ok'`, then destroyed the container. All 150 operations succeeded. Measured November 29, 2026 on Apple Silicon, macOS 15.7.9, Docker Engine 29.9.2.
 
