@@ -138,7 +138,7 @@ pub const fn scrubbed_message_for_error(err: &HourglassError) -> &'static str {
 #[derive(Debug, Clone)]
 pub struct ApiError {
     pub status: StatusCode,
-    pub body: ApiErrorResponse,
+    pub body: Box<ApiErrorResponse>,
 }
 
 impl ApiError {
@@ -150,7 +150,7 @@ impl ApiError {
     ) -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
-            body: ApiErrorResponse::bad_request(message, code, step),
+            body: Box::new(ApiErrorResponse::bad_request(message, code, step)),
         }
     }
 }
@@ -159,13 +159,13 @@ impl From<HourglassError> for ApiError {
     fn from(err: HourglassError) -> Self {
         Self {
             status: status_code_for_error(&err),
-            body: ApiErrorResponse::from_hourglass_error(&err),
+            body: Box::new(ApiErrorResponse::from_hourglass_error(&err)),
         }
     }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.status, Json(self.body)).into_response()
+        (self.status, Json(*self.body)).into_response()
     }
 }

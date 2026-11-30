@@ -444,7 +444,7 @@ mod tests {
         ]);
 
         let report = build_providers_report(&cfg, &catalog, Some(env_map)).unwrap();
-        assert_eq!(report.providers.len(), 4);
+        assert_eq!(report.providers.len(), 10);
         assert_eq!(report.providers[0].provider_id, "docker");
         assert!(report.providers[0].enabled);
         assert!(report.providers[0].configured);
@@ -463,6 +463,17 @@ mod tests {
         assert!(report.providers[3].configured);
         assert!(report.providers[3].capabilities.secret_proxy_supported);
         assert_eq!(report.providers[3].billing_model, BillingModel::ActiveCpu);
+
+        assert_eq!(report.providers[4].provider_id, "modal");
+        assert_eq!(
+            report.providers[4].capabilities.isolation_tier,
+            IsolationTier::GVisor
+        );
+        assert_eq!(report.providers[9].provider_id, "namespace");
+        assert_eq!(
+            report.providers[9].capabilities.os_environment,
+            OsEnvironment::Macos
+        );
 
         let md = format_providers_report(&report, TableOutputFormat::Markdown).unwrap();
         let json = format_providers_report(&report, TableOutputFormat::Json).unwrap();
@@ -528,6 +539,7 @@ mod tests {
             }
         }
 
+        #[allow(clippy::too_many_arguments)]
         fn make_receipt(
             &self,
             sandbox_id: Option<String>,
@@ -1062,7 +1074,7 @@ mod tests {
 
         let parsed_report: BenchmarkReportJson =
             serde_json::from_str(&all_json).expect("parse BenchmarkReportJson");
-        assert_eq!(parsed_report.pricing_catalog_version, "2026.11.1");
+        assert_eq!(parsed_report.pricing_catalog_version, "2026.11.2");
         assert_eq!(parsed_report.summaries.len(), 5);
 
         // Verify strict `(provider, mode, measurement_vantage)` separation on `cloudflare`:

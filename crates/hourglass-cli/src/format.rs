@@ -235,6 +235,7 @@ fn format_billing_model(model: BillingModel) -> &'static str {
 fn format_os_environment(os: OsEnvironment) -> &'static str {
     match os {
         OsEnvironment::Linux => "linux",
+        OsEnvironment::Macos => "macos",
         OsEnvironment::IsolateRuntime => "isolate_runtime",
     }
 }

@@ -1,0 +1,435 @@
+import crypto from "node:crypto";
+import http from "node:http";
+
+const SANDBOX_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
+
+export class BridgeHttpError extends Error {
+  constructor(status, code, step) {
+    super(`${code}:${step}`);
+    this.status = status;
+    this.code = code;
+    this.step = step;
+  }
+}
+
+export function verifyConstantTimeBearer(authHeader, expectedSecret) {
+  if (typeof expectedSecret !== "string" || expectedSecret.trim().length === 0) {
+    return false;
+  }
+  if (typeof authHeader !== "string" || !authHeader.startsWith("Bearer ")) {
+    return false;
+  }
+  const provided = authHeader.slice("Bearer ".length).trim();
+  if (provided.length === 0) {
+    return false;
+  }
+  const expectedDigest = crypto.createHash("sha256").update(expectedSecret.trim()).digest();
+  const providedDigest = crypto.createHash("sha256").update(provided).digest();
+  return crypto.timingSafeEqual(expectedDigest, providedDigest);
+}
+
+export function validateSandboxId(raw) {
+  let decoded;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    throw new BridgeHttpError(400, "invalid_request", "routing");
+  }
+  if (!SANDBOX_ID_PATTERN.test(decoded) || decoded === "." || decoded === "..") {
+    throw new BridgeHttpError(400, "invalid_request", "routing");
+  }
+  return decoded;
+}
+
+export function resolveWorkspacePath(rawWildcard) {
+  if (typeof rawWildcard !== "string" || rawWildcard.length === 0 || rawWildcard.endsWith("/")) {
+    throw new BridgeHttpError(400, "file_io_error", "file_io");
+  }
+  const segments = [];
+  for (const rawSeg of rawWildcard.split("/")) {
+    let seg;
+    try {
+      seg = decodeURIComponent(rawSeg);
+    } catch {
+      throw new BridgeHttpError(400, "file_io_error", "file_io");
+    }
+    if (seg.includes("\0") || seg.includes("/")) {
+      throw new BridgeHttpError(400, "file_io_error", "file_io");
+    }
+    if (seg === "" || seg === ".") continue;
+    if (seg === "..") {
+      throw new BridgeHttpError(400, "file_io_error", "file_io");
+    }
+    segments.push(seg);
+  }
+  if (segments.length === 0) {
+    throw new BridgeHttpError(400, "file_io_error", "file_io");
+  }
+  return `/workspace/${segments.join("/")}`;
+}
+
+export function shellQuotePosix(arg) {
+  const s = String(arg);
+  if (/^[A-Za-z0-9_./:-]+$/.test(s)) return s;
+  return `'${s.replaceAll("'", "'\"'\"'")}'`;
+}
+
+/**
+ * Wraps a `ModalClient`-compatible backend, enforcing bounded `sb.poll()` integer-exit
+ * convergence (`20 x 250ms` default) after `await sb.terminate()` because Modal's gVisor
+ * runtime resolves `terminate()` before `SIGKILL` (`137`) propagates to `poll()`.
+ */
+export function createModalBridgeDriver({
+  modalClient,
+  defaultAppName = "hourglass-sandboxes",
+  teardownPollAttempts = 20,
+  teardownPollIntervalMs = 250,
+}) {
+  if (!modalClient) {
+    throw new Error("modalClient is required");
+  }
+  const sessions = new Map();
+
+  async function createSandbox(body) {
+    const started = performance.now();
+    const mode = body.mode === "worker" ? "worker" : "command";
+    const appName =
+      typeof body.app_name === "string" && body.app_name.trim().length > 0
+        ? body.app_name.trim()
+        : defaultAppName;
+    const imageRef =
+      typeof body.image === "string" && body.image.trim().length > 0
+        ? body.image.trim()
+        : "alpine:3.20";
+    const env =
+      body.env && typeof body.env === "object" && !Array.isArray(body.env) ? body.env : {};
+
+    const app = await modalClient.apps.fromName(appName, { createIfMissing: true });
+    const image = modalClient.images.fromRegistry(imageRef);
+    const requestedVcpu = Number(body.vcpu);
+    const vcpu = Number.isFinite(requestedVcpu) && requestedVcpu > 0 ? requestedVcpu : 1;
+    const createOpts = {
+      timeoutMs: (Number(body.ttl_seconds) > 0 ? Number(body.ttl_seconds) : 300) * 1000,
+      blockNetwork: body.enable_internet === false,
+      cpu: vcpu / 2, // Modal reserves physical cores, with two vCPUs per core.
+      memoryMiB: Number(body.memory_mb) > 0 ? Number(body.memory_mb) : 512,
+      env,
+    };
+    const entrypoint =
+      Array.isArray(body.entrypoint) && body.entrypoint.length > 0
+        ? body.entrypoint.map(String)
+        : mode === "command"
+          ? ["/bin/sh", "-lc", "mkdir -p /workspace && sleep 3600"]
+          : undefined;
+
+    const sb = entrypoint
+      ? await modalClient.sandboxes.create(app, image, { ...createOpts, command: entrypoint })
+      : await modalClient.sandboxes.create(app, image, createOpts);
+
+    const id = sb.sandboxId;
+    sessions.set(id, {
+      sb,
+      mode,
+      createdAt: performance.now(),
+    });
+
+    return {
+      id,
+      status: "running",
+      cold_start: false,
+      provision_ms: Math.max(1, Math.round(performance.now() - started)),
+    };
+  }
+
+  function requireSession(id, step) {
+    const entry = sessions.get(id);
+    if (!entry) {
+      throw new BridgeHttpError(404, "not_found", step);
+    }
+    return entry;
+  }
+
+  async function execCommand(id, body) {
+    const entry = requireSession(id, "exec");
+    if (!Array.isArray(body.argv) || body.argv.length === 0 || !body.argv[0]) {
+      throw new BridgeHttpError(400, "invalid_request", "exec");
+    }
+    const started = performance.now();
+    const proc = await entry.sb.exec(body.argv.map(String), {
+      workdir: typeof body.cwd === "string" && body.cwd.length > 0 ? body.cwd : undefined,
+      env: body.env && typeof body.env === "object" ? body.env : undefined,
+      timeoutMs: Number(body.timeout_ms) > 0 ? Number(body.timeout_ms) : undefined,
+    });
+    const [stdoutText, stderrText, exitCode] = await Promise.all([
+      proc.stdout.readText(),
+      proc.stderr.readText(),
+      proc.wait(),
+    ]);
+    return {
+      exit_code: exitCode,
+      stdout_b64: Buffer.from(stdoutText, "utf8").toString("base64"),
+      stderr_b64: Buffer.from(stderrText, "utf8").toString("base64"),
+      exec_ms: Math.max(1, Math.round(performance.now() - started)),
+    };
+  }
+
+  async function writeFile(id, workspacePath, rawBuffer) {
+    const entry = requireSession(id, "file_io");
+    const started = performance.now();
+    const dir = workspacePath.slice(0, workspacePath.lastIndexOf("/")) || "/workspace";
+    const b64 = Buffer.from(rawBuffer).toString("base64");
+    const cmd = `mkdir -p ${shellQuotePosix(dir)} && printf '%s' ${shellQuotePosix(b64)} | base64 -d > ${shellQuotePosix(workspacePath)}`;
+    const proc = await entry.sb.exec(["/bin/sh", "-c", cmd]);
+    const exitCode = await proc.wait();
+    if (exitCode !== 0) {
+      throw new BridgeHttpError(502, "file_io_error", "file_io");
+    }
+    return { file_io_ms: Math.max(1, Math.round(performance.now() - started)) };
+  }
+
+  async function readFile(id, workspacePath) {
+    const entry = requireSession(id, "file_io");
+    const started = performance.now();
+    const cmd = `test -f ${shellQuotePosix(workspacePath)} && base64 < ${shellQuotePosix(workspacePath)} | tr -d '\\r\\n'`;
+    const proc = await entry.sb.exec(["/bin/sh", "-c", cmd]);
+    const [stdoutText, exitCode] = await Promise.all([proc.stdout.readText(), proc.wait()]);
+    if (exitCode !== 0) {
+      throw new BridgeHttpError(404, "file_io_error", "file_io");
+    }
+    return {
+      bytes: Buffer.from(stdoutText.trim(), "base64"),
+      file_io_ms: Math.max(1, Math.round(performance.now() - started)),
+    };
+  }
+
+  async function getStatus(id) {
+    const entry = requireSession(id, "status");
+    const pollCode = await entry.sb.poll();
+    const running = !Number.isInteger(pollCode);
+    return {
+      id,
+      mode: entry.mode,
+      status: running ? "running" : "stopped",
+      exit_code: running ? null : pollCode,
+      active_duration_ms: Math.max(1, Math.round(performance.now() - entry.createdAt)),
+    };
+  }
+
+  async function drainSandbox(id) {
+    const entry = requireSession(id, "drain");
+    const started = performance.now();
+    const proc = await entry.sb.exec(["/bin/sh", "-c", "kill -TERM 1 2>/dev/null || true"]);
+    await proc.wait();
+    return {
+      status: "draining",
+      drain_ms: Math.max(1, Math.round(performance.now() - started)),
+    };
+  }
+
+  async function destroySandbox(id) {
+    const entry = requireSession(id, "teardown");
+    const started = performance.now();
+    await entry.sb.terminate();
+
+    let confirmed = false;
+    for (let attempt = 0; attempt < teardownPollAttempts; attempt++) {
+      const pollExit = await entry.sb.poll();
+      if (Number.isInteger(pollExit)) {
+        confirmed = true;
+        break;
+      }
+      if (attempt + 1 < teardownPollAttempts) {
+        await new Promise((r) => setTimeout(r, teardownPollIntervalMs));
+      }
+    }
+
+    try {
+      entry.sb.detach?.();
+    } catch {
+      // Ignore local gRPC stream detach cleanup errors after termination poll.
+    }
+
+    if (!confirmed) {
+      throw new BridgeHttpError(502, "teardown_unconfirmed", "teardown");
+    }
+    sessions.delete(id);
+    return {
+      destroyed: true,
+      teardown_ms: Math.max(1, Math.round(performance.now() - started)),
+    };
+  }
+
+  return {
+    createSandbox,
+    execCommand,
+    writeFile,
+    readFile,
+    getStatus,
+    drainSandbox,
+    destroySandbox,
+  };
+}
+
+async function readRawBody(req, maxBytes = 10 * 1024 * 1024) {
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req) {
+    total += chunk.length;
+    if (total > maxBytes) {
+      throw new BridgeHttpError(413, "invalid_request", "file_io");
+    }
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+
+function sendJson(res, status, payload, extraHeaders = {}) {
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+    "content-length": Buffer.byteLength(body),
+    ...extraHeaders,
+  });
+  res.end(body);
+}
+
+export function createModalBridgeRequestListener({ driver, apiKey }) {
+  return async (req, res) => {
+    let pathname = "/";
+    try {
+      const rawUrl = req.url || "/";
+      // Reject raw `..` segments before URL normalization collapses them.
+      if (rawUrl.split("?")[0].split("/").some((s) => s === ".." || s.toLowerCase() === "%2e%2e")) {
+        throw new BridgeHttpError(400, "file_io_error", "file_io");
+      }
+      const url = new URL(rawUrl, "http://bridge.local");
+      pathname = url.pathname;
+
+      if (pathname === "/health") {
+        if (req.method !== "GET") {
+          throw new BridgeHttpError(405, "invalid_request", "routing");
+        }
+        sendJson(res, 200, { ok: true, provider: "modal" });
+        return;
+      }
+
+      if (!verifyConstantTimeBearer(req.headers.authorization, apiKey)) {
+        throw new BridgeHttpError(401, "auth_failed", "auth");
+      }
+
+      if (pathname === "/v1/sandbox") {
+        if (req.method !== "POST") {
+          throw new BridgeHttpError(405, "invalid_request", "routing");
+        }
+        const raw = await readRawBody(req);
+        let parsed;
+        try {
+          parsed = JSON.parse(raw.toString("utf8"));
+        } catch {
+          throw new BridgeHttpError(400, "invalid_request", "provision");
+        }
+        const created = await driver.createSandbox(parsed);
+        sendJson(res, 201, created);
+        return;
+      }
+
+      if (!pathname.startsWith("/v1/sandbox/")) {
+        throw new BridgeHttpError(404, "not_found", "routing");
+      }
+
+      const rest = pathname.slice("/v1/sandbox/".length);
+      const slashIdx = rest.indexOf("/");
+      if (slashIdx === -1) {
+        const id = validateSandboxId(rest);
+        if (req.method === "GET") {
+          sendJson(res, 200, await driver.getStatus(id));
+          return;
+        }
+        if (req.method === "DELETE") {
+          sendJson(res, 200, await driver.destroySandbox(id));
+          return;
+        }
+        throw new BridgeHttpError(405, "invalid_request", "routing");
+      }
+
+      const id = validateSandboxId(rest.slice(0, slashIdx));
+      const subroute = rest.slice(slashIdx + 1);
+
+      if (subroute === "exec" && req.method === "POST") {
+        const raw = await readRawBody(req);
+        const body = JSON.parse(raw.toString("utf8"));
+        const result = await driver.execCommand(id, body);
+        if ((req.headers.accept || "").includes("text/event-stream")) {
+          res.writeHead(200, {
+            "content-type": "text/event-stream; charset=utf-8",
+            "cache-control": "no-cache",
+          });
+          if (result.stdout_b64) {
+            res.write(`event: stdout\ndata: ${JSON.stringify({ data_b64: result.stdout_b64 })}\n\n`);
+          }
+          if (result.stderr_b64) {
+            res.write(`event: stderr\ndata: ${JSON.stringify({ data_b64: result.stderr_b64 })}\n\n`);
+          }
+          res.write(`event: exit\ndata: ${JSON.stringify({ exit_code: result.exit_code })}\n\n`);
+          res.end();
+          return;
+        }
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (subroute === "drain" && req.method === "POST") {
+        sendJson(res, 200, await driver.drainSandbox(id));
+        return;
+      }
+
+      if (subroute === "file" || subroute.startsWith("file/")) {
+        const wildcard = subroute === "file" ? "" : subroute.slice("file/".length);
+        const wsPath = resolveWorkspacePath(wildcard);
+        if (req.method === "PUT") {
+          const raw = await readRawBody(req);
+          sendJson(res, 200, await driver.writeFile(id, wsPath, raw));
+          return;
+        }
+        if (req.method === "GET") {
+          const out = await driver.readFile(id, wsPath);
+          res.writeHead(200, {
+            "content-type": "application/octet-stream",
+            "content-length": out.bytes.length,
+            "x-file-io-ms": String(out.file_io_ms),
+          });
+          res.end(out.bytes);
+          return;
+        }
+      }
+
+      throw new BridgeHttpError(404, "not_found", "routing");
+    } catch (err) {
+      if (err instanceof BridgeHttpError) {
+        sendJson(res, err.status, {
+          error: err.code,
+          failure_code: err.code,
+          diagnostic_step: err.step,
+        });
+        return;
+      }
+      // Scrubbed generic 502 error — never echo raw Modal gRPC messages or tokens.
+      const step = pathname.includes("/file")
+        ? "file_io"
+        : pathname.endsWith("/exec")
+          ? "exec"
+          : pathname === "/v1/sandbox"
+            ? "provision"
+            : "internal";
+      sendJson(res, 502, {
+        error: "provider_5xx",
+        failure_code: "provider_5xx",
+        diagnostic_step: step,
+      });
+    }
+  };
+}
+
+export function createModalBridgeHttpServer({ driver, apiKey }) {
+  return http.createServer(createModalBridgeRequestListener({ driver, apiKey }));
+}

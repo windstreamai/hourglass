@@ -13,13 +13,19 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use clap::{Args, Subcommand, ValueEnum};
+use hourglass_core::adapters::blaxel::BlaxelProvider;
+use hourglass_core::adapters::boat::BoatProvider;
 use hourglass_core::adapters::cloudflare::CloudflareProvider;
+use hourglass_core::adapters::daytona::DaytonaProvider;
 use hourglass_core::adapters::docker::{
     CliDockerRuntime, DockerCommandFailure, DockerExecSpec, DockerProvider, DockerRuntime,
     PROVIDER_ID as DOCKER_PROVIDER_ID,
 };
 use hourglass_core::adapters::e2b::E2bProvider;
 use hourglass_core::adapters::fly::FlyProvider;
+use hourglass_core::adapters::modal::ModalProvider;
+use hourglass_core::adapters::namespace::NamespaceProvider;
+use hourglass_core::adapters::tensorlake::TensorlakeProvider;
 use hourglass_core::router::SandboxRouter;
 use hourglass_core::telemetry::{
     LocalLedgerSink, MultiReceiptSink, NoopReceiptSink, is_safe_receipt_identifier,
@@ -29,10 +35,10 @@ use hourglass_core::{
     BillingModel, CapabilityDescriptor, ConfigErrorKind, CreateSandboxRequest, CredentialSource,
     DEFAULT_PRICING_CATALOG_VERSION, DiagnosticStep, EgressPolicy, EnvConfigCredentialSource,
     ExecOutput, ExecRequest, FailureCode, FileReadResponse, FileWriteRequest, HourglassConfig,
-    HourglassError, IsolationTier, OutcomeEnvelope, PricingCatalog, ProviderCredentials,
-    ProviderRateCard, Receipt, ReceiptCost, ReceiptOutcome, ReceiptResources, ReceiptSink,
-    ReceiptTimings, RequestAuthContext, ResourceSpec, RoutingStrategySpec, SandboxHandle,
-    SandboxOperation, SandboxProvider, SandboxState, SandboxStatus, SecretEnvMap,
+    HourglassError, IsolationTier, OsEnvironment, OutcomeEnvelope, PricingCatalog,
+    ProviderCredentials, ProviderRateCard, Receipt, ReceiptCost, ReceiptOutcome, ReceiptResources,
+    ReceiptSink, ReceiptTimings, RequestAuthContext, ResourceSpec, RoutingStrategySpec,
+    SandboxHandle, SandboxOperation, SandboxProvider, SandboxState, SandboxStatus, SecretEnvMap,
     TelemetrySinkKind, WorkloadMode,
 };
 use serde::{Deserialize, Serialize};
@@ -45,8 +51,19 @@ use crate::format::{
 /// Default runtime configuration path checked in the working directory when `--config` is omitted.
 pub const DEFAULT_CONFIG_PATH: &str = "hourglass.toml";
 
-/// Canonical v0.1.0 built-in provider IDs in display order.
-pub const CANONICAL_PROVIDER_IDS: [&str; 4] = ["docker", "fly", "e2b", "cloudflare"];
+/// Canonical built-in provider IDs in display order.
+pub const CANONICAL_PROVIDER_IDS: [&str; 10] = [
+    "docker",
+    "fly",
+    "e2b",
+    "cloudflare",
+    "modal",
+    "daytona",
+    "blaxel",
+    "tensorlake",
+    "boat",
+    "namespace",
+];
 
 const CLI_SANDBOX_STATE_FILENAME: &str = "cli_sandboxes.json";
 const DEFAULT_DOCKER_EXEC_TIMEOUT_MS: u64 = 60_000;
@@ -99,6 +116,25 @@ impl From<CliIsolationTier> for IsolationTier {
             CliIsolationTier::Container => Self::Container,
             CliIsolationTier::Gvisor => Self::GVisor,
             CliIsolationTier::MicroVm => Self::MicroVm,
+        }
+    }
+}
+
+/// Guest OS environment selector for `hourglass sandbox create`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CliOsEnvironment {
+    Linux,
+    Macos,
+    IsolateRuntime,
+}
+
+impl From<CliOsEnvironment> for OsEnvironment {
+    fn from(value: CliOsEnvironment) -> Self {
+        match value {
+            CliOsEnvironment::Linux => Self::Linux,
+            CliOsEnvironment::Macos => Self::Macos,
+            CliOsEnvironment::IsolateRuntime => Self::IsolateRuntime,
         }
     }
 }
@@ -192,6 +228,10 @@ pub struct SandboxCreateArgs {
     /// Optional minimum isolation tier required by the Capability Gate.
     #[arg(long, value_enum, value_name = "TIER")]
     pub min_isolation: Option<CliIsolationTier>,
+
+    /// Optional guest OS environment required by the Capability Gate (`linux`, `macos`, `isolate-runtime`).
+    #[arg(long, value_enum, value_name = "OS")]
+    pub os: Option<CliOsEnvironment>,
 }
 
 /// Arguments for `hourglass sandbox exec`.
@@ -489,6 +529,12 @@ pub fn build_providers_report(
     probe_cfg.providers.fly.enabled = true;
     probe_cfg.providers.e2b.enabled = true;
     probe_cfg.providers.cloudflare.enabled = true;
+    probe_cfg.providers.modal.enabled = true;
+    probe_cfg.providers.daytona.enabled = true;
+    probe_cfg.providers.blaxel.enabled = true;
+    probe_cfg.providers.tensorlake.enabled = true;
+    probe_cfg.providers.boat.enabled = true;
+    probe_cfg.providers.namespace.enabled = true;
 
     let probe_creds = match env_overrides {
         Some(map) => EnvConfigCredentialSource::with_env_map(probe_cfg, map)?,
@@ -500,6 +546,12 @@ pub fn build_providers_report(
         FlyProvider::default_capabilities(),
         E2bProvider::default_capabilities(),
         CloudflareProvider::default_capabilities(),
+        ModalProvider::default_capabilities(),
+        DaytonaProvider::default_capabilities(),
+        BlaxelProvider::default_capabilities(),
+        TensorlakeProvider::default_capabilities(),
+        BoatProvider::default_capabilities(),
+        NamespaceProvider::default_capabilities(),
     ];
 
     let ctx = RequestAuthContext::default();
@@ -660,6 +712,7 @@ impl StatelessCliDockerProvider {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn make_receipt(
         &self,
         sandbox_id: Option<String>,
@@ -1372,6 +1425,12 @@ pub fn build_cli_providers(
             "fly" => effective_cfg.providers.fly.enabled = true,
             "e2b" => effective_cfg.providers.e2b.enabled = true,
             "cloudflare" => effective_cfg.providers.cloudflare.enabled = true,
+            "modal" => effective_cfg.providers.modal.enabled = true,
+            "daytona" => effective_cfg.providers.daytona.enabled = true,
+            "blaxel" => effective_cfg.providers.blaxel.enabled = true,
+            "tensorlake" => effective_cfg.providers.tensorlake.enabled = true,
+            "boat" => effective_cfg.providers.boat.enabled = true,
+            "namespace" => effective_cfg.providers.namespace.enabled = true,
             other => {
                 return Err(HourglassError::config(ConfigErrorKind::UnknownProvider {
                     provider_id: other.to_string(),
@@ -1408,6 +1467,46 @@ pub fn build_cli_providers(
         providers.push(Arc::new(
             CloudflareProvider::new(Arc::clone(&creds)).with_pricing_catalog(catalog.clone()),
         ));
+    }
+    if effective_cfg.providers.modal.enabled {
+        providers.push(Arc::new(
+            ModalProvider::new(Arc::clone(&creds)).with_pricing_catalog(catalog.clone()),
+        ));
+    }
+    if effective_cfg.providers.daytona.enabled {
+        providers.push(Arc::new(DaytonaProvider::with_config(
+            Arc::clone(&creds),
+            effective_cfg.providers.daytona.clone(),
+            Some(catalog.clone()),
+        )));
+    }
+    if effective_cfg.providers.blaxel.enabled {
+        providers.push(Arc::new(BlaxelProvider::with_config(
+            Arc::clone(&creds),
+            effective_cfg.providers.blaxel.clone(),
+            Some(catalog.clone()),
+        )));
+    }
+    if effective_cfg.providers.tensorlake.enabled {
+        providers.push(Arc::new(TensorlakeProvider::with_config(
+            Arc::clone(&creds),
+            effective_cfg.providers.tensorlake.clone(),
+            Some(catalog.clone()),
+        )));
+    }
+    if effective_cfg.providers.boat.enabled {
+        providers.push(Arc::new(BoatProvider::with_config(
+            Arc::clone(&creds),
+            effective_cfg.providers.boat.clone(),
+            Some(catalog.clone()),
+        )));
+    }
+    if effective_cfg.providers.namespace.enabled {
+        providers.push(Arc::new(NamespaceProvider::with_config(
+            Arc::clone(&creds),
+            effective_cfg.providers.namespace.clone(),
+            Some(catalog.clone()),
+        )));
     }
 
     Ok(providers)
@@ -1501,6 +1600,7 @@ pub async fn run_sandbox_with_router(
                 req.drain_grace_secs = Some(grace);
             }
             req.capabilities.min_isolation_tier = create_args.min_isolation.map(Into::into);
+            req.capabilities.os_environment = create_args.os.map(Into::into);
 
             let strategy_override = create_args
                 .provider

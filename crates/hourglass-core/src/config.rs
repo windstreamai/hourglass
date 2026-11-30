@@ -9,7 +9,7 @@ use crate::error::{ConfigErrorKind, HourglassError};
 use crate::types::{BillingModel, ReceiptCost, ReceiptResources, RoutingStrategySpec};
 
 /// Default bundled provider pricing catalog version.
-pub const DEFAULT_PRICING_CATALOG_VERSION: &str = "2026.11.1";
+pub const DEFAULT_PRICING_CATALOG_VERSION: &str = "2026.11.2";
 
 const BUILTIN_PROVIDERS_TOML: &str = include_str!("../../../providers.toml");
 
@@ -26,7 +26,7 @@ fn default_true() -> bool {
 }
 
 /// Top-level `hourglass.toml` runtime configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HourglassConfig {
     #[serde(default)]
     pub default_strategy: RoutingStrategySpec,
@@ -39,18 +39,6 @@ pub struct HourglassConfig {
     pub telemetry: TelemetryConfig,
     #[serde(default)]
     pub providers: ProvidersConfig,
-}
-
-impl Default for HourglassConfig {
-    fn default() -> Self {
-        Self {
-            default_strategy: RoutingStrategySpec::default(),
-            allow_byok: false,
-            server: ServerConfig::default(),
-            telemetry: TelemetryConfig::default(),
-            providers: ProvidersConfig::default(),
-        }
-    }
 }
 
 impl HourglassConfig {
@@ -117,6 +105,12 @@ impl HourglassConfig {
             "fly" => self.providers.fly.enabled,
             "e2b" => self.providers.e2b.enabled,
             "cloudflare" => self.providers.cloudflare.enabled,
+            "modal" => self.providers.modal.enabled,
+            "daytona" => self.providers.daytona.enabled,
+            "blaxel" => self.providers.blaxel.enabled,
+            "tensorlake" => self.providers.tensorlake.enabled,
+            "boat" => self.providers.boat.enabled,
+            "namespace" => self.providers.namespace.enabled,
             other => self
                 .providers
                 .extra
@@ -188,6 +182,18 @@ pub struct ProvidersConfig {
     pub e2b: E2bProviderConfig,
     #[serde(default)]
     pub cloudflare: CloudflareProviderConfig,
+    #[serde(default)]
+    pub modal: ModalProviderConfig,
+    #[serde(default)]
+    pub daytona: DaytonaProviderConfig,
+    #[serde(default)]
+    pub blaxel: BlaxelProviderConfig,
+    #[serde(default)]
+    pub tensorlake: TensorlakeProviderConfig,
+    #[serde(default)]
+    pub boat: BoatProviderConfig,
+    #[serde(default)]
+    pub namespace: NamespaceProviderConfig,
     #[serde(flatten)]
     pub extra: BTreeMap<String, GenericProviderConfig>,
 }
@@ -236,6 +242,78 @@ pub struct E2bProviderConfig {
 pub struct CloudflareProviderConfig {
     #[serde(default)]
     pub enabled: bool,
+}
+
+/// `[providers.modal]` settings (bridge URL resolved via `MODAL_SANDBOX_URL` or `sandbox_url`; key via `MODAL_SANDBOX_API_KEY`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ModalProviderConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_name: Option<String>,
+}
+
+/// `[providers.daytona]` settings (API key resolved via `DAYTONA_API_KEY`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DaytonaProviderConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toolbox_base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+
+/// `[providers.blaxel]` settings (API key resolved via `BLAXEL_API_KEY`, workspace via `BLAXEL_WORKSPACE` or `workspace`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct BlaxelProviderConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+}
+
+/// `[providers.tensorlake]` settings (API key resolved via `TENSORLAKE_API_KEY`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TensorlakeProviderConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_domain: Option<String>,
+}
+
+/// `[providers.boat]` settings (API key resolved via `BOAT_API_KEY`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct BoatProviderConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_type: Option<String>,
+}
+
+/// `[providers.namespace]` settings (token resolved via `NAMESPACE_API_TOKEN`, Apple Silicon macOS cloud VMs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct NamespaceProviderConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macos_arch: Option<String>,
 }
 
 /// Extensible provider entry for custom/future adapters.
@@ -439,7 +517,7 @@ allow_byok = true
     #[test]
     fn loads_builtin_providers_toml_catalog_and_estimates_costs() {
         let catalog = PricingCatalog::builtin().expect("valid builtin providers.toml");
-        assert_eq!(catalog.pricing_catalog_version, "2026.11.1");
+        assert_eq!(catalog.pricing_catalog_version, "2026.11.2");
         assert_eq!(
             catalog.providers["docker"].billing_model,
             BillingModel::Local
@@ -449,6 +527,30 @@ allow_byok = true
         assert_eq!(
             catalog.providers["cloudflare"].billing_model,
             BillingModel::ActiveCpu
+        );
+        assert_eq!(
+            catalog.providers["modal"].billing_model,
+            BillingModel::ActiveCpu
+        );
+        assert_eq!(
+            catalog.providers["daytona"].billing_model,
+            BillingModel::Uptime
+        );
+        assert_eq!(
+            catalog.providers["blaxel"].billing_model,
+            BillingModel::ActiveCpu
+        );
+        assert_eq!(
+            catalog.providers["tensorlake"].billing_model,
+            BillingModel::ActiveCpu
+        );
+        assert_eq!(
+            catalog.providers["boat"].billing_model,
+            BillingModel::Uptime
+        );
+        assert_eq!(
+            catalog.providers["namespace"].billing_model,
+            BillingModel::Uptime
         );
 
         let res = ReceiptResources {

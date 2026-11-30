@@ -728,7 +728,7 @@ mod tests {
 
         let seeded = WeightedSplitStrategy::with_seed(
             BTreeMap::from([("fly".to_string(), 90), ("cloudflare".to_string(), 10)]),
-            2026_11_28,
+            20_261_128,
         )
         .expect("valid 90/10 seeded strategy");
 
