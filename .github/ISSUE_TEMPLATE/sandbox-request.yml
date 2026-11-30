@@ -1,0 +1,80 @@
+name: Sandbox provider request
+description: Propose a new local or cloud sandbox runtime adapter for Hourglass
+title: "Sandbox request: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please check if a request for this sandbox runtime has [already been filed](https://github.com/windstreamai/hourglass/issues?q=is%3Aissue+%22Sandbox+request%22), and review the 10 built-in providers in [`README.md`](https://github.com/windstreamai/hourglass/blob/main/README.md#what-changes-when-you-switch-providers) and adapter requirements in [`CONTRIBUTING.md`](https://github.com/windstreamai/hourglass/blob/main/CONTRIBUTING.md#2-communicate).
+  - type: input
+    id: provider
+    attributes:
+      label: Sandbox runtime / provider
+      description: Name of the local or cloud sandbox runtime and links to its website and control-plane API or SDK documentation.
+      placeholder: "Dagger — https://dagger.io (https://docs.dagger.io)"
+    validations:
+      required: true
+  - type: textarea
+    id: goal
+    attributes:
+      label: What are you trying to do, and why does this runtime fit?
+      description: |
+        Tell us about the software factory or AI agent workloads you want to run, why this runtime fits, and why Hourglass's existing adapters don't cover it (or how you are working around its absence today).
+      placeholder: |
+        Describe your target workloads, caching / isolation / OS / regional needs, and why routing to this runtime helps.
+    validations:
+      required: true
+  - type: textarea
+    id: control_plane
+    attributes:
+      label: Control plane & execution interface
+      description: |
+        Which protocol or SDK exposes the runtime (REST, gRPC, Connect-RPC, GraphQL, local daemon socket, or companion SDK bridge), and how do Hourglass's `SandboxProvider` operations map onto it?
+        - `create` (guest image, `/workspace` workdir, write-only `SecretEnvMap` injection)
+        - `write_file` / `read_file` (`/workspace`-confined, binary-safe I/O)
+        - `exec` (`Command` / `in_path` exit code, `stdout`/`stderr`, streaming)
+        - `spawn_worker` / `drain` (optional `Worker` / `out_of_band` long-lived service hosting)
+        - `status` & confirmed terminal `destroy` (polling or synchronous teardown confirmation before sealing the `Receipt`)
+      placeholder: |
+        - Protocol / transport:
+        - create:
+        - write_file / read_file (binary-safe):
+        - exec (Command mode):
+        - spawn_worker / drain (Worker mode, if supported):
+        - status & confirmed terminal destroy:
+    validations:
+      required: true
+  - type: textarea
+    id: capability_profile
+    attributes:
+      label: Expected CapabilityDescriptor & billing model
+      description: |
+        Summarize the capability posture Hourglass's pre-dispatch gate should advertise and how usage is metered in [`providers.toml`](https://github.com/windstreamai/hourglass/blob/main/providers.toml):
+        - `OsEnvironment`: `linux`, `macos`, or `isolate_runtime`
+        - `IsolationTier`: `process`, `v8_isolate`, `container`, `gvisor`, or `micro_vm`
+        - `WorkloadMode`: `command` (`in_path`), `worker` (`out_of_band`), or both
+        - `EgressCapability`: `none`, `allowlist`, and/or `full`
+        - Security & lifecycle flags: `zero_ambient_credentials`, `secret_proxy_supported`, `warm_pool_supported`, `snapshot_pause_supported`
+        - `BillingModel`: `local`, `uptime`, or `active_cpu` + public rate card (`vcpu_per_second_usd`, `memory_gb_per_second_usd`, `disk_gb_per_second_usd`, `base_invocation_usd`)
+      placeholder: |
+        - os_environment:
+        - isolation_tier:
+        - modes (command / worker):
+        - egress_modes (none / allowlist / full):
+        - billing_model & public rates:
+    validations:
+      required: true
+  - type: textarea
+    id: sharp_edges
+    attributes:
+      label: Teardown, egress, quota, or credential sharp edges
+      description: |
+        Share any operational details an adapter author or benchmark runner should account for (for example: synchronous kill vs. `202 Accepted` vs. optimistic `200 OK` async VM shutdown, per-sandbox egress limits, burst start caps, minimum VM shapes, or server-side `CredentialSource` environment variables).
+    validations:
+      required: false
+  - type: markdown
+    attributes:
+      value: |
+        We appreciate you taking the time to propose a new sandbox provider for Hourglass.
+        If you want to become an Hourglass contributor and implement the adapter, [`CONTRIBUTING.md`](https://github.com/windstreamai/hourglass/blob/main/CONTRIBUTING.md) walks through the full setup and PR checklist: every `SandboxProvider` adapter must pass `run_mode_aware_conformance` and `run_canary_scrubbing_conformance`, declare its rate card in [`providers.toml`](https://github.com/windstreamai/hourglass/blob/main/providers.toml), and verify confirmed terminal teardown against [`benchmarks/teardown-beacon/README.md`](https://github.com/windstreamai/hourglass/blob/main/benchmarks/teardown-beacon/README.md).

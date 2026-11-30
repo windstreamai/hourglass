@@ -2,6 +2,8 @@
 
 # Hourglass
 
+**Sandbox Router for Software Factories and AI Agents**
+
 [![CI](https://github.com/windstreamai/hourglass/actions/workflows/ci.yml/badge.svg)](https://github.com/windstreamai/hourglass/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
 
@@ -121,4 +123,4 @@ MAC_SBX=$(./target/release/hourglass sandbox --format json create \
 ./target/release/hourglass --config hourglass.toml mcp
 ```
 
-[HTTP API (`openapi.json`)](./openapi.json) · [Share a benchmark](https://github.com/windstreamai/hourglass/issues/new) · [Contributing](./CONTRIBUTING.md) · [Apache 2.0 license](./LICENSE) · [Notices](./NOTICE)
+[HTTP API (`openapi.json`)](./openapi.json) · [Share a benchmark](https://github.com/windstreamai/hourglass/issues/new) · [Request a sandbox provider](https://github.com/windstreamai/hourglass/issues/new?template=sandbox-request.yml) · [Contributing](./CONTRIBUTING.md) · [Apache 2.0 license](./LICENSE) · [Notices](./NOTICE)
