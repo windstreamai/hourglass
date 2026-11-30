@@ -6,13 +6,13 @@ body:
   - type: markdown
     attributes:
       value: |
-        Before opening a new issue, please check [open sandbox requests](https://github.com/windstreamai/hourglass/issues?q=is%3Aissue+%22Sandbox+request%22) and the [10 built-in providers in `README.md`](https://github.com/windstreamai/hourglass/blob/main/README.md#what-changes-when-you-switch-providers) to see if this provider is already supported or requested.
+        Before opening a new issue, please check [open sandbox requests](https://github.com/windstreamai/hourglass/issues?q=is%3Aissue+is%3Aopen+in%3Atitle+%22Sandbox+request%22) and the [built-in providers in `README.md`](https://github.com/windstreamai/hourglass/blob/main/README.md#what-changes-when-you-switch-providers) to see if this provider is already supported or requested.
   - type: input
     id: provider
     attributes:
       label: Sandbox provider & docs
       description: Provider name and link to its website or API/SDK documentation.
-      placeholder: "Vercel Sandbox — https://vercel.com/docs/vercel-sandbox"
+      placeholder: "Provider name — https://docs.example.com"
     validations:
       required: true
   - type: textarea

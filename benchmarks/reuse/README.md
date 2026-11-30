@@ -20,7 +20,7 @@ The client uploads a small shell script and runs two arithmetic checks. Once it 
 
 Two 20-second tests separated by a five-second pause illustrate the tradeoff. At the same machine size on Namespace macOS, **one 45-second instance consumes one billable minute**. Two separate 20-second instances consume two. This calculation assumes those durations cover the entire billable instance lifetimes. On Boat.dev, the same decision can depend on how many starts the account has already used. [Namespace compute pricing](https://namespace.so/pricing) · [Boat pricing](https://docs.boat.dev/pricing)
 
-The providers document different meters across all 10 Hourglass adapters. These terms were checked November 29–30, 2026. Actual cloud costs for this experiment still need provider usage records.
+Each provider documents its own meter. These terms were checked November 29–30, 2026. Actual cloud costs for this experiment still need provider usage records.
 
 | Adapter | What changes the comparison | Evidence to collect with a run |
 | --- | --- | --- |

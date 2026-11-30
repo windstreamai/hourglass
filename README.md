@@ -9,7 +9,7 @@
 
 On one Mac, **starting a Docker sandbox took 3.4× as long as running `echo ok` inside it**. Across 30 trials, the medians were 116 ms to start and 34 ms to execute.
 
-Hourglass is an open-source sandbox router for software factories and AI agents. Licensed under `Apache-2.0`, it routes workloads across local Docker and nine cloud sandbox providers with capability gating before dispatch, confirmed terminal teardowns, and scrubbed latency and cost receipts on every operation.
+Hourglass is an open-source sandbox router for software factories and AI agents. Licensed under `Apache-2.0`, it routes workloads across local Docker and cloud sandbox providers with capability gating before dispatch, confirmed terminal teardowns, and scrubbed latency and cost receipts on every operation.
 
 ## One command in a fresh sandbox
 
@@ -24,13 +24,13 @@ Each trial started a new `alpine:3.20` container, wrote a 1 KiB file, read it ba
 
 What if the agent needs the sandbox again five seconds later? Keeping it saved a median **190 ms** on the next passing test across ten paired Docker trials. [Reuse experiment and raw data](./benchmarks/reuse/README.md)
 
-### Full-lifecycle baseline across 10 providers (`create` → `exec` → verified teardown)
+### Full-lifecycle baseline (`create` → `exec` → verified teardown)
 
-Cloud rows were measured from a single `us-east` (`iad`) cloud origin across five rounds per provider (`45/45` runs), alongside the `n=30` local Apple Silicon Docker reference. Each cloud run created a fresh sandbox, executed `uname -srm`, triggered teardown, and polled until the remote control plane confirmed termination (`404`, `TERMINATED`, `DESTROYED`, `destroyed`, or exit `137`). Eight cloud providers ran Linux `x86_64` sandboxes; Namespace Cloud booted virtualized Apple Silicon macOS (`macOS 15.7.5`, virtualized `Apple M5 Pro`, `6 vCPU / 14 GiB`).
+Cloud rows were measured November 30, 2026 from a single `us-east` (`iad`) cloud origin across five rounds per provider (100% succeeded), alongside the `n=30` local Apple Silicon Docker reference. Each cloud run created a fresh sandbox, executed `uname -srm`, triggered teardown, and polled until the remote control plane confirmed termination (`404`, `TERMINATED`, `DESTROYED`, `destroyed`, or exit `137`). Linux cloud providers ran `x86_64` sandboxes; Namespace Cloud booted virtualized Apple Silicon macOS (`macOS 15.7.5`, virtualized `Apple M5 Pro`, `6 vCPU / 14 GiB`).
 
 | Provider | Guest kernel (`uname -srm`) | Isolation | Provision `p50` | Exec `p50` | Teardown `p50` | Lifecycle `p50` | `min`–`max` |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Docker Engine (`docker`, local Apple Silicon, `n=30`)ᵃ | `Linux 7.0.14-linuxkit aarch64` | Container | 116 ms | 34 ms | 78 ms | 228 msᵃ | `p95`: 135 / 45 / 93 msᵃ |
+| Docker Engine (`docker`, local Apple Silicon, `n=30`)ᵃ | `Linux 7.0.14-linuxkit aarch64` | Container | 116 ms | 34 ms | 78 ms | — | — |
 | E2B Sandboxes (`e2b`) | `Linux 6.1.189+ x86_64` | MicroVM | 230 ms | 231 ms | 120 ms | 581 ms | 470–638 ms |
 | Daytona Sandboxes (`daytona`) | `Linux 6.8 / 6.17 / 7.0-generic x86_64` | Container | 117 ms | 131 ms | 981 ms | 1,229 ms | 1,153–1,563 ms |
 | Modal Sandboxes (`modal`)ᵇ | `Linux 4.19.0-gvisor x86_64` | gVisor | —ᵇ | —ᵇ | —ᵇ | 1,347 ms | 1,223–1,785 ms |
@@ -41,7 +41,7 @@ Cloud rows were measured from a single `us-east` (`iad`) cloud origin across fiv
 | Fly Machines (`fly`, cold create)ᵇ | `Linux 6.12.119-fly x86_64` | MicroVM | —ᵇ | —ᵇ | —ᵇ | 4,621 ms | 3,847–4,787 ms |
 | Namespace Cloud (`namespace`, macOS) | `Darwin 24.6.0 arm64` | MicroVM (Apple Silicon) | 11,734 ms | 266 ms | 14,649 ms | 26,904 ms | 26,598–27,398 ms |
 
-ᵃ *Local Apple Silicon reference (`n=30`, macOS 15.7.9, Docker Engine 29.9.2): `116 ms` start · `34 ms` exec · `78 ms` destroy · `228 ms` sum of medians (`304 ms` including the two `38 ms` 1 KiB file I/O steps); `hourglass bench` summarizes per-phase `p50` and `p95` (`135 / 45 / 93 ms`) rather than per-trial `min`–`max`.*
+ᵃ *The local Docker benchmark reports timings for each operation. The start, exec, and destroy medians sum to 228 ms, or 304 ms including the file write and read. The median and range for the full lifecycle are unavailable.*
 
 ᵇ *`modal`, `cloudflare`, and `fly` ran in the concurrent 3-provider `us-east` (`iad`) sweep (`n=5` rounds each), which recorded end-to-end `create` → `exec` → confirmed teardown duration without separate sub-phase timers; single-run teardown timings appear below.*
 
@@ -89,7 +89,7 @@ Ask Hourglass for a worker with outbound networking disabled and Docker, Cloudfl
 | Boat.dev Sandboxes (`boat`) | Linux | MicroVM | Commands, workers | On | Uptime | `$0.00000250` / vCPU-s · `$0.00000125` / GiB-s |
 | Namespace Cloud (`namespace`) | macOS | MicroVM | Commands, workers | On or off | Uptime | `$0.00025000` / vCPU-s (effective `≥ 6 vCPU / 14 GiB` shape) |
 
-How much is one more sandbox start worth? Once you exceed Boat.dev's included starts, a single `$0.03` start costs as much as **50 minutes** on its default 4-vCPU VM at `$0.036/hour`. On Namespace Cloud, Apple Silicon macOS instances provision at least **`6 vCPU / 14 GiB`** (`14,336 MiB`), and Hourglass records that effective provisioned shape in every cost receipt even when a smaller default request is sent. Catalog receipts estimate resource usage from [`providers.toml`](./providers.toml); start fees, billing minimums, and standby storage can change the bill. [Boat pricing](https://docs.boat.dev/pricing) · [Billing notes across all 10 adapters](./benchmarks/reuse/README.md#what-costs-money-between-tool-calls) · [Hourglass rate card](./providers.toml)
+How much is one more sandbox start worth? Once you exceed Boat.dev's included starts, a single `$0.03` start costs as much as **50 minutes** on its default 4-vCPU VM at `$0.036/hour`. On Namespace Cloud, Apple Silicon macOS instances provision at least **`6 vCPU / 14 GiB`** (`14,336 MiB`), and Hourglass records that effective provisioned shape in every cost receipt even when a smaller default request is sent. Catalog receipts estimate resource usage from [`providers.toml`](./providers.toml); start fees, billing minimums, and standby storage can change the bill. [Boat pricing](https://docs.boat.dev/pricing) · [Provider billing notes](./benchmarks/reuse/README.md#what-costs-money-between-tool-calls) · [Hourglass rate card](./providers.toml)
 
 ## Run the same benchmark
 
@@ -101,7 +101,7 @@ cargo build --release -p hourglass-cli
   --providers docker --iterations 30 --ledger :memory: --output bench-report.md
 ```
 
-To compare providers, configure credentials in `hourglass.toml` and pass any combination of the 10 provider IDs (`docker`, `fly`, `e2b`, `cloudflare`, `modal`, `daytona`, `blaxel`, `tensorlake`, `boat`, or `namespace`) to `--providers`, or add `--mode worker` to benchmark long-lived worker startup, health checks, drain, and teardown. [Provider configuration](./hourglass.example.toml) · [Cloudflare bridge](./bridges/cloudflare-worker/README.md) · [Modal bridge](./bridges/modal-node/README.md)
+To compare providers, configure credentials in `hourglass.toml` and pass any combination of provider IDs (`docker`, `fly`, `e2b`, `cloudflare`, `modal`, `daytona`, `blaxel`, `tensorlake`, `boat`, or `namespace`) to `--providers`, or add `--mode worker` to benchmark long-lived worker startup, health checks, drain, and teardown. [Provider configuration](./hourglass.example.toml) · [Cloudflare bridge](./bridges/cloudflare-worker/README.md) · [Modal bridge](./bridges/modal-node/README.md)
 
 To run your own workloads, route capability-gated sandboxes from the CLI, start `hourglass serve` for HTTP and SSE streaming, or attach `hourglass mcp` over stdio JSON-RPC to give an agent the same tools:
 
