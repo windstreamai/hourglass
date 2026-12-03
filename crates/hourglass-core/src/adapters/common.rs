@@ -210,146 +210,230 @@ pub(crate) const WINDOWS_WORKSPACE_ROOT: &str = r"C:\workspace";
 /// `32,767`-UTF-16-code-unit `SetEnvironmentVariableW` limit).
 pub(crate) const WINDOWS_MAX_INLINE_PAYLOAD_BYTES: usize = 16 * 1024;
 
-/// Constant zero-interpolation PowerShell script writing or appending `HG_IO_B64` bytes to `HG_IO_PATH`
-/// according to optional `HG_IO_MODE` (`"truncate"` default vs `"append"`), enforcing `C:\workspace\`
-/// confinement after `.NET [System.IO.Path]::GetFullPath` canonicalization and rejecting NTFS
-/// reparse points (junctions, mount points, and live/dangling symlinks) on `C:\workspace`, every
-/// ancestor directory, and the target file.
-pub(crate) const PS_WRITE_FILE_SCRIPT: &str = "\
+/// Shared Win32 handle-based, no-reparse `kernel32.dll` P/Invoke preamble (`System.Reflection.Emit`,
+/// zero `csc.exe` disk compilation) used by all Windows guest file I/O scripts so every ancestor
+/// directory from `C:\workspace` down is opened with `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT`
+/// (`35651584`) and held open without `FILE_SHARE_DELETE` (`share = 3`), kernel-blocking concurrent
+/// junction swaps while validating `GetFileInformationByHandleEx` (`!ReparsePoint`, `0x400`) and
+/// `GetFinalPathNameByHandleW` (`\\?\C:\workspace\...`) before any truncation, write, read, or delete.
+macro_rules! ps_win32_handle_io_preamble {
+    () => {
+        "\
 $ErrorActionPreference = 'Stop'\n\
-function Get-RawAttr([string]$t) {\n\
-    try { return [System.IO.File]::GetAttributes($t) }\n\
-    catch [System.IO.FileNotFoundException] { return $null }\n\
-    catch [System.IO.DirectoryNotFoundException] { return $null }\n\
+$M = [System.Runtime.InteropServices.Marshal]\n\
+$ab = [System.Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly((New-Object System.Reflection.AssemblyName('HgIo')), [System.Reflection.Emit.AssemblyBuilderAccess]::Run)\n\
+$tb = $ab.DefineDynamicModule('M').DefineType('K', 'Public,Abstract,Sealed')\n\
+function Add-K([string]$n, [Type]$r, [Type[]]$t) {\n\
+    $fn = $tb.DefinePInvokeMethod($n, 'kernel32.dll', 'Public,Static,PinvokeImpl', [System.Reflection.CallingConventions]::Standard, $r, $t, [System.Runtime.InteropServices.CallingConvention]::Winapi, [System.Runtime.InteropServices.CharSet]::Unicode)\n\
+    $fn.SetImplementationFlags($fn.GetMethodImplementationFlags() -bor [System.Reflection.MethodImplAttributes]::PreserveSig)\n\
 }\n\
+Add-K 'CreateDirectoryW' ([int]) @([IntPtr], [IntPtr])\n\
+Add-K 'CreateFileW' ([IntPtr]) @([IntPtr], [uint32], [uint32], [IntPtr], [uint32], [uint32], [IntPtr])\n\
+Add-K 'GetFileInformationByHandleEx' ([int]) @([IntPtr], [int], [IntPtr], [uint32])\n\
+Add-K 'GetFinalPathNameByHandleW' ([uint32]) @([IntPtr], [IntPtr], [uint32], [uint32])\n\
+Add-K 'SetFileInformationByHandle' ([int]) @([IntPtr], [int], [IntPtr], [uint32])\n\
+$K = $tb.CreateType()\n\
+function Ensure-Dir([string]$s) {\n\
+    $u = $M::StringToHGlobalUni($s)\n\
+    try { [void]$K::CreateDirectoryW($u, [IntPtr]::Zero) } finally { $M::FreeHGlobal($u) }\n\
+}\n\
+function Open-Raw([string]$s, [uint32]$ac, [uint32]$sh, [uint32]$dp, [uint32]$fl) {\n\
+    $u = $M::StringToHGlobalUni($s)\n\
+    try { $h = $K::CreateFileW($u, $ac, $sh, [IntPtr]::Zero, $dp, $fl, [IntPtr]::Zero) } finally { $M::FreeHGlobal($u) }\n\
+    New-Object Microsoft.Win32.SafeHandles.SafeFileHandle($h, $true)\n\
+}\n\
+function Get-Attr([Microsoft.Win32.SafeHandles.SafeFileHandle]$sh) {\n\
+    $b = $M::AllocHGlobal(48)\n\
+    try {\n\
+        if ($K::GetFileInformationByHandleEx($sh.DangerousGetHandle(), 0, $b, [uint32]40) -eq 0) { exit 2 }\n\
+        return [int]($M::ReadInt32($b, 32))\n\
+    } finally { $M::FreeHGlobal($b) }\n\
+}\n\
+function Get-Final([Microsoft.Win32.SafeHandles.SafeFileHandle]$sh) {\n\
+    $cap = [uint32]1024\n\
+    $b = $M::AllocHGlobal([int]($cap * 2))\n\
+    try {\n\
+        $n = $K::GetFinalPathNameByHandleW($sh.DangerousGetHandle(), $b, $cap, [uint32]0)\n\
+        if ($n -eq 0) { exit 2 }\n\
+        if ($n -ge $cap) {\n\
+            $M::FreeHGlobal($b)\n\
+            $cap = $n + [uint32]2\n\
+            $b = $M::AllocHGlobal([int]($cap * 2))\n\
+            $n = $K::GetFinalPathNameByHandleW($sh.DangerousGetHandle(), $b, $cap, [uint32]0)\n\
+            if ($n -eq 0 -or $n -ge $cap) { exit 2 }\n\
+        }\n\
+        return $M::PtrToStringUni($b, [int]$n)\n\
+    } finally { $M::FreeHGlobal($b) }\n\
+}\n"
+    };
+}
+
+/// Constant zero-interpolation PowerShell script writing or appending `HG_IO_B64` bytes to `HG_IO_PATH`
+/// according to optional `HG_IO_MODE` (`"truncate"` default vs `"append"`), using kernel-pinned
+/// ancestor directory handles (`!FILE_SHARE_DELETE`), `FILE_FLAG_OPEN_REPARSE_POINT`, non-truncating
+/// `OPEN_ALWAYS`, and `GetFinalPathNameByHandleW` verification before `$fs.SetLength(0)` / `$fs.Write`.
+pub(crate) const PS_WRITE_FILE_SCRIPT: &str = concat!(
+    ps_win32_handle_io_preamble!(),
+    "\
 $p = [Environment]::GetEnvironmentVariable('HG_IO_PATH')\n\
 $b64 = [Environment]::GetEnvironmentVariable('HG_IO_B64')\n\
 $mode = [Environment]::GetEnvironmentVariable('HG_IO_MODE')\n\
 if ([string]::IsNullOrEmpty($p) -or $p.StartsWith('\\')) { exit 2 }\n\
+$isAppend = if ($mode -eq 'append') { $true } elseif ([string]::IsNullOrEmpty($mode) -or $mode -eq 'truncate') { $false } else { exit 3 }\n\
 $full = [System.IO.Path]::GetFullPath($p)\n\
 if (-not $full.StartsWith('C:\\workspace\\', [System.StringComparison]::OrdinalIgnoreCase) -or $full.Length -le 13) { exit 2 }\n\
-$wsAttr = Get-RawAttr 'C:\\workspace'\n\
-if ($null -eq $wsAttr) {\n\
-    [void][System.IO.Directory]::CreateDirectory('C:\\workspace')\n\
-    $wsAttr = Get-RawAttr 'C:\\workspace'\n\
-}\n\
-if ($null -eq $wsAttr -or (($wsAttr -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) -or (($wsAttr -band [System.IO.FileAttributes]::Directory) -eq 0)) { exit 2 }\n\
-$parts = $full.Substring(13) -split '\\\\'\n\
-$cur = 'C:\\workspace'\n\
-for ($i = 0; $i -lt ($parts.Length - 1); $i++) {\n\
-    $cur = [System.IO.Path]::Combine($cur, $parts[$i])\n\
-    $a = Get-RawAttr $cur\n\
-    if ($null -eq $a) {\n\
-        [void][System.IO.Directory]::CreateDirectory($cur)\n\
-        $a = Get-RawAttr $cur\n\
-    }\n\
-    if ($null -eq $a -or (($a -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) -or (($a -band [System.IO.FileAttributes]::Directory) -eq 0)) { exit 2 }\n\
-}\n\
-$leafAttr = Get-RawAttr $full\n\
-if ($null -ne $leafAttr -and ((($leafAttr -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) -or (($leafAttr -band [System.IO.FileAttributes]::Directory) -ne 0))) { exit 2 }\n\
-$fileMode = if ($mode -eq 'append') {\n\
-    [System.IO.FileMode]::Append\n\
-} elseif ([string]::IsNullOrEmpty($mode) -or $mode -eq 'truncate') {\n\
-    [System.IO.FileMode]::Create\n\
-} else {\n\
-    exit 3\n\
-}\n\
-$bytes = if ([string]::IsNullOrEmpty($b64)) { [byte[]]@() } else { [Convert]::FromBase64String($b64) }\n\
-$fs = New-Object System.IO.FileStream($full, $fileMode, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)\n\
+$pinned = New-Object 'System.Collections.Generic.List[Microsoft.Win32.SafeHandles.SafeFileHandle]'\n\
 try {\n\
-    $chk = 'C:\\workspace'\n\
-    $ca = Get-RawAttr $chk\n\
-    if ($null -eq $ca -or (($ca -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) { exit 2 }\n\
-    foreach ($seg in $parts) {\n\
-        $chk = [System.IO.Path]::Combine($chk, $seg)\n\
-        $sa = Get-RawAttr $chk\n\
-        if ($null -eq $sa -or (($sa -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) { exit 2 }\n\
+    Ensure-Dir 'C:\\workspace'\n\
+    $hWs = Open-Raw 'C:\\workspace' ([uint32]128) ([uint32]3) ([uint32]3) ([uint32]35651584)\n\
+    if ($hWs.IsInvalid) { exit 2 }\n\
+    $pinned.Add($hWs)\n\
+    $wa = Get-Attr $hWs\n\
+    if ((($wa -band 0x400) -ne 0) -or (($wa -band 0x10) -eq 0)) { exit 2 }\n\
+    if (-not (Get-Final $hWs).TrimEnd('\\').Equals('\\\\?\\C:\\workspace', [System.StringComparison]::OrdinalIgnoreCase)) { exit 2 }\n\
+    $parts = $full.Substring(13) -split '\\\\'\n\
+    $cur = 'C:\\workspace'\n\
+    for ($i = 0; $i -lt ($parts.Length - 1); $i++) {\n\
+        $cur = [System.IO.Path]::Combine($cur, $parts[$i])\n\
+        Ensure-Dir $cur\n\
+        $hd = Open-Raw $cur ([uint32]128) ([uint32]3) ([uint32]3) ([uint32]35651584)\n\
+        if ($hd.IsInvalid) { exit 2 }\n\
+        $pinned.Add($hd)\n\
+        $da = Get-Attr $hd\n\
+        if ((($da -band 0x400) -ne 0) -or (($da -band 0x10) -eq 0)) { exit 2 }\n\
+        if (-not (Get-Final $hd).StartsWith('\\\\?\\C:\\workspace\\', [System.StringComparison]::OrdinalIgnoreCase)) { exit 2 }\n\
     }\n\
-    $fs.Write($bytes, 0, $bytes.Length)\n\
-    $fs.Flush()\n\
+    $hl = Open-Raw $full ([uint32]3221225472) ([uint32]0) ([uint32]4) ([uint32]2097280)\n\
+    if ($hl.IsInvalid) { exit 2 }\n\
+    try {\n\
+        $la = Get-Attr $hl\n\
+        if ((($la -band 0x400) -ne 0) -or (($la -band 0x10) -ne 0)) { exit 2 }\n\
+        if (-not (Get-Final $hl).StartsWith('\\\\?\\C:\\workspace\\', [System.StringComparison]::OrdinalIgnoreCase)) { exit 2 }\n\
+        $bytes = if ([string]::IsNullOrEmpty($b64)) { [byte[]]@() } else { [Convert]::FromBase64String($b64) }\n\
+        $fs = New-Object System.IO.FileStream($hl, [System.IO.FileAccess]::ReadWrite)\n\
+        try {\n\
+            if ($isAppend) {\n\
+                [void]$fs.Seek(0, [System.IO.SeekOrigin]::End)\n\
+            } else {\n\
+                $fs.SetLength(0)\n\
+                $fs.Position = 0\n\
+            }\n\
+            $fs.Write($bytes, 0, $bytes.Length)\n\
+            $fs.Flush()\n\
+        } finally {\n\
+            $fs.Dispose()\n\
+        }\n\
+    } finally {\n\
+        if (-not $hl.IsClosed) { $hl.Dispose() }\n\
+    }\n\
 } finally {\n\
-    $fs.Dispose()\n\
+    for ($j = $pinned.Count - 1; $j -ge 0; $j--) { $pinned[$j].Dispose() }\n\
 }\n\
-exit 0";
+exit 0"
+);
 
 /// Constant zero-interpolation PowerShell script reading `HG_IO_PATH` as base64 on stdout
-/// after verifying `C:\workspace\` canonical confinement and rejecting NTFS reparse points.
-pub(crate) const PS_READ_FILE_SCRIPT: &str = "\
-$ErrorActionPreference = 'Stop'\n\
-function Get-RawAttr([string]$t) {\n\
-    try { return [System.IO.File]::GetAttributes($t) }\n\
-    catch [System.IO.FileNotFoundException] { return $null }\n\
-    catch [System.IO.DirectoryNotFoundException] { return $null }\n\
-}\n\
+/// using kernel-pinned ancestor handles (`!FILE_SHARE_DELETE`) and `FILE_FLAG_OPEN_REPARSE_POINT`.
+pub(crate) const PS_READ_FILE_SCRIPT: &str = concat!(
+    ps_win32_handle_io_preamble!(),
+    "\
 $p = [Environment]::GetEnvironmentVariable('HG_IO_PATH')\n\
 if ([string]::IsNullOrEmpty($p) -or $p.StartsWith('\\')) { exit 2 }\n\
 $full = [System.IO.Path]::GetFullPath($p)\n\
 if (-not $full.StartsWith('C:\\workspace\\', [System.StringComparison]::OrdinalIgnoreCase) -or $full.Length -le 13) { exit 2 }\n\
-$wsAttr = Get-RawAttr 'C:\\workspace'\n\
-if ($null -eq $wsAttr) { exit 44 }\n\
-if ((($wsAttr -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) -or (($wsAttr -band [System.IO.FileAttributes]::Directory) -eq 0)) { exit 2 }\n\
-$parts = $full.Substring(13) -split '\\\\'\n\
-$cur = 'C:\\workspace'\n\
-for ($i = 0; $i -lt ($parts.Length - 1); $i++) {\n\
-    $cur = [System.IO.Path]::Combine($cur, $parts[$i])\n\
-    $a = Get-RawAttr $cur\n\
-    if ($null -eq $a) { exit 44 }\n\
-    if ((($a -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) -or (($a -band [System.IO.FileAttributes]::Directory) -eq 0)) { exit 2 }\n\
-}\n\
-$leafAttr = Get-RawAttr $full\n\
-if ($null -eq $leafAttr) { exit 44 }\n\
-if ((($leafAttr -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) -or (($leafAttr -band [System.IO.FileAttributes]::Directory) -ne 0)) { exit 2 }\n\
-$fs = New-Object System.IO.FileStream($full, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)\n\
+$pinned = New-Object 'System.Collections.Generic.List[Microsoft.Win32.SafeHandles.SafeFileHandle]'\n\
 try {\n\
-    $chk = 'C:\\workspace'\n\
-    $ca = Get-RawAttr $chk\n\
-    if ($null -eq $ca -or (($ca -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) { exit 2 }\n\
-    foreach ($seg in $parts) {\n\
-        $chk = [System.IO.Path]::Combine($chk, $seg)\n\
-        $sa = Get-RawAttr $chk\n\
-        if ($null -eq $sa -or (($sa -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) { exit 2 }\n\
+    $hWs = Open-Raw 'C:\\workspace' ([uint32]128) ([uint32]3) ([uint32]3) ([uint32]35651584)\n\
+    if ($hWs.IsInvalid) { exit 44 }\n\
+    $pinned.Add($hWs)\n\
+    $wa = Get-Attr $hWs\n\
+    if ((($wa -band 0x400) -ne 0) -or (($wa -band 0x10) -eq 0)) { exit 2 }\n\
+    if (-not (Get-Final $hWs).TrimEnd('\\').Equals('\\\\?\\C:\\workspace', [System.StringComparison]::OrdinalIgnoreCase)) { exit 2 }\n\
+    $parts = $full.Substring(13) -split '\\\\'\n\
+    $cur = 'C:\\workspace'\n\
+    for ($i = 0; $i -lt ($parts.Length - 1); $i++) {\n\
+        $cur = [System.IO.Path]::Combine($cur, $parts[$i])\n\
+        $hd = Open-Raw $cur ([uint32]128) ([uint32]3) ([uint32]3) ([uint32]35651584)\n\
+        if ($hd.IsInvalid) { exit 44 }\n\
+        $pinned.Add($hd)\n\
+        $da = Get-Attr $hd\n\
+        if ((($da -band 0x400) -ne 0) -or (($da -band 0x10) -eq 0)) { exit 2 }\n\
+        if (-not (Get-Final $hd).StartsWith('\\\\?\\C:\\workspace\\', [System.StringComparison]::OrdinalIgnoreCase)) { exit 2 }\n\
     }\n\
-    $ms = New-Object System.IO.MemoryStream\n\
+    $hl = Open-Raw $full ([uint32]2147483648) ([uint32]1) ([uint32]3) ([uint32]2097152)\n\
+    if ($hl.IsInvalid) { exit 44 }\n\
     try {\n\
-        $fs.CopyTo($ms)\n\
-        [Console]::Write([Convert]::ToBase64String($ms.ToArray()))\n\
+        $la = Get-Attr $hl\n\
+        if ((($la -band 0x400) -ne 0) -or (($la -band 0x10) -ne 0)) { exit 2 }\n\
+        if (-not (Get-Final $hl).StartsWith('\\\\?\\C:\\workspace\\', [System.StringComparison]::OrdinalIgnoreCase)) { exit 2 }\n\
+        $fs = New-Object System.IO.FileStream($hl, [System.IO.FileAccess]::Read)\n\
+        try {\n\
+            $ms = New-Object System.IO.MemoryStream\n\
+            try {\n\
+                $fs.CopyTo($ms)\n\
+                [Console]::Write([Convert]::ToBase64String($ms.ToArray()))\n\
+            } finally {\n\
+                $ms.Dispose()\n\
+            }\n\
+        } finally {\n\
+            $fs.Dispose()\n\
+        }\n\
     } finally {\n\
-        $ms.Dispose()\n\
+        if (-not $hl.IsClosed) { $hl.Dispose() }\n\
     }\n\
 } finally {\n\
-    $fs.Dispose()\n\
+    for ($j = $pinned.Count - 1; $j -ge 0; $j--) { $pinned[$j].Dispose() }\n\
 }\n\
-exit 0";
+exit 0"
+);
 
 /// Constant zero-interpolation PowerShell script removing `HG_IO_PATH` if present inside `C:\workspace\`
-/// while rejecting NTFS reparse points on `C:\workspace`, ancestors, and the target file.
-pub(crate) const PS_DELETE_FILE_SCRIPT: &str = "\
-$ErrorActionPreference = 'Stop'\n\
-function Get-RawAttr([string]$t) {\n\
-    try { return [System.IO.File]::GetAttributes($t) }\n\
-    catch [System.IO.FileNotFoundException] { return $null }\n\
-    catch [System.IO.DirectoryNotFoundException] { return $null }\n\
-}\n\
+/// via handle-pinned `SetFileInformationByHandle(FileDispositionInfo)` without following reparse points.
+pub(crate) const PS_DELETE_FILE_SCRIPT: &str = concat!(
+    ps_win32_handle_io_preamble!(),
+    "\
 $p = [Environment]::GetEnvironmentVariable('HG_IO_PATH')\n\
 if ([string]::IsNullOrEmpty($p) -or $p.StartsWith('\\')) { exit 2 }\n\
 $full = [System.IO.Path]::GetFullPath($p)\n\
 if (-not $full.StartsWith('C:\\workspace\\', [System.StringComparison]::OrdinalIgnoreCase) -or $full.Length -le 13) { exit 2 }\n\
-$wsAttr = Get-RawAttr 'C:\\workspace'\n\
-if ($null -eq $wsAttr) { exit 0 }\n\
-if ((($wsAttr -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) -or (($wsAttr -band [System.IO.FileAttributes]::Directory) -eq 0)) { exit 2 }\n\
-$parts = $full.Substring(13) -split '\\\\'\n\
-$cur = 'C:\\workspace'\n\
-for ($i = 0; $i -lt ($parts.Length - 1); $i++) {\n\
-    $cur = [System.IO.Path]::Combine($cur, $parts[$i])\n\
-    $a = Get-RawAttr $cur\n\
-    if ($null -eq $a) { exit 0 }\n\
-    if ((($a -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) -or (($a -band [System.IO.FileAttributes]::Directory) -eq 0)) { exit 2 }\n\
+$pinned = New-Object 'System.Collections.Generic.List[Microsoft.Win32.SafeHandles.SafeFileHandle]'\n\
+try {\n\
+    $hWs = Open-Raw 'C:\\workspace' ([uint32]128) ([uint32]3) ([uint32]3) ([uint32]35651584)\n\
+    if ($hWs.IsInvalid) { exit 0 }\n\
+    $pinned.Add($hWs)\n\
+    $wa = Get-Attr $hWs\n\
+    if ((($wa -band 0x400) -ne 0) -or (($wa -band 0x10) -eq 0)) { exit 2 }\n\
+    if (-not (Get-Final $hWs).TrimEnd('\\').Equals('\\\\?\\C:\\workspace', [System.StringComparison]::OrdinalIgnoreCase)) { exit 2 }\n\
+    $parts = $full.Substring(13) -split '\\\\'\n\
+    $cur = 'C:\\workspace'\n\
+    for ($i = 0; $i -lt ($parts.Length - 1); $i++) {\n\
+        $cur = [System.IO.Path]::Combine($cur, $parts[$i])\n\
+        $hd = Open-Raw $cur ([uint32]128) ([uint32]3) ([uint32]3) ([uint32]35651584)\n\
+        if ($hd.IsInvalid) { exit 0 }\n\
+        $pinned.Add($hd)\n\
+        $da = Get-Attr $hd\n\
+        if ((($da -band 0x400) -ne 0) -or (($da -band 0x10) -eq 0)) { exit 2 }\n\
+        if (-not (Get-Final $hd).StartsWith('\\\\?\\C:\\workspace\\', [System.StringComparison]::OrdinalIgnoreCase)) { exit 2 }\n\
+    }\n\
+    $hl = Open-Raw $full ([uint32]65664) ([uint32]7) ([uint32]3) ([uint32]35651584)\n\
+    if ($hl.IsInvalid) { exit 0 }\n\
+    try {\n\
+        $la = Get-Attr $hl\n\
+        if ((($la -band 0x400) -ne 0) -or (($la -band 0x10) -ne 0)) { exit 2 }\n\
+        if (-not (Get-Final $hl).StartsWith('\\\\?\\C:\\workspace\\', [System.StringComparison]::OrdinalIgnoreCase)) { exit 2 }\n\
+        $db = $M::AllocHGlobal(4)\n\
+        try {\n\
+            $M::WriteByte($db, 0, [byte]1)\n\
+            if ($K::SetFileInformationByHandle($hl.DangerousGetHandle(), 4, $db, [uint32]1) -eq 0) { exit 2 }\n\
+        } finally { $M::FreeHGlobal($db) }\n\
+    } finally {\n\
+        $hl.Dispose()\n\
+    }\n\
+} finally {\n\
+    for ($j = $pinned.Count - 1; $j -ge 0; $j--) { $pinned[$j].Dispose() }\n\
 }\n\
-$leafAttr = Get-RawAttr $full\n\
-if ($null -eq $leafAttr) { exit 0 }\n\
-if ((($leafAttr -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) -or (($leafAttr -band [System.IO.FileAttributes]::Directory) -ne 0)) { exit 2 }\n\
-[System.IO.File]::Delete($full)\n\
-exit 0";
+exit 0"
+);
 
 /// Constant zero-interpolation PowerShell bootstrap executing `HG_EXEC_EXE` + `HG_EXEC_ARGS_LINE`
 /// in `HG_EXEC_CWD` via `.NET [System.Diagnostics.Process]` after removing all `HG_EXEC_*`
@@ -1459,24 +1543,28 @@ mod tests {
             decode_powershell_utf16le_b64(&write_argv[4]).expect("decode PS_WRITE_FILE_SCRIPT");
         assert_eq!(decoded_write, PS_WRITE_FILE_SCRIPT);
         assert!(decoded_write.contains("HG_IO_MODE"));
-        assert!(decoded_write.contains("[System.IO.FileMode]::Append"));
-        assert!(decoded_write.contains("[System.IO.FileAttributes]::ReparsePoint"));
+        assert!(decoded_write.contains("CreateFileW"));
+        assert!(decoded_write.contains("GetFinalPathNameByHandleW"));
+        assert!(decoded_write.contains("$fs.SetLength(0)"));
         assert!(decoded_write.contains("$fs.Dispose()"));
-        assert!(write_argv[4].len() < 8_000);
+        assert!(!decoded_write.contains("FileMode]::Create"));
+        assert!(write_argv[4].len() < 16_000);
 
         let read_argv = build_powershell_encoded_argv(PS_READ_FILE_SCRIPT);
         let decoded_read =
             decode_powershell_utf16le_b64(&read_argv[4]).expect("decode PS_READ_FILE_SCRIPT");
         assert_eq!(decoded_read, PS_READ_FILE_SCRIPT);
-        assert!(decoded_read.contains("[System.IO.FileAttributes]::ReparsePoint"));
-        assert!(read_argv[4].len() < 8_000);
+        assert!(decoded_read.contains("CreateFileW"));
+        assert!(decoded_read.contains("GetFinalPathNameByHandleW"));
+        assert!(read_argv[4].len() < 16_000);
 
         let del_argv = build_powershell_encoded_argv(PS_DELETE_FILE_SCRIPT);
         let decoded_del =
             decode_powershell_utf16le_b64(&del_argv[4]).expect("decode PS_DELETE_FILE_SCRIPT");
         assert_eq!(decoded_del, PS_DELETE_FILE_SCRIPT);
-        assert!(decoded_del.contains("[System.IO.FileAttributes]::ReparsePoint"));
-        assert!(del_argv[4].len() < 8_000);
+        assert!(decoded_del.contains("SetFileInformationByHandle"));
+        assert!(decoded_del.contains("GetFinalPathNameByHandleW"));
+        assert!(del_argv[4].len() < 16_000);
 
         assert_eq!(WINDOWS_MAX_INLINE_PAYLOAD_BYTES, 16 * 1024);
         let max_b64 = BASE64_STANDARD.encode(vec![0xABu8; WINDOWS_MAX_INLINE_PAYLOAD_BYTES]);

@@ -673,8 +673,14 @@ impl DaytonaWindowsProvider {
             parsed.disk,
         );
         let observed_resources = partial_resources.resolve_with_tier(known_tier.as_ref());
+        let has_explicit_state = parsed
+            .state
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
         let state = map_daytona_state(parsed.state.as_deref());
-        let is_active = !matches!(state, SandboxState::Stopped | SandboxState::Failed);
+        let is_inactive = matches!(state, SandboxState::Stopped | SandboxState::Failed);
+        let should_meter = has_explicit_state && !is_inactive;
         let now = Instant::now();
         let recovered = DaytonaWindowsSession {
             mode: fallback_mode,
@@ -684,9 +690,9 @@ impl DaytonaWindowsProvider {
             observed_resources,
             guest_env: BTreeMap::new(),
             accumulated_active_ms: 0,
-            active_since: is_active.then_some(now),
-            last_billed_at: is_active.then_some(now),
-            paused_at: (!is_active).then_some(now),
+            active_since: should_meter.then_some(now),
+            last_billed_at: should_meter.then_some(now),
+            paused_at: is_inactive.then_some(now),
         };
 
         let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
@@ -1107,13 +1113,16 @@ fn parse_partial_daytona_resources(
 }
 
 fn map_daytona_state(raw: Option<&str>) -> SandboxState {
-    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("started") | Some("running") | None => SandboxState::Running,
-        Some("creating") | Some("starting") | Some("pending") => SandboxState::Pending,
-        Some("stopping") | Some("draining") => SandboxState::Draining,
-        Some("stopped") | Some("archived") | Some("destroyed") | Some("deleted") => {
-            SandboxState::Stopped
-        }
+    match raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("started" | "running") => SandboxState::Running,
+        Some("creating" | "starting" | "pending") | None => SandboxState::Pending,
+        Some("stopping" | "draining") => SandboxState::Draining,
+        Some("stopped" | "archived" | "destroyed" | "deleted") => SandboxState::Stopped,
         _ => SandboxState::Failed,
     }
 }
@@ -2163,8 +2172,14 @@ impl SandboxProvider for DaytonaWindowsProvider {
             .as_deref()
             .map(|u| u.trim().trim_end_matches('/').to_string())
             .filter(|u| !u.is_empty());
+        let has_explicit_state = parsed
+            .state
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
         let state = map_daytona_state(parsed.state.as_deref());
         let is_inactive = matches!(state, SandboxState::Stopped | SandboxState::Failed);
+        let should_start_meter = has_explicit_state && !is_inactive;
 
         let (observed, active_ms, metered_ms) = {
             let now = Instant::now();
@@ -2205,13 +2220,13 @@ impl SandboxProvider for DaytonaWindowsProvider {
                         existing.paused_at = Some(now);
                         (closed_active, billed)
                     }
-                    (None, false) => {
+                    (None, false) if has_explicit_state => {
                         existing.paused_at = None;
                         existing.active_since = Some(now);
                         existing.last_billed_at = Some(now);
                         (existing.accumulated_active_ms.max(1), 0)
                     }
-                    (None, true) => (existing.accumulated_active_ms.max(1), 0),
+                    (None, _) => (existing.accumulated_active_ms.max(1), 0),
                 };
                 (resolved_obs, active, billed)
             } else {
@@ -2226,8 +2241,8 @@ impl SandboxProvider for DaytonaWindowsProvider {
                         observed_resources: initial_obs.clone(),
                         guest_env: BTreeMap::new(),
                         accumulated_active_ms: u64::from(is_inactive),
-                        active_since: (!is_inactive).then_some(now),
-                        last_billed_at: (!is_inactive).then_some(now),
+                        active_since: should_start_meter.then_some(now),
+                        last_billed_at: should_start_meter.then_some(now),
                         paused_at: is_inactive.then_some(now),
                     },
                 );
@@ -4384,7 +4399,8 @@ mod tests {
                     v["command"].as_str().unwrap().strip_prefix(prefix).unwrap(),
                 )
                 .unwrap();
-                assert!(decoded_ps.contains("[System.IO.FileAttributes]::ReparsePoint"));
+                assert!(decoded_ps.contains("CreateFileW"));
+                assert!(decoded_ps.contains("GetFinalPathNameByHandleW"));
                 let target = v["env"]["HG_IO_PATH"].as_str().unwrap().to_string();
 
                 if *self.workspace_root_is_junction.lock().unwrap()
@@ -4609,5 +4625,181 @@ mod tests {
         assert_eq!(st.receipt.resources.vcpu, 4.0);
         assert_eq!(st.receipt.resources.memory_mb, 8_192);
         assert!(st.receipt.resources.disk_gb_seconds.unwrap_or(0.0) > 0.0);
+    }
+
+    #[tokio::test]
+    async fn daytona_windows_missing_lifecycle_requires_explicit_running_and_never_resumes_paused_meter(
+    ) {
+        let server = MockServer::start().await;
+        let create_seq = Arc::new(AtomicUsize::new(0));
+        let deleted_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let state_2: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(Some("started".to_string())));
+
+        struct MissingStateCreate(Arc<AtomicUsize>);
+        impl Respond for MissingStateCreate {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                let idx = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+                // Both creates omit `state` on POST /sandbox!
+                ResponseTemplate::new(201).set_body_json(json!({
+                    "id": format!("dtn_missing_lc_{idx}")
+                }))
+            }
+        }
+
+        struct MissingStateDelete(Arc<Mutex<Vec<String>>>);
+        impl Respond for MissingStateDelete {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let id = req.url.path().rsplit('/').next().unwrap().to_string();
+                self.0.lock().unwrap().push(id);
+                ResponseTemplate::new(200)
+            }
+        }
+
+        struct MissingStateGet1(Arc<Mutex<Vec<String>>>);
+        impl Respond for MissingStateGet1 {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                if self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|d| d == "dtn_missing_lc_1")
+                {
+                    ResponseTemplate::new(404)
+                } else {
+                    // Omits `state` on startup polls too -> never confirms Running.
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "id": "dtn_missing_lc_1"
+                    }))
+                }
+            }
+        }
+
+        struct MissingStateGet2 {
+            state: Arc<Mutex<Option<String>>>,
+            deleted: Arc<Mutex<Vec<String>>>,
+        }
+        impl Respond for MissingStateGet2 {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                if self
+                    .deleted
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|d| d == "dtn_missing_lc_2")
+                {
+                    return ResponseTemplate::new(404);
+                }
+                match self.state.lock().unwrap().clone() {
+                    Some(st) => ResponseTemplate::new(200).set_body_json(json!({
+                        "id": "dtn_missing_lc_2",
+                        "state": st
+                    })),
+                    None => ResponseTemplate::new(200).set_body_json(json!({
+                        "id": "dtn_missing_lc_2"
+                    })),
+                }
+            }
+        }
+
+        struct StopState2(Arc<Mutex<Option<String>>>);
+        impl Respond for StopState2 {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                *self.0.lock().unwrap() = Some("stopped".to_string());
+                ResponseTemplate::new(200)
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path("/api/sandbox"))
+            .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+            .respond_with(MissingStateCreate(Arc::clone(&create_seq)))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/api/sandbox/dtn_missing_lc_1"))
+            .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+            .respond_with(MissingStateGet1(Arc::clone(&deleted_ids)))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/api/sandbox/dtn_missing_lc_2"))
+            .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+            .respond_with(MissingStateGet2 {
+                state: Arc::clone(&state_2),
+                deleted: Arc::clone(&deleted_ids),
+            })
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/api/sandbox/dtn_missing_lc_2/stop"))
+            .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+            .respond_with(StopState2(Arc::clone(&state_2)))
+            .mount(&server)
+            .await;
+
+        for idx in 1..=2 {
+            Mock::given(method("DELETE"))
+                .and(path(format!("/api/sandbox/dtn_missing_lc_{idx}")))
+                .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+                .respond_with(MissingStateDelete(Arc::clone(&deleted_ids)))
+                .mount(&server)
+                .await;
+        }
+
+        let provider = daytona_windows_for(&server.uri());
+        let worker_req = CreateSandboxRequest::worker(
+            "windows-small",
+            vec![
+                "powershell.exe".into(),
+                "-NoProfile".into(),
+                "-Command".into(),
+                "Start-Sleep -Seconds 30".into(),
+            ],
+        );
+
+        // 1. Missing `state` on both POST /sandbox and GET polls fails closed with ProvisionTimeout + cleanup.
+        let err1 = provider.spawn_worker(&worker_req).await.unwrap_err();
+        assert_eq!(err1.failure_code(), FailureCode::ProvisionTimeout);
+        assert_eq!(err1.diagnostic_step(), DiagnosticStep::Provision);
+        assert_eq!(
+            deleted_ids.lock().unwrap().as_slice(),
+            &["dtn_missing_lc_1"]
+        );
+
+        // 2. Missing `state` on POST /sandbox polls GET until explicit `"started"`, then after confirmed
+        //    stop a `status()` response omitting `state` reports `Pending` and does NOT resume metering.
+        let spawned = provider
+            .spawn_worker(&worker_req)
+            .await
+            .expect("explicit started on GET poll succeeds");
+        let sbx2 = spawned.data.sandbox_id;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let drained = provider.drain(&sbx2).await.expect("confirmed stop");
+        assert_eq!(drained.data.state, SandboxState::Stopped);
+        let frozen_active = drained.data.active_duration_ms.expect("frozen active_ms");
+
+        // Upstream status response omits `state` (`None`).
+        *state_2.lock().unwrap() = None;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let st_missing_1 = provider
+            .status(&sbx2)
+            .await
+            .expect("status with missing state");
+        assert_eq!(st_missing_1.data.state, SandboxState::Pending);
+        assert_eq!(st_missing_1.data.active_duration_ms, Some(frozen_active));
+        assert_eq!(st_missing_1.receipt.resources.vcpu_seconds, 0.0);
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let st_missing_2 = provider
+            .status(&sbx2)
+            .await
+            .expect("second status with missing state");
+        assert_eq!(st_missing_2.data.state, SandboxState::Pending);
+        assert_eq!(st_missing_2.data.active_duration_ms, Some(frozen_active));
+        assert_eq!(st_missing_2.receipt.resources.vcpu_seconds, 0.0);
     }
 }

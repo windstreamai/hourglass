@@ -477,13 +477,14 @@ impl NamespaceWindowsProvider {
         })?;
 
         let resources = extract_resources_from_envelope(&parsed, &fallback_resources);
-        let state = map_namespace_state(
-            parsed
-                .metadata
-                .as_ref()
-                .and_then(|m| m.lifecycle.as_deref()),
-        );
-        let is_active = !matches!(state, SandboxState::Stopped | SandboxState::Failed);
+        let raw_lifecycle = parsed
+            .metadata
+            .as_ref()
+            .and_then(|m| m.lifecycle.as_deref());
+        let has_explicit_lifecycle = raw_lifecycle.map(str::trim).is_some_and(|s| !s.is_empty());
+        let state = map_namespace_state(raw_lifecycle);
+        let is_inactive = matches!(state, SandboxState::Stopped | SandboxState::Failed);
+        let should_meter = has_explicit_lifecycle && !is_inactive;
         let command_endpoint = normalize_endpoint(
             parsed
                 .extended_metadata
@@ -496,9 +497,9 @@ impl NamespaceWindowsProvider {
             resources,
             guest_env: BTreeMap::new(),
             accumulated_active_ms: 0,
-            active_since: is_active.then_some(now),
-            last_billed_at: is_active.then_some(now),
-            paused_at: (!is_active).then_some(now),
+            active_since: should_meter.then_some(now),
+            last_billed_at: should_meter.then_some(now),
+            paused_at: is_inactive.then_some(now),
         };
 
         let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
@@ -1035,15 +1036,16 @@ fn decode_connect_bytes_field(raw: &str) -> Vec<u8> {
 }
 
 fn map_namespace_state(raw: Option<&str>) -> SandboxState {
-    match raw.map(|s| s.trim().to_ascii_uppercase()).as_deref() {
-        Some("READY") | Some("RUNNING") | None => SandboxState::Running,
-        Some("ACCEPTED") | Some("CREATE_PENDING") | Some("STARTING") => SandboxState::Pending,
-        Some("SUSPENDING") | Some("STOPPING") | Some("DRAINING") | Some("DESTROYING") => {
-            SandboxState::Draining
-        }
-        Some("SUSPENDED") | Some("DESTROYED") | Some("STOPPED") | Some("TERMINATED") => {
-            SandboxState::Stopped
-        }
+    match raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_uppercase())
+        .as_deref()
+    {
+        Some("READY" | "RUNNING") => SandboxState::Running,
+        Some("ACCEPTED" | "CREATE_PENDING" | "STARTING") | None => SandboxState::Pending,
+        Some("SUSPENDING" | "STOPPING" | "DRAINING" | "DESTROYING") => SandboxState::Draining,
+        Some("SUSPENDED" | "DESTROYED" | "STOPPED" | "TERMINATED") => SandboxState::Stopped,
         _ => SandboxState::Failed,
     }
 }
@@ -1336,9 +1338,7 @@ impl SandboxProvider for NamespaceWindowsProvider {
             };
 
             effective_resources = extract_resources_from_envelope(&wait_env, &effective_resources);
-            if let Some(lc) = wait_env.metadata.and_then(|m| m.lifecycle) {
-                lifecycle = Some(lc);
-            }
+            lifecycle = wait_env.metadata.and_then(|m| m.lifecycle);
             if command_endpoint.is_none() {
                 command_endpoint = normalize_endpoint(
                     wait_env
@@ -1931,6 +1931,10 @@ impl SandboxProvider for NamespaceWindowsProvider {
         })?;
         resources_spec = extract_resources_from_envelope(&parsed, &resources_spec);
         let lifecycle = parsed.metadata.as_ref().and_then(|m| m.lifecycle.clone());
+        let has_explicit_lifecycle = lifecycle
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
         let recovered_endpoint = normalize_endpoint(
             parsed
                 .extended_metadata
@@ -1938,6 +1942,7 @@ impl SandboxProvider for NamespaceWindowsProvider {
         );
         let state = map_namespace_state(lifecycle.as_deref());
         let is_inactive = matches!(state, SandboxState::Stopped | SandboxState::Failed);
+        let should_start_meter = has_explicit_lifecycle && !is_inactive;
 
         let (active_ms, metered_ms) = {
             let now = Instant::now();
@@ -1977,13 +1982,13 @@ impl SandboxProvider for NamespaceWindowsProvider {
                         existing.paused_at = Some(now);
                         (closed_active, billed)
                     }
-                    (None, false) => {
+                    (None, false) if has_explicit_lifecycle => {
                         existing.paused_at = None;
                         existing.active_since = Some(now);
                         existing.last_billed_at = Some(now);
                         (existing.accumulated_active_ms.max(1), 0)
                     }
-                    (None, true) => (existing.accumulated_active_ms.max(1), 0),
+                    (None, _) => (existing.accumulated_active_ms.max(1), 0),
                 }
             } else {
                 guard.insert(
@@ -1994,8 +1999,8 @@ impl SandboxProvider for NamespaceWindowsProvider {
                         resources: resources_spec.clone(),
                         guest_env: BTreeMap::new(),
                         accumulated_active_ms: u64::from(is_inactive),
-                        active_since: (!is_inactive).then_some(now),
-                        last_billed_at: (!is_inactive).then_some(now),
+                        active_since: should_start_meter.then_some(now),
+                        last_billed_at: should_start_meter.then_some(now),
                         paused_at: is_inactive.then_some(now),
                     },
                 );
@@ -4064,5 +4069,177 @@ mod tests {
         let destroyed = router.destroy(&sbx_id).await.expect("destroy suspended");
         assert_eq!(destroyed.receipt.resources.vcpu_seconds, 0.0);
         assert_eq!(destroyed.receipt.cost.catalog_estimated_cost_usd, 0.0);
+    }
+
+    #[tokio::test]
+    async fn namespace_windows_missing_lifecycle_requires_explicit_ready_and_never_resumes_paused_meter(
+    ) {
+        let server = MockServer::start().await;
+        let create_seq = Arc::new(Mutex::new(0usize));
+        let destroyed_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let status_2: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(Some("READY".to_string())));
+
+        struct MissingLcCreate(Arc<Mutex<usize>>);
+        impl Respond for MissingLcCreate {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                let mut g = self.0.lock().unwrap();
+                *g += 1;
+                // Omits `status` / `lifecycle` on CreateInstance.
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "metadata": {
+                        "instanceId": format!("nsc_missing_lc_{}", *g)
+                    }
+                }))
+            }
+        }
+
+        struct MissingLcWait;
+        impl Respond for MissingLcWait {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let id = v["instanceId"].as_str().unwrap_or("");
+                if id == "nsc_missing_lc_1" {
+                    // Omits `status` on WaitInstanceSync too -> must fail closed.
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "metadata": { "instanceId": id }
+                    }))
+                } else {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "metadata": { "instanceId": id, "status": "READY" }
+                    }))
+                }
+            }
+        }
+
+        struct MissingLcSuspend(Arc<Mutex<Option<String>>>);
+        impl Respond for MissingLcSuspend {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                *self.0.lock().unwrap() = Some("SUSPENDED".to_string());
+                ResponseTemplate::new(200).set_body_json(json!({}))
+            }
+        }
+
+        struct MissingLcDescribe {
+            status_2: Arc<Mutex<Option<String>>>,
+            destroyed: Arc<Mutex<Vec<String>>>,
+        }
+        impl Respond for MissingLcDescribe {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let id = v["instanceId"].as_str().unwrap_or("");
+                if self.destroyed.lock().unwrap().iter().any(|d| d == id) {
+                    return ResponseTemplate::new(200).set_body_json(json!({
+                        "metadata": { "instanceId": id, "status": "DESTROYED" }
+                    }));
+                }
+                match self.status_2.lock().unwrap().clone() {
+                    Some(st) => ResponseTemplate::new(200).set_body_json(json!({
+                        "metadata": { "instanceId": id, "status": st }
+                    })),
+                    None => ResponseTemplate::new(200).set_body_json(json!({
+                        "metadata": { "instanceId": id }
+                    })),
+                }
+            }
+        }
+
+        struct MissingLcDestroy(Arc<Mutex<Vec<String>>>);
+        impl Respond for MissingLcDestroy {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let id = v["instanceId"].as_str().unwrap().to_string();
+                self.0.lock().unwrap().push(id);
+                ResponseTemplate::new(200).set_body_json(json!({}))
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path(CREATE_INSTANCE_PATH))
+            .and(bearer_token(TEST_NS_WIN_TOKEN))
+            .respond_with(MissingLcCreate(Arc::clone(&create_seq)))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path(WAIT_INSTANCE_SYNC_PATH))
+            .and(bearer_token(TEST_NS_WIN_TOKEN))
+            .respond_with(MissingLcWait)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path(SUSPEND_INSTANCE_PATH))
+            .and(bearer_token(TEST_NS_WIN_TOKEN))
+            .respond_with(MissingLcSuspend(Arc::clone(&status_2)))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path(DESCRIBE_INSTANCE_PATH))
+            .and(bearer_token(TEST_NS_WIN_TOKEN))
+            .respond_with(MissingLcDescribe {
+                status_2: Arc::clone(&status_2),
+                destroyed: Arc::clone(&destroyed_ids),
+            })
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path(DESTROY_INSTANCE_PATH))
+            .and(bearer_token(TEST_NS_WIN_TOKEN))
+            .respond_with(MissingLcDestroy(Arc::clone(&destroyed_ids)))
+            .mount(&server)
+            .await;
+
+        let provider = build_test_provider(server.uri());
+        let worker_req = CreateSandboxRequest::worker(
+            "windows-server-2022",
+            vec![
+                "powershell.exe".into(),
+                "-NoProfile".into(),
+                "-Command".into(),
+                "Start-Sleep -Seconds 30".into(),
+            ],
+        );
+
+        // 1. Missing lifecycle on both CreateInstance and WaitInstanceSync fails closed + destroys instance.
+        let err1 = provider.spawn_worker(&worker_req).await.unwrap_err();
+        assert_eq!(err1.failure_code(), FailureCode::ProvisionTimeout);
+        assert_eq!(err1.diagnostic_step(), DiagnosticStep::Provision);
+        assert_eq!(
+            destroyed_ids.lock().unwrap().as_slice(),
+            &["nsc_missing_lc_1"]
+        );
+
+        // 2. Missing lifecycle on CreateInstance enters WaitInstanceSync -> explicit READY succeeds;
+        //    after confirmed suspend, a DescribeInstance omitting lifecycle reports Pending and does NOT resume metering.
+        let spawned = provider
+            .spawn_worker(&worker_req)
+            .await
+            .expect("explicit READY on WaitInstanceSync succeeds");
+        let sbx2 = spawned.data.sandbox_id;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let drained = provider.drain(&sbx2).await.expect("confirmed suspend");
+        assert_eq!(drained.data.state, SandboxState::Stopped);
+        let frozen_active = drained.data.active_duration_ms.expect("frozen active_ms");
+
+        *status_2.lock().unwrap() = None;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let st_missing_1 = provider
+            .status(&sbx2)
+            .await
+            .expect("status with missing lifecycle");
+        assert_eq!(st_missing_1.data.state, SandboxState::Pending);
+        assert_eq!(st_missing_1.data.active_duration_ms, Some(frozen_active));
+        assert_eq!(st_missing_1.receipt.resources.vcpu_seconds, 0.0);
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let st_missing_2 = provider
+            .status(&sbx2)
+            .await
+            .expect("second status with missing lifecycle");
+        assert_eq!(st_missing_2.data.state, SandboxState::Pending);
+        assert_eq!(st_missing_2.data.active_duration_ms, Some(frozen_active));
+        assert_eq!(st_missing_2.receipt.resources.vcpu_seconds, 0.0);
     }
 }
