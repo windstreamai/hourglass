@@ -88,8 +88,14 @@ struct DaytonaWindowsSession {
     toolbox_base_url: Option<String>,
     observed_resources: Option<ResourceSpec>,
     guest_env: BTreeMap<String, String>,
-    created_at: Instant,
-    last_billed_at: Instant,
+    accumulated_active_ms: u64,
+    active_since: Option<Instant>,
+    last_billed_at: Option<Instant>,
+    paused_at: Option<Instant>,
+}
+
+fn duration_ms_between(earlier: Instant, later: Instant) -> u64 {
+    u64::try_from(later.saturating_duration_since(earlier).as_millis()).unwrap_or(u64::MAX)
 }
 
 impl DaytonaWindowsSession {
@@ -279,19 +285,104 @@ impl DaytonaWindowsProvider {
         }
     }
 
-    fn take_incremental_uptime_ms(&self, sandbox_id: &str) -> Option<u64> {
+    fn record_active_operation_ms(
+        &self,
+        sandbox_id: &str,
+        op_started: Instant,
+        op_ms: u64,
+        had_session: bool,
+    ) -> u64 {
         let now = Instant::now();
         let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
-        let session = guard.get_mut(sandbox_id)?;
-        let delta = u64::try_from(
-            now.saturating_duration_since(session.last_billed_at)
-                .as_millis(),
-        )
-        .unwrap_or(u64::MAX);
-        if now > session.last_billed_at {
-            session.last_billed_at = now;
+        let Some(session) = guard.get_mut(sandbox_id) else {
+            return op_ms;
+        };
+        if !had_session {
+            if session.active_since.is_none() {
+                session.active_since = Some(op_started.min(now));
+            }
+            session.last_billed_at = Some(now);
+            return op_ms;
         }
-        Some(delta)
+        if session.active_since.is_some() {
+            let delta = session
+                .last_billed_at
+                .map(|t| duration_ms_between(t, now))
+                .unwrap_or(op_ms);
+            if session.last_billed_at.is_none_or(|t| now > t) {
+                session.last_billed_at = Some(now);
+            }
+            delta
+        } else if session.paused_at.is_some_and(|p| op_started < p) {
+            0
+        } else {
+            session.paused_at = None;
+            session.active_since = Some(op_started.min(now));
+            session.last_billed_at = Some(now);
+            op_ms
+        }
+    }
+
+    fn pause_session_on_drain(
+        &self,
+        sandbox_id: &str,
+        drain_ms: u64,
+        observed: Option<ResourceSpec>,
+    ) -> u64 {
+        let now = Instant::now();
+        let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.get_mut(sandbox_id) {
+            if let Some(since) = existing.active_since.take() {
+                existing.accumulated_active_ms = existing
+                    .accumulated_active_ms
+                    .saturating_add(duration_ms_between(since, now))
+                    .max(1);
+                existing.paused_at = Some(now);
+                existing
+                    .last_billed_at
+                    .take()
+                    .map(|t| duration_ms_between(t, now))
+                    .unwrap_or(drain_ms)
+            } else {
+                existing.last_billed_at = None;
+                if existing.paused_at.is_none() {
+                    existing.paused_at = Some(now);
+                }
+                0
+            }
+        } else {
+            guard.insert(
+                sandbox_id.to_string(),
+                DaytonaWindowsSession {
+                    mode: WorkloadMode::Worker,
+                    toolbox_base_url: None,
+                    observed_resources: observed,
+                    guest_env: BTreeMap::new(),
+                    accumulated_active_ms: drain_ms.max(1),
+                    active_since: None,
+                    last_billed_at: None,
+                    paused_at: Some(now),
+                },
+            );
+            drain_ms
+        }
+    }
+
+    fn finish_session_teardown_ms(&self, sandbox_id: &str, teardown_ms: u64) -> u64 {
+        let now = Instant::now();
+        let removed = self
+            .sessions
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(sandbox_id);
+        match removed {
+            Some(s) if s.active_since.is_some() => s
+                .last_billed_at
+                .map(|t| duration_ms_between(t, now))
+                .unwrap_or(teardown_ms),
+            Some(_) => 0,
+            None => teardown_ms,
+        }
     }
 
     fn require_command_mode(
@@ -478,14 +569,18 @@ impl DaytonaWindowsProvider {
             parsed.snapshot.as_deref(),
             None,
         );
+        let state = map_daytona_state(parsed.state.as_deref());
+        let is_active = !matches!(state, SandboxState::Stopped | SandboxState::Failed);
         let now = Instant::now();
         let recovered = DaytonaWindowsSession {
             mode: fallback_mode,
             toolbox_base_url,
             observed_resources,
             guest_env: BTreeMap::new(),
-            created_at: now,
-            last_billed_at: now,
+            accumulated_active_ms: 0,
+            active_since: is_active.then_some(now),
+            last_billed_at: is_active.then_some(now),
+            paused_at: (!is_active).then_some(now),
         };
 
         let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
@@ -994,6 +1089,8 @@ impl SandboxProvider for DaytonaWindowsProvider {
             .filter(|u| !u.is_empty());
 
         if is_daytona_terminal_error_state(current_state.as_deref()) {
+            self.best_effort_cleanup_sandbox(&api_base, &api_key, &created.id)
+                .await;
             let err = HourglassError::provider(
                 PROVIDER_ID,
                 FailureCode::Provider5xx,
@@ -1015,30 +1112,31 @@ impl SandboxProvider for DaytonaWindowsProvider {
                 if attempt > 0 {
                     tokio::time::sleep(self.provision_poll_interval).await;
                 }
-                let check = self
-                    .http
-                    .get(&get_url)
-                    .bearer_auth(&api_key)
-                    .send()
-                    .await
-                    .map_err(|err| {
+                let check = match self.http.get(&get_url).bearer_auth(&api_key).send().await {
+                    Ok(resp) => resp,
+                    Err(err) => {
+                        self.best_effort_cleanup_sandbox(&api_base, &api_key, &created.id)
+                            .await;
                         let hg_err = map_reqwest_transport_error(
                             PROVIDER_ID,
                             &err,
                             DiagnosticStep::Provision,
                         );
-                        self.attach_failure_receipt(
+                        return Err(self.attach_failure_receipt(
                             hg_err,
-                            Some(created.id.clone()),
+                            Some(created.id),
                             req.mode,
                             operation,
                             &metered_resources,
-                        )
-                    })?;
+                        ));
+                    }
+                };
 
                 if !check.status().is_success() {
                     let code = check.status().as_u16();
                     let _ = check.bytes().await;
+                    self.best_effort_cleanup_sandbox(&api_base, &api_key, &created.id)
+                        .await;
                     let hg_err = map_upstream_http_status(
                         PROVIDER_ID,
                         code,
@@ -1047,27 +1145,32 @@ impl SandboxProvider for DaytonaWindowsProvider {
                     );
                     return Err(self.attach_failure_receipt(
                         hg_err,
-                        Some(created.id.clone()),
+                        Some(created.id),
                         req.mode,
                         operation,
                         &metered_resources,
                     ));
                 }
 
-                let info: DaytonaGetResponse = check.json().await.map_err(|_| {
-                    let err = HourglassError::provider(
-                        PROVIDER_ID,
-                        FailureCode::Provider5xx,
-                        DiagnosticStep::Provision,
-                    );
-                    self.attach_failure_receipt(
-                        err,
-                        Some(created.id.clone()),
-                        req.mode,
-                        operation,
-                        &metered_resources,
-                    )
-                })?;
+                let info: DaytonaGetResponse = match check.json().await {
+                    Ok(parsed) => parsed,
+                    Err(_) => {
+                        self.best_effort_cleanup_sandbox(&api_base, &api_key, &created.id)
+                            .await;
+                        let err = HourglassError::provider(
+                            PROVIDER_ID,
+                            FailureCode::Provider5xx,
+                            DiagnosticStep::Provision,
+                        );
+                        return Err(self.attach_failure_receipt(
+                            err,
+                            Some(created.id),
+                            req.mode,
+                            operation,
+                            &metered_resources,
+                        ));
+                    }
+                };
 
                 if let Some(obs) = resolve_observed_daytona_resources(
                     info.cpu,
@@ -1091,6 +1194,8 @@ impl SandboxProvider for DaytonaWindowsProvider {
                 }
 
                 if is_daytona_terminal_error_state(info.state.as_deref()) {
+                    self.best_effort_cleanup_sandbox(&api_base, &api_key, &created.id)
+                        .await;
                     let err = HourglassError::provider(
                         PROVIDER_ID,
                         FailureCode::Provider5xx,
@@ -1113,6 +1218,8 @@ impl SandboxProvider for DaytonaWindowsProvider {
             }
 
             if !became_running {
+                self.best_effort_cleanup_sandbox(&api_base, &api_key, &created.id)
+                    .await;
                 let err = HourglassError::provider(
                     PROVIDER_ID,
                     FailureCode::ProvisionTimeout,
@@ -1159,8 +1266,10 @@ impl SandboxProvider for DaytonaWindowsProvider {
                     toolbox_base_url: session_toolbox,
                     observed_resources,
                     guest_env: guest_env_ref.clone(),
-                    created_at: ready_at,
-                    last_billed_at: ready_at,
+                    accumulated_active_ms: 0,
+                    active_since: Some(ready_at),
+                    last_billed_at: Some(ready_at),
+                    paused_at: None,
                 },
             );
 
@@ -1412,13 +1521,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
             }
         };
         let exec_ms = elapsed_ms(started).max(1);
-        let metered_ms = if had_session {
-            self.take_incremental_uptime_ms(sandbox_id)
-                .unwrap_or(exec_ms)
-        } else {
-            let _ = self.take_incremental_uptime_ms(sandbox_id);
-            exec_ms
-        };
+        let metered_ms = self.record_active_operation_ms(sandbox_id, started, exec_ms, had_session);
 
         let output = ExecOutput {
             exit_code: parsed.exit_code,
@@ -1558,13 +1661,8 @@ impl SandboxProvider for DaytonaWindowsProvider {
         }
         let _ = response.bytes().await;
         let file_io_ms = elapsed_ms(started).max(1);
-        let metered_ms = if had_session {
-            self.take_incremental_uptime_ms(sandbox_id)
-                .unwrap_or(file_io_ms)
-        } else {
-            let _ = self.take_incremental_uptime_ms(sandbox_id);
-            file_io_ms
-        };
+        let metered_ms =
+            self.record_active_operation_ms(sandbox_id, started, file_io_ms, had_session);
         let timings = ReceiptTimings {
             file_io_ms: Some(file_io_ms),
             ..ReceiptTimings::default()
@@ -1705,13 +1803,8 @@ impl SandboxProvider for DaytonaWindowsProvider {
             })?
             .to_vec();
         let file_io_ms = elapsed_ms(started).max(1);
-        let metered_ms = if had_session {
-            self.take_incremental_uptime_ms(sandbox_id)
-                .unwrap_or(file_io_ms)
-        } else {
-            let _ = self.take_incremental_uptime_ms(sandbox_id);
-            file_io_ms
-        };
+        let metered_ms =
+            self.record_active_operation_ms(sandbox_id, started, file_io_ms, had_session);
         let timings = ReceiptTimings {
             file_io_ms: Some(file_io_ms),
             ..ReceiptTimings::default()
@@ -1817,7 +1910,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
                 &prelim_metered,
             )
         })?;
-        let observed = resolve_observed_daytona_resources(
+        let mut observed = resolve_observed_daytona_resources(
             parsed.cpu,
             parsed.memory_mb,
             parsed.memory,
@@ -1832,45 +1925,77 @@ impl SandboxProvider for DaytonaWindowsProvider {
             .as_deref()
             .map(|u| u.trim().trim_end_matches('/').to_string())
             .filter(|u| !u.is_empty());
+        let state = map_daytona_state(parsed.state.as_deref());
+        let is_inactive = matches!(state, SandboxState::Stopped | SandboxState::Failed);
 
-        let metered_ms = if session.is_some() {
-            if observed.is_some() || recovered_toolbox.is_some() {
-                if let Some(existing) = self
-                    .sessions
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get_mut(sandbox_id)
-                {
-                    if observed.is_some() {
-                        existing.observed_resources = observed.clone();
-                    }
-                    if existing.toolbox_base_url.is_none() {
-                        existing.toolbox_base_url = recovered_toolbox;
-                    }
-                }
-            }
-            self.take_incremental_uptime_ms(sandbox_id).unwrap_or(0)
-        } else {
+        let (active_ms, metered_ms) = {
             let now = Instant::now();
-            self.sessions
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .entry(sandbox_id.to_string())
-                .or_insert_with(|| DaytonaWindowsSession {
-                    mode,
-                    toolbox_base_url: recovered_toolbox,
-                    observed_resources: observed.clone(),
-                    guest_env: BTreeMap::new(),
-                    created_at: now,
-                    last_billed_at: now,
-                });
-            0
+            let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = guard.get_mut(sandbox_id) {
+                if observed.is_some() {
+                    existing.observed_resources = observed.clone();
+                } else {
+                    observed = existing.observed_resources.clone();
+                }
+                if existing.toolbox_base_url.is_none() {
+                    existing.toolbox_base_url = recovered_toolbox;
+                }
+                match (existing.active_since, is_inactive) {
+                    (Some(since), false) => {
+                        let active = existing
+                            .accumulated_active_ms
+                            .saturating_add(duration_ms_between(since, now))
+                            .max(1);
+                        let billed = existing
+                            .last_billed_at
+                            .map(|t| duration_ms_between(t, now))
+                            .unwrap_or(0);
+                        if existing.last_billed_at.is_none_or(|t| now > t) {
+                            existing.last_billed_at = Some(now);
+                        }
+                        (active, billed)
+                    }
+                    (Some(since), true) => {
+                        let closed_active = existing
+                            .accumulated_active_ms
+                            .saturating_add(duration_ms_between(since, now))
+                            .max(1);
+                        let billed = existing
+                            .last_billed_at
+                            .take()
+                            .map(|t| duration_ms_between(t, now))
+                            .unwrap_or(0);
+                        existing.accumulated_active_ms = closed_active;
+                        existing.active_since = None;
+                        existing.paused_at = Some(now);
+                        (closed_active, billed)
+                    }
+                    (None, false) if state == SandboxState::Running => {
+                        existing.paused_at = None;
+                        existing.active_since = Some(now);
+                        existing.last_billed_at = Some(now);
+                        (existing.accumulated_active_ms.max(1), 0)
+                    }
+                    (None, _) => (existing.accumulated_active_ms.max(1), 0),
+                }
+            } else {
+                guard.insert(
+                    sandbox_id.to_string(),
+                    DaytonaWindowsSession {
+                        mode,
+                        toolbox_base_url: recovered_toolbox,
+                        observed_resources: observed.clone(),
+                        guest_env: BTreeMap::new(),
+                        accumulated_active_ms: u64::from(is_inactive),
+                        active_since: (!is_inactive).then_some(now),
+                        last_billed_at: (!is_inactive).then_some(now),
+                        paused_at: is_inactive.then_some(now),
+                    },
+                );
+                (1, 0)
+            }
         };
 
-        let active_ms = session
-            .as_ref()
-            .map(|s| elapsed_ms(s.created_at).max(1))
-            .unwrap_or(1);
         let metered_spec = observed
             .clone()
             .unwrap_or_else(default_daytona_windows_resources);
@@ -1878,7 +2003,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
             sandbox_id: parsed.id,
             provider_id: PROVIDER_ID.to_string(),
             mode,
-            state: map_daytona_state(parsed.state.as_deref()),
+            state,
             exit_code: None,
             active_duration_ms: Some(active_ms),
             failure_code: None,
@@ -1968,9 +2093,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
         }
         let _ = response.bytes().await;
         let drain_ms = elapsed_ms(started).max(1);
-        let metered_ms = self
-            .take_incremental_uptime_ms(sandbox_id)
-            .unwrap_or(drain_ms);
+        let metered_ms = self.pause_session_on_drain(sandbox_id, drain_ms, observed.clone());
         let status_out = SandboxStatus {
             sandbox_id: sandbox_id.to_string(),
             provider_id: PROVIDER_ID.to_string(),
@@ -2051,13 +2174,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
         if response.status() == reqwest::StatusCode::NOT_FOUND && session.is_some() {
             let _ = response.bytes().await;
             let teardown_ms = elapsed_ms(started).max(1);
-            let metered_ms = self
-                .take_incremental_uptime_ms(sandbox_id)
-                .unwrap_or(teardown_ms);
-            self.sessions
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(sandbox_id);
+            let metered_ms = self.finish_session_teardown_ms(sandbox_id, teardown_ms);
             let timings = ReceiptTimings {
                 teardown_ms: Some(teardown_ms),
                 ..ReceiptTimings::default()
@@ -2196,13 +2313,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
         }
 
         let teardown_ms = elapsed_ms(started).max(1);
-        let metered_ms = self
-            .take_incremental_uptime_ms(sandbox_id)
-            .unwrap_or(teardown_ms);
-        self.sessions
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(sandbox_id);
+        let metered_ms = self.finish_session_teardown_ms(sandbox_id, teardown_ms);
 
         let timings = ReceiptTimings {
             teardown_ms: Some(teardown_ms),
@@ -3335,6 +3446,354 @@ mod tests {
                 "dtn_custom_gate_3",
                 "dtn_custom_gate_4",
                 "dtn_custom_gate_5",
+            ]
+        );
+        assert_eq!(provider.active_session_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn daytona_windows_drain_freezes_uptime_metering_and_resume_restarts_without_stopped_gap()
+    {
+        let server = MockServer::start().await;
+        let create_seq = Arc::new(AtomicUsize::new(0));
+        let states: Arc<Mutex<BTreeMap<String, String>>> = Arc::new(Mutex::new(BTreeMap::new()));
+
+        struct LifecycleCreateResponder {
+            seq: Arc<AtomicUsize>,
+            states: Arc<Mutex<BTreeMap<String, String>>>,
+        }
+        impl Respond for LifecycleCreateResponder {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                let idx = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+                let id = format!("dtn_win_freeze_{idx}");
+                self.states
+                    .lock()
+                    .unwrap()
+                    .insert(id.clone(), "started".to_string());
+                ResponseTemplate::new(201).set_body_json(json!({
+                    "id": id,
+                    "state": "started"
+                }))
+            }
+        }
+
+        struct LifecycleStopResponder(Arc<Mutex<BTreeMap<String, String>>>);
+        impl Respond for LifecycleStopResponder {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let segments: Vec<&str> = req.url.path().split('/').collect();
+                let id = segments[segments.len() - 2];
+                self.0
+                    .lock()
+                    .unwrap()
+                    .insert(id.to_string(), "stopped".to_string());
+                ResponseTemplate::new(200)
+            }
+        }
+
+        struct LifecycleGetResponder(Arc<Mutex<BTreeMap<String, String>>>);
+        impl Respond for LifecycleGetResponder {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let id = req.url.path().rsplit('/').next().unwrap();
+                match self.0.lock().unwrap().get(id).map(String::as_str) {
+                    Some("deleted_404") | None => ResponseTemplate::new(404),
+                    Some(st) => ResponseTemplate::new(200).set_body_json(json!({
+                        "id": id,
+                        "state": st
+                    })),
+                }
+            }
+        }
+
+        struct LifecycleDeleteResponder(Arc<Mutex<BTreeMap<String, String>>>);
+        impl Respond for LifecycleDeleteResponder {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let id = req.url.path().rsplit('/').next().unwrap();
+                self.0
+                    .lock()
+                    .unwrap()
+                    .insert(id.to_string(), "deleted_404".to_string());
+                ResponseTemplate::new(200)
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path("/api/sandbox"))
+            .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+            .respond_with(LifecycleCreateResponder {
+                seq: Arc::clone(&create_seq),
+                states: Arc::clone(&states),
+            })
+            .mount(&server)
+            .await;
+
+        for idx in 1..=2 {
+            Mock::given(method("POST"))
+                .and(path(format!("/api/sandbox/dtn_win_freeze_{idx}/stop")))
+                .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+                .respond_with(LifecycleStopResponder(Arc::clone(&states)))
+                .mount(&server)
+                .await;
+
+            Mock::given(method("GET"))
+                .and(path(format!("/api/sandbox/dtn_win_freeze_{idx}")))
+                .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+                .respond_with(LifecycleGetResponder(Arc::clone(&states)))
+                .mount(&server)
+                .await;
+
+            Mock::given(method("DELETE"))
+                .and(path(format!("/api/sandbox/dtn_win_freeze_{idx}")))
+                .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+                .respond_with(LifecycleDeleteResponder(Arc::clone(&states)))
+                .mount(&server)
+                .await;
+        }
+
+        let provider = Arc::new(daytona_windows_for(&server.uri()));
+        let ledger = Arc::new(LocalLedgerSink::in_memory().expect("in-memory ledger"));
+        let router = SandboxRouter::builder()
+            .provider(provider as Arc<dyn SandboxProvider>)
+            .receipt_sink(Arc::clone(&ledger) as Arc<dyn ReceiptSink>)
+            .default_strategy(RoutingStrategySpec::Explicit {
+                provider: PROVIDER_ID.to_string(),
+            })
+            .build();
+
+        let worker_req = CreateSandboxRequest::worker(
+            "windows-small",
+            vec![
+                "powershell.exe".into(),
+                "-NoProfile".into(),
+                "-Command".into(),
+                "Start-Sleep -Seconds 30".into(),
+            ],
+        );
+
+        // 1. spawn_worker -> drain -> sleep(60ms) -> status -> sleep(60ms) -> status -> destroy
+        let spawned1 = router
+            .spawn_worker(&worker_req, None)
+            .await
+            .expect("spawn worker 1");
+        let sbx1 = spawned1.data.sandbox_id;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let drained1 = router.drain(&sbx1).await.expect("drain worker 1");
+        assert_eq!(drained1.data.state, SandboxState::Stopped);
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let st1 = router.status(&sbx1).await.expect("post-drain status 1");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let st2 = router.status(&sbx1).await.expect("post-drain status 2");
+        let destroyed1 = router.destroy(&sbx1).await.expect("post-drain destroy");
+
+        assert_eq!(st1.data.state, SandboxState::Stopped);
+        assert_eq!(st2.data.state, SandboxState::Stopped);
+        let frozen_active_ms = st1.data.active_duration_ms.expect("status 1 active_ms");
+        assert_eq!(
+            st2.data.active_duration_ms,
+            Some(frozen_active_ms),
+            "active_duration_ms must remain frozen while stopped across post-drain status polls"
+        );
+
+        for (label, rcpt) in [
+            ("post-drain status 1", &st1.receipt),
+            ("post-drain status 2", &st2.receipt),
+            ("post-drain destroy", &destroyed1.receipt),
+        ] {
+            assert_eq!(rcpt.resources.vcpu_seconds, 0.0, "{label} vcpu_seconds");
+            assert_eq!(
+                rcpt.resources.memory_gb_seconds, 0.0,
+                "{label} memory_gb_seconds"
+            );
+            assert_eq!(
+                rcpt.cost.catalog_estimated_cost_usd, 0.0,
+                "{label} catalog_estimated_cost_usd"
+            );
+        }
+
+        let persisted1 = ledger
+            .list_receipts(&ReceiptFilter::new().with_sandbox_id(&sbx1))
+            .expect("list sbx1 receipts");
+        assert_eq!(persisted1.len(), 5);
+        for rcpt in &persisted1[2..] {
+            assert_eq!(rcpt.resources.vcpu_seconds, 0.0);
+            assert_eq!(rcpt.resources.memory_gb_seconds, 0.0);
+            assert_eq!(rcpt.cost.catalog_estimated_cost_usd, 0.0);
+        }
+
+        // 2. Resume transition (Stopped -> Running on status) restarts clock at resume instant
+        //    without billing or accumulating the stopped gap.
+        let spawned2 = router
+            .spawn_worker(&worker_req, None)
+            .await
+            .expect("spawn worker 2");
+        let sbx2 = spawned2.data.sandbox_id;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        router.drain(&sbx2).await.expect("drain worker 2");
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let stopped_poll = router.status(&sbx2).await.expect("stopped status");
+        let paused_active = stopped_poll
+            .data
+            .active_duration_ms
+            .expect("paused active_ms");
+        assert_eq!(stopped_poll.receipt.resources.vcpu_seconds, 0.0);
+        assert_eq!(stopped_poll.receipt.cost.catalog_estimated_cost_usd, 0.0);
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        states
+            .lock()
+            .unwrap()
+            .insert(sbx2.clone(), "started".to_string());
+
+        let resume_poll = router.status(&sbx2).await.expect("resumed status");
+        assert_eq!(resume_poll.data.state, SandboxState::Running);
+        assert_eq!(resume_poll.data.active_duration_ms, Some(paused_active));
+        assert_eq!(resume_poll.receipt.resources.vcpu_seconds, 0.0);
+        assert_eq!(resume_poll.receipt.resources.memory_gb_seconds, 0.0);
+        assert_eq!(resume_poll.receipt.cost.catalog_estimated_cost_usd, 0.0);
+
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        let post_resume_poll = router
+            .status(&sbx2)
+            .await
+            .expect("post-resume active status");
+        let resumed_active = post_resume_poll
+            .data
+            .active_duration_ms
+            .expect("resumed active_ms");
+        assert!(
+            resumed_active > paused_active && resumed_active < paused_active + 110,
+            "resumed active_duration_ms ({resumed_active}) must advance from paused ({paused_active}) without counting the 160ms stopped gap"
+        );
+        assert!(post_resume_poll.receipt.resources.vcpu_seconds >= 0.03);
+        assert!(
+            post_resume_poll.receipt.resources.vcpu_seconds < 0.11,
+            "post-resume vcpu_seconds ({}) must bill only resumed runtime, not the stopped interval",
+            post_resume_poll.receipt.resources.vcpu_seconds
+        );
+        assert!(post_resume_poll.receipt.cost.catalog_estimated_cost_usd > 0.0);
+
+        router.destroy(&sbx2).await.expect("destroy worker 2");
+    }
+
+    #[tokio::test]
+    async fn daytona_windows_post_allocation_provision_failures_clean_up_allocated_sandboxes() {
+        let server = MockServer::start().await;
+        let create_seq = Arc::new(AtomicUsize::new(0));
+        let deleted_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        struct FailCreateResponder(Arc<AtomicUsize>);
+        impl Respond for FailCreateResponder {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                let idx = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+                let id = format!("dtn_cleanup_{idx}");
+                let initial_state = if idx == 4 { "error" } else { "creating" };
+                ResponseTemplate::new(201).set_body_json(json!({
+                    "id": id,
+                    "state": initial_state
+                }))
+            }
+        }
+
+        struct FailGetResponder(Arc<Mutex<Vec<String>>>);
+        impl Respond for FailGetResponder {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let id = req.url.path().rsplit('/').next().unwrap();
+                if self.0.lock().unwrap().iter().any(|d| d == id) {
+                    return ResponseTemplate::new(404);
+                }
+                match id {
+                    "dtn_cleanup_1" => ResponseTemplate::new(200).set_body_json(json!({
+                        "id": id,
+                        "state": "creating"
+                    })),
+                    "dtn_cleanup_2" => {
+                        ResponseTemplate::new(502).set_body_string("poll gateway error")
+                    }
+                    "dtn_cleanup_3" => ResponseTemplate::new(200).set_body_json(json!({
+                        "id": id,
+                        "state": "build_failed"
+                    })),
+                    _ => ResponseTemplate::new(404),
+                }
+            }
+        }
+
+        struct FailDeleteResponder(Arc<Mutex<Vec<String>>>);
+        impl Respond for FailDeleteResponder {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let id = req.url.path().rsplit('/').next().unwrap().to_string();
+                self.0.lock().unwrap().push(id);
+                ResponseTemplate::new(200)
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path("/api/sandbox"))
+            .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+            .respond_with(FailCreateResponder(Arc::clone(&create_seq)))
+            .mount(&server)
+            .await;
+
+        for idx in 1..=4 {
+            Mock::given(method("GET"))
+                .and(path(format!("/api/sandbox/dtn_cleanup_{idx}")))
+                .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+                .respond_with(FailGetResponder(Arc::clone(&deleted_ids)))
+                .mount(&server)
+                .await;
+
+            Mock::given(method("DELETE"))
+                .and(path(format!("/api/sandbox/dtn_cleanup_{idx}")))
+                .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+                .respond_with(FailDeleteResponder(Arc::clone(&deleted_ids)))
+                .mount(&server)
+                .await;
+        }
+
+        let provider = daytona_windows_for(&server.uri());
+        let req = CreateSandboxRequest::command("windows-small");
+
+        // 1. Poll exhaustion (ProvisionTimeout) cleans up allocated sandbox via DELETE.
+        let err_timeout = provider.create(&req).await.unwrap_err();
+        assert_eq!(err_timeout.failure_code(), FailureCode::ProvisionTimeout);
+        assert_eq!(err_timeout.diagnostic_step(), DiagnosticStep::Provision);
+        assert_eq!(
+            err_timeout.receipt().unwrap().sandbox_id.as_deref(),
+            Some("dtn_cleanup_1")
+        );
+        assert_eq!(deleted_ids.lock().unwrap().as_slice(), &["dtn_cleanup_1"]);
+
+        // 2. Upstream HTTP 502 during startup poll cleans up allocated sandbox via DELETE.
+        let err_poll_502 = provider.create(&req).await.unwrap_err();
+        assert_eq!(err_poll_502.failure_code(), FailureCode::Provider5xx);
+        assert_eq!(err_poll_502.diagnostic_step(), DiagnosticStep::Provision);
+        assert_eq!(
+            deleted_ids.lock().unwrap().as_slice(),
+            &["dtn_cleanup_1", "dtn_cleanup_2"]
+        );
+
+        // 3. Terminal "build_failed" observed during poll cleans up allocated sandbox via DELETE.
+        let err_poll_term = provider.create(&req).await.unwrap_err();
+        assert_eq!(err_poll_term.failure_code(), FailureCode::Provider5xx);
+        assert_eq!(err_poll_term.diagnostic_step(), DiagnosticStep::Provision);
+        assert_eq!(
+            deleted_ids.lock().unwrap().as_slice(),
+            &["dtn_cleanup_1", "dtn_cleanup_2", "dtn_cleanup_3"]
+        );
+
+        // 4. Immediate terminal "error" on POST /sandbox cleans up allocated sandbox via DELETE.
+        let err_init_term = provider.create(&req).await.unwrap_err();
+        assert_eq!(err_init_term.failure_code(), FailureCode::Provider5xx);
+        assert_eq!(err_init_term.diagnostic_step(), DiagnosticStep::Provision);
+        assert_eq!(
+            deleted_ids.lock().unwrap().as_slice(),
+            &[
+                "dtn_cleanup_1",
+                "dtn_cleanup_2",
+                "dtn_cleanup_3",
+                "dtn_cleanup_4"
             ]
         );
         assert_eq!(provider.active_session_count(), 0);

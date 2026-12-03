@@ -56,6 +56,8 @@ const RUN_COMMAND_PATH: &str = "/namespace.cloud.compute.v1beta.CommandService/R
 
 const MIN_WINDOWS_VCPU: u32 = 1;
 const MIN_WINDOWS_MEMORY_MB: u64 = 2_048;
+const MAX_WINDOWS_VCPU: u32 = 32;
+const MAX_WINDOWS_MEMORY_MB: u64 = 131_072;
 const DEFAULT_TEARDOWN_POLL_INTERVAL_MS: u64 = 200;
 const DEFAULT_TEARDOWN_MAX_POLLS: u32 = 100;
 
@@ -65,8 +67,14 @@ struct NamespaceWindowsSession {
     command_endpoint: Option<String>,
     resources: ResourceSpec,
     guest_env: BTreeMap<String, String>,
-    created_at: Instant,
-    last_billed_at: Instant,
+    accumulated_active_ms: u64,
+    active_since: Option<Instant>,
+    last_billed_at: Option<Instant>,
+    paused_at: Option<Instant>,
+}
+
+fn duration_ms_between(earlier: Instant, later: Instant) -> u64 {
+    u64::try_from(later.saturating_duration_since(earlier).as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Namespace Cloud Windows [`SandboxProvider`] (`Windows`, `MicroVm`, `Uptime`).
@@ -142,6 +150,14 @@ impl NamespaceWindowsProvider {
     pub fn with_pricing_catalog(mut self, catalog: PricingCatalog) -> Self {
         self.pricing_catalog = Some(catalog);
         self
+    }
+
+    /// Returns the number of currently tracked sandbox sessions in memory.
+    pub fn active_session_count(&self) -> usize {
+        self.sessions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     #[cfg(test)]
@@ -460,6 +476,13 @@ impl NamespaceWindowsProvider {
         })?;
 
         let resources = extract_resources_from_envelope(&parsed, &fallback_resources);
+        let state = map_namespace_state(
+            parsed
+                .metadata
+                .as_ref()
+                .and_then(|m| m.lifecycle.as_deref()),
+        );
+        let is_active = !matches!(state, SandboxState::Stopped | SandboxState::Failed);
         let command_endpoint = normalize_endpoint(
             parsed
                 .extended_metadata
@@ -471,8 +494,10 @@ impl NamespaceWindowsProvider {
             command_endpoint,
             resources,
             guest_env: BTreeMap::new(),
-            created_at: now,
-            last_billed_at: now,
+            accumulated_active_ms: 0,
+            active_since: is_active.then_some(now),
+            last_billed_at: is_active.then_some(now),
+            paused_at: (!is_active).then_some(now),
         };
 
         let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
@@ -480,6 +505,58 @@ impl NamespaceWindowsProvider {
             .entry(instance_id.to_string())
             .or_insert_with(|| recovered.clone());
         Ok(entry.clone())
+    }
+
+    async fn best_effort_destroy_instance(&self, base_url: &str, token: &str, instance_id: &str) {
+        let destroy_url = format!("{base_url}{DESTROY_INSTANCE_PATH}");
+        let Ok(resp) = self
+            .http
+            .post(&destroy_url)
+            .bearer_auth(token)
+            .header("Connect-Protocol-Version", "1")
+            .json(&NamespaceInstanceIdRequest { instance_id })
+            .send()
+            .await
+        else {
+            return;
+        };
+        let status = resp.status();
+        let _ = resp.bytes().await;
+        if status == reqwest::StatusCode::NOT_FOUND || !status.is_success() {
+            return;
+        }
+
+        let desc_url = format!("{base_url}{DESCRIBE_INSTANCE_PATH}");
+        let poll_cap = self.teardown_max_polls.clamp(1, 5);
+        for attempt in 0..poll_cap {
+            let Ok(desc_resp) = self
+                .http
+                .post(&desc_url)
+                .bearer_auth(token)
+                .header("Connect-Protocol-Version", "1")
+                .json(&NamespaceInstanceIdRequest { instance_id })
+                .send()
+                .await
+            else {
+                break;
+            };
+            if desc_resp.status() == reqwest::StatusCode::NOT_FOUND
+                || !desc_resp.status().is_success()
+            {
+                let _ = desc_resp.bytes().await;
+                break;
+            }
+            let Ok(env) = desc_resp.json::<NamespaceInstanceEnvelope>().await else {
+                break;
+            };
+            let lifecycle = env.metadata.as_ref().and_then(|m| m.lifecycle.as_deref());
+            if is_terminal_destroyed_lifecycle(lifecycle) {
+                break;
+            }
+            if attempt + 1 < poll_cap {
+                tokio::time::sleep(self.teardown_poll_interval).await;
+            }
+        }
     }
 
     fn session(&self, sandbox_id: &str) -> Option<NamespaceWindowsSession> {
@@ -490,19 +567,104 @@ impl NamespaceWindowsProvider {
             .cloned()
     }
 
-    fn take_incremental_uptime_ms(&self, sandbox_id: &str) -> Option<u64> {
+    fn record_active_operation_ms(
+        &self,
+        sandbox_id: &str,
+        op_started: Instant,
+        op_ms: u64,
+        had_session: bool,
+    ) -> u64 {
         let now = Instant::now();
         let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
-        let session = guard.get_mut(sandbox_id)?;
-        let delta = u64::try_from(
-            now.saturating_duration_since(session.last_billed_at)
-                .as_millis(),
-        )
-        .unwrap_or(u64::MAX);
-        if now > session.last_billed_at {
-            session.last_billed_at = now;
+        let Some(session) = guard.get_mut(sandbox_id) else {
+            return op_ms;
+        };
+        if !had_session {
+            if session.active_since.is_none() {
+                session.active_since = Some(op_started.min(now));
+            }
+            session.last_billed_at = Some(now);
+            return op_ms;
         }
-        Some(delta)
+        if session.active_since.is_some() {
+            let delta = session
+                .last_billed_at
+                .map(|t| duration_ms_between(t, now))
+                .unwrap_or(op_ms);
+            if session.last_billed_at.is_none_or(|t| now > t) {
+                session.last_billed_at = Some(now);
+            }
+            delta
+        } else if session.paused_at.is_some_and(|p| op_started < p) {
+            0
+        } else {
+            session.paused_at = None;
+            session.active_since = Some(op_started.min(now));
+            session.last_billed_at = Some(now);
+            op_ms
+        }
+    }
+
+    fn pause_session_on_drain(
+        &self,
+        sandbox_id: &str,
+        drain_ms: u64,
+        resources: ResourceSpec,
+    ) -> u64 {
+        let now = Instant::now();
+        let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.get_mut(sandbox_id) {
+            if let Some(since) = existing.active_since.take() {
+                existing.accumulated_active_ms = existing
+                    .accumulated_active_ms
+                    .saturating_add(duration_ms_between(since, now))
+                    .max(1);
+                existing.paused_at = Some(now);
+                existing
+                    .last_billed_at
+                    .take()
+                    .map(|t| duration_ms_between(t, now))
+                    .unwrap_or(drain_ms)
+            } else {
+                existing.last_billed_at = None;
+                if existing.paused_at.is_none() {
+                    existing.paused_at = Some(now);
+                }
+                0
+            }
+        } else {
+            guard.insert(
+                sandbox_id.to_string(),
+                NamespaceWindowsSession {
+                    mode: WorkloadMode::Worker,
+                    command_endpoint: None,
+                    resources,
+                    guest_env: BTreeMap::new(),
+                    accumulated_active_ms: drain_ms.max(1),
+                    active_since: None,
+                    last_billed_at: None,
+                    paused_at: Some(now),
+                },
+            );
+            drain_ms
+        }
+    }
+
+    fn finish_session_teardown_ms(&self, sandbox_id: &str, teardown_ms: u64) -> u64 {
+        let now = Instant::now();
+        let removed = self
+            .sessions
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(sandbox_id);
+        match removed {
+            Some(s) if s.active_since.is_some() => s
+                .last_billed_at
+                .map(|t| duration_ms_between(t, now))
+                .unwrap_or(teardown_ms),
+            Some(_) => 0,
+            None => teardown_ms,
+        }
     }
 
     fn require_command_mode(
@@ -725,13 +887,38 @@ fn default_namespace_windows_resources() -> ResourceSpec {
     ResourceSpec::new(f64::from(MIN_WINDOWS_VCPU), MIN_WINDOWS_MEMORY_MB)
 }
 
-fn provisioned_namespace_windows_resources(requested: &ResourceSpec) -> ResourceSpec {
-    let vcpu = (requested.vcpu.ceil().max(0.0) as u32).max(MIN_WINDOWS_VCPU);
-    let memory_mb = requested.memory_mb.max(MIN_WINDOWS_MEMORY_MB);
+fn max_namespace_windows_resources() -> ResourceSpec {
+    ResourceSpec {
+        vcpu: f64::from(MAX_WINDOWS_VCPU),
+        memory_mb: MAX_WINDOWS_MEMORY_MB,
+        disk_mb: None,
+    }
+}
+
+fn provisioned_namespace_windows_resources(
+    requested: &ResourceSpec,
+    min_resources: Option<&ResourceSpec>,
+) -> ResourceSpec {
+    let min_vcpu_req = min_resources
+        .map(|m| m.vcpu)
+        .filter(|&v| v.is_finite() && v > 0.0)
+        .unwrap_or(0.0);
+    let req_vcpu = if requested.vcpu.is_finite() && requested.vcpu > 0.0 {
+        requested.vcpu
+    } else {
+        0.0
+    };
+    let target_vcpu = req_vcpu.max(min_vcpu_req);
+    let vcpu = (target_vcpu.ceil() as u32).clamp(MIN_WINDOWS_VCPU, MAX_WINDOWS_VCPU);
+    let min_mem_req = min_resources.map(|m| m.memory_mb).unwrap_or(0);
+    let memory_mb = requested
+        .memory_mb
+        .max(min_mem_req)
+        .clamp(MIN_WINDOWS_MEMORY_MB, MAX_WINDOWS_MEMORY_MB);
     ResourceSpec {
         vcpu: f64::from(vcpu),
         memory_mb,
-        disk_mb: requested.disk_mb,
+        disk_mb: None,
     }
 }
 
@@ -759,13 +946,13 @@ fn extract_resources_from_envelope(
             ResourceSpec {
                 vcpu,
                 memory_mb,
-                disk_mb: fallback.disk_mb,
+                disk_mb: None,
             }
         }
         None => ResourceSpec {
             vcpu: fallback.vcpu.max(f64::from(MIN_WINDOWS_VCPU)),
             memory_mb: fallback.memory_mb.max(MIN_WINDOWS_MEMORY_MB),
-            disk_mb: fallback.disk_mb,
+            disk_mb: None,
         },
     }
 }
@@ -816,6 +1003,10 @@ impl SandboxProvider for NamespaceWindowsProvider {
         &self.capabilities
     }
 
+    fn max_resources(&self) -> Option<ResourceSpec> {
+        Some(max_namespace_windows_resources())
+    }
+
     async fn create(
         &self,
         req: &CreateSandboxRequest,
@@ -824,7 +1015,39 @@ impl SandboxProvider for NamespaceWindowsProvider {
             WorkloadMode::Command => SandboxOperation::Create,
             WorkloadMode::Worker => SandboxOperation::SpawnWorker,
         };
-        let mut effective_resources = provisioned_namespace_windows_resources(&req.resources);
+        let ceiling = max_namespace_windows_resources();
+        let mut effective_resources = provisioned_namespace_windows_resources(
+            &req.resources,
+            req.capabilities.min_resources.as_ref(),
+        );
+
+        if !req.resources.fits_within(&ceiling)
+            || req
+                .capabilities
+                .min_resources
+                .as_ref()
+                .is_some_and(|m| !m.fits_within(&ceiling))
+            || req.resources.disk_mb.is_some()
+            || req
+                .capabilities
+                .min_resources
+                .as_ref()
+                .and_then(|m| m.disk_mb)
+                .is_some()
+        {
+            let err = HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::CapabilityUnsatisfied,
+                DiagnosticStep::CapabilityGate,
+            );
+            return Err(self.attach_failure_receipt(
+                err,
+                None,
+                req.mode,
+                operation,
+                &effective_resources,
+            ));
+        }
 
         let network_policy = match &req.egress {
             EgressPolicy::None => Some(NamespaceNetworkPolicy {
@@ -975,6 +1198,8 @@ impl SandboxProvider for NamespaceWindowsProvider {
         // Wait synchronously until the Windows VM reaches RUNNING/READY.
         let initial_state = map_namespace_state(lifecycle.as_deref());
         if matches!(initial_state, SandboxState::Failed | SandboxState::Stopped) {
+            self.best_effort_destroy_instance(&base_url, &token, &instance_id)
+                .await;
             let err = HourglassError::provider(
                 PROVIDER_ID,
                 FailureCode::Provider5xx,
@@ -990,7 +1215,7 @@ impl SandboxProvider for NamespaceWindowsProvider {
         }
         if initial_state != SandboxState::Running {
             let wait_url = format!("{base_url}{WAIT_INSTANCE_SYNC_PATH}");
-            let wait_resp = self
+            let wait_resp = match self
                 .http
                 .post(&wait_url)
                 .bearer_auth(&token)
@@ -1000,21 +1225,28 @@ impl SandboxProvider for NamespaceWindowsProvider {
                 })
                 .send()
                 .await
-                .map_err(|err| {
+            {
+                Ok(resp) => resp,
+                Err(err) => {
+                    self.best_effort_destroy_instance(&base_url, &token, &instance_id)
+                        .await;
                     let hg_err =
                         map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Provision);
-                    self.attach_failure_receipt(
+                    return Err(self.attach_failure_receipt(
                         hg_err,
-                        Some(instance_id.clone()),
+                        Some(instance_id),
                         req.mode,
                         operation,
                         &effective_resources,
-                    )
-                })?;
+                    ));
+                }
+            };
 
             if !wait_resp.status().is_success() {
                 let code = wait_resp.status().as_u16();
                 let _ = wait_resp.bytes().await;
+                self.best_effort_destroy_instance(&base_url, &token, &instance_id)
+                    .await;
                 let hg_err = map_upstream_http_status(
                     PROVIDER_ID,
                     code,
@@ -1030,23 +1262,25 @@ impl SandboxProvider for NamespaceWindowsProvider {
                 ));
             }
 
-            let wait_env = wait_resp
-                .json::<NamespaceInstanceEnvelope>()
-                .await
-                .map_err(|_| {
+            let wait_env = match wait_resp.json::<NamespaceInstanceEnvelope>().await {
+                Ok(env) => env,
+                Err(_) => {
+                    self.best_effort_destroy_instance(&base_url, &token, &instance_id)
+                        .await;
                     let err = HourglassError::provider(
                         PROVIDER_ID,
                         FailureCode::Provider5xx,
                         DiagnosticStep::Provision,
                     );
-                    self.attach_failure_receipt(
+                    return Err(self.attach_failure_receipt(
                         err,
-                        Some(instance_id.clone()),
+                        Some(instance_id),
                         req.mode,
                         operation,
                         &effective_resources,
-                    )
-                })?;
+                    ));
+                }
+            };
 
             effective_resources = extract_resources_from_envelope(&wait_env, &effective_resources);
             if let Some(lc) = wait_env.metadata.and_then(|m| m.lifecycle) {
@@ -1063,11 +1297,36 @@ impl SandboxProvider for NamespaceWindowsProvider {
 
         let final_state = map_namespace_state(lifecycle.as_deref());
         if final_state != SandboxState::Running {
+            self.best_effort_destroy_instance(&base_url, &token, &instance_id)
+                .await;
             let code = match final_state {
                 SandboxState::Failed | SandboxState::Stopped => FailureCode::Provider5xx,
                 _ => FailureCode::ProvisionTimeout,
             };
             let err = HourglassError::provider(PROVIDER_ID, code, DiagnosticStep::Provision);
+            return Err(self.attach_failure_receipt(
+                err,
+                Some(instance_id),
+                req.mode,
+                operation,
+                &effective_resources,
+            ));
+        }
+
+        if !req.resources.fits_within(&effective_resources)
+            || req
+                .capabilities
+                .min_resources
+                .as_ref()
+                .is_some_and(|m| !m.fits_within(&effective_resources))
+        {
+            self.best_effort_destroy_instance(&base_url, &token, &instance_id)
+                .await;
+            let err = HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::CapabilityUnsatisfied,
+                DiagnosticStep::CapabilityGate,
+            );
             return Err(self.attach_failure_receipt(
                 err,
                 Some(instance_id),
@@ -1091,8 +1350,10 @@ impl SandboxProvider for NamespaceWindowsProvider {
                     command_endpoint,
                     resources: effective_resources.clone(),
                     guest_env: guest_env_ref.clone(),
-                    created_at: ready_at,
-                    last_billed_at: ready_at,
+                    accumulated_active_ms: 0,
+                    active_since: Some(ready_at),
+                    last_billed_at: Some(ready_at),
+                    paused_at: None,
                 },
             );
 
@@ -1177,6 +1438,7 @@ impl SandboxProvider for NamespaceWindowsProvider {
             &session.resources,
         )?;
 
+        let op_started = Instant::now();
         let mut staged_stdin_path: Option<String> = None;
         let mut staging_ms = 0u64;
         if let Some(bytes) = req.stdin.as_deref() {
@@ -1261,13 +1523,8 @@ impl SandboxProvider for NamespaceWindowsProvider {
         };
         let exec_ms = staging_ms.saturating_add(rpc_exec_ms).max(1);
 
-        let metered_ms = if had_session {
-            self.take_incremental_uptime_ms(sandbox_id)
-                .unwrap_or(exec_ms)
-        } else {
-            let _ = self.take_incremental_uptime_ms(sandbox_id);
-            exec_ms
-        };
+        let metered_ms =
+            self.record_active_operation_ms(sandbox_id, op_started, exec_ms, had_session);
         let timings = ReceiptTimings {
             exec_ms: Some(exec_ms),
             ..ReceiptTimings::default()
@@ -1357,6 +1614,7 @@ impl SandboxProvider for NamespaceWindowsProvider {
             &session.resources,
         )?;
 
+        let op_started = Instant::now();
         let file_io_ms = self
             .write_guest_bytes_chunked(
                 sandbox_id,
@@ -1370,13 +1628,8 @@ impl SandboxProvider for NamespaceWindowsProvider {
             )
             .await?;
 
-        let metered_ms = if had_session {
-            self.take_incremental_uptime_ms(sandbox_id)
-                .unwrap_or(file_io_ms)
-        } else {
-            let _ = self.take_incremental_uptime_ms(sandbox_id);
-            file_io_ms
-        };
+        let metered_ms =
+            self.record_active_operation_ms(sandbox_id, op_started, file_io_ms, had_session);
         let timings = ReceiptTimings {
             file_io_ms: Some(file_io_ms),
             ..ReceiptTimings::default()
@@ -1458,6 +1711,7 @@ impl SandboxProvider for NamespaceWindowsProvider {
         io_env.insert("HG_IO_PATH".to_string(), guest_path);
         let argv = build_powershell_encoded_argv(PS_READ_FILE_SCRIPT);
 
+        let op_started = Instant::now();
         let (parsed, file_io_ms) = self
             .run_command_rpc(
                 sandbox_id,
@@ -1511,13 +1765,8 @@ impl SandboxProvider for NamespaceWindowsProvider {
             )
         })?;
 
-        let metered_ms = if had_session {
-            self.take_incremental_uptime_ms(sandbox_id)
-                .unwrap_or(file_io_ms)
-        } else {
-            let _ = self.take_incremental_uptime_ms(sandbox_id);
-            file_io_ms
-        };
+        let metered_ms =
+            self.record_active_operation_ms(sandbox_id, op_started, file_io_ms, had_session);
         let timings = ReceiptTimings {
             file_io_ms: Some(file_io_ms),
             ..ReceiptTimings::default()
@@ -1633,44 +1882,77 @@ impl SandboxProvider for NamespaceWindowsProvider {
                 .extended_metadata
                 .and_then(|em| em.command_service_endpoint),
         );
-        let metered_ms = if session.is_some() {
-            if let Some(existing) = self
-                .sessions
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .get_mut(sandbox_id)
-            {
+        let state = map_namespace_state(lifecycle.as_deref());
+        let is_inactive = matches!(state, SandboxState::Stopped | SandboxState::Failed);
+
+        let (active_ms, metered_ms) = {
+            let now = Instant::now();
+            let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = guard.get_mut(sandbox_id) {
                 existing.resources = resources_spec.clone();
                 if existing.command_endpoint.is_none() {
                     existing.command_endpoint = recovered_endpoint;
                 }
+                match (existing.active_since, is_inactive) {
+                    (Some(since), false) => {
+                        let active = existing
+                            .accumulated_active_ms
+                            .saturating_add(duration_ms_between(since, now))
+                            .max(1);
+                        let billed = existing
+                            .last_billed_at
+                            .map(|t| duration_ms_between(t, now))
+                            .unwrap_or(0);
+                        if existing.last_billed_at.is_none_or(|t| now > t) {
+                            existing.last_billed_at = Some(now);
+                        }
+                        (active, billed)
+                    }
+                    (Some(since), true) => {
+                        let closed_active = existing
+                            .accumulated_active_ms
+                            .saturating_add(duration_ms_between(since, now))
+                            .max(1);
+                        let billed = existing
+                            .last_billed_at
+                            .take()
+                            .map(|t| duration_ms_between(t, now))
+                            .unwrap_or(0);
+                        existing.accumulated_active_ms = closed_active;
+                        existing.active_since = None;
+                        existing.paused_at = Some(now);
+                        (closed_active, billed)
+                    }
+                    (None, false) if state == SandboxState::Running => {
+                        existing.paused_at = None;
+                        existing.active_since = Some(now);
+                        existing.last_billed_at = Some(now);
+                        (existing.accumulated_active_ms.max(1), 0)
+                    }
+                    (None, _) => (existing.accumulated_active_ms.max(1), 0),
+                }
+            } else {
+                guard.insert(
+                    sandbox_id.to_string(),
+                    NamespaceWindowsSession {
+                        mode,
+                        command_endpoint: recovered_endpoint,
+                        resources: resources_spec.clone(),
+                        guest_env: BTreeMap::new(),
+                        accumulated_active_ms: u64::from(is_inactive),
+                        active_since: (!is_inactive).then_some(now),
+                        last_billed_at: (!is_inactive).then_some(now),
+                        paused_at: is_inactive.then_some(now),
+                    },
+                );
+                (1, 0)
             }
-            self.take_incremental_uptime_ms(sandbox_id).unwrap_or(0)
-        } else {
-            let now = Instant::now();
-            self.sessions
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .entry(sandbox_id.to_string())
-                .or_insert_with(|| NamespaceWindowsSession {
-                    mode,
-                    command_endpoint: recovered_endpoint,
-                    resources: resources_spec.clone(),
-                    guest_env: BTreeMap::new(),
-                    created_at: now,
-                    last_billed_at: now,
-                });
-            0
         };
-        let active_ms = session
-            .as_ref()
-            .map(|s| elapsed_ms(s.created_at).max(1))
-            .unwrap_or(1);
         let status_out = SandboxStatus {
             sandbox_id: sandbox_id.to_string(),
             provider_id: PROVIDER_ID.to_string(),
             mode,
-            state: map_namespace_state(lifecycle.as_deref()),
+            state,
             exit_code: None,
             active_duration_ms: Some(active_ms),
             failure_code: None,
@@ -1762,9 +2044,7 @@ impl SandboxProvider for NamespaceWindowsProvider {
         }
         let _ = response.bytes().await;
         let drain_ms = elapsed_ms(started).max(1);
-        let metered_ms = self
-            .take_incremental_uptime_ms(sandbox_id)
-            .unwrap_or(drain_ms);
+        let metered_ms = self.pause_session_on_drain(sandbox_id, drain_ms, resources_spec.clone());
         let status_out = SandboxStatus {
             sandbox_id: sandbox_id.to_string(),
             provider_id: PROVIDER_ID.to_string(),
@@ -1975,13 +2255,7 @@ impl SandboxProvider for NamespaceWindowsProvider {
         }
 
         let teardown_ms = elapsed_ms(started).max(1);
-        let metered_ms = self
-            .take_incremental_uptime_ms(sandbox_id)
-            .unwrap_or(teardown_ms);
-        self.sessions
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(sandbox_id);
+        let metered_ms = self.finish_session_teardown_ms(sandbox_id, teardown_ms);
 
         let timings = ReceiptTimings {
             teardown_ms: Some(teardown_ms),
@@ -2866,5 +3140,515 @@ mod tests {
         assert_eq!(delete_events.lock().unwrap().len(), 1);
         let cleaned_path = delete_events.lock().unwrap()[0].clone();
         assert!(!fs_store.lock().unwrap().contains_key(&cleaned_path));
+    }
+
+    #[tokio::test]
+    async fn namespace_windows_drain_freezes_uptime_metering_and_resume_restarts_without_stopped_gap(
+    ) {
+        let server = MockServer::start().await;
+        let create_seq = Arc::new(Mutex::new(0usize));
+        let states: Arc<Mutex<BTreeMap<String, String>>> = Arc::new(Mutex::new(BTreeMap::new()));
+
+        struct FreezeCreateResponder {
+            seq: Arc<Mutex<usize>>,
+            states: Arc<Mutex<BTreeMap<String, String>>>,
+        }
+        impl Respond for FreezeCreateResponder {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                let mut g = self.seq.lock().unwrap();
+                *g += 1;
+                let id = format!("nsc_win_freeze_{}", *g);
+                self.states
+                    .lock()
+                    .unwrap()
+                    .insert(id.clone(), "READY".to_string());
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "metadata": { "instanceId": id, "status": "READY" }
+                }))
+            }
+        }
+
+        struct FreezeSuspendResponder(Arc<Mutex<BTreeMap<String, String>>>);
+        impl Respond for FreezeSuspendResponder {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let id = v["instanceId"].as_str().unwrap().to_string();
+                self.0.lock().unwrap().insert(id, "SUSPENDED".to_string());
+                ResponseTemplate::new(200).set_body_json(json!({}))
+            }
+        }
+
+        struct FreezeDescribeResponder(Arc<Mutex<BTreeMap<String, String>>>);
+        impl Respond for FreezeDescribeResponder {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let id = v["instanceId"].as_str().unwrap();
+                let st = self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| "DESTROYED".to_string());
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "metadata": { "instanceId": id, "status": st }
+                }))
+            }
+        }
+
+        struct FreezeDestroyResponder(Arc<Mutex<BTreeMap<String, String>>>);
+        impl Respond for FreezeDestroyResponder {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let id = v["instanceId"].as_str().unwrap().to_string();
+                self.0.lock().unwrap().insert(id, "DESTROYED".to_string());
+                ResponseTemplate::new(200).set_body_json(json!({}))
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path(CREATE_INSTANCE_PATH))
+            .and(bearer_token(TEST_NS_WIN_TOKEN))
+            .respond_with(FreezeCreateResponder {
+                seq: Arc::clone(&create_seq),
+                states: Arc::clone(&states),
+            })
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path(SUSPEND_INSTANCE_PATH))
+            .and(bearer_token(TEST_NS_WIN_TOKEN))
+            .respond_with(FreezeSuspendResponder(Arc::clone(&states)))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path(DESCRIBE_INSTANCE_PATH))
+            .and(bearer_token(TEST_NS_WIN_TOKEN))
+            .respond_with(FreezeDescribeResponder(Arc::clone(&states)))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path(DESTROY_INSTANCE_PATH))
+            .and(bearer_token(TEST_NS_WIN_TOKEN))
+            .respond_with(FreezeDestroyResponder(Arc::clone(&states)))
+            .mount(&server)
+            .await;
+
+        let provider = Arc::new(build_test_provider(server.uri()));
+        let ledger = Arc::new(LocalLedgerSink::in_memory().expect("in-memory ledger"));
+        let router = SandboxRouter::builder()
+            .provider(provider as Arc<dyn SandboxProvider>)
+            .receipt_sink(Arc::clone(&ledger) as Arc<dyn ReceiptSink>)
+            .default_strategy(RoutingStrategySpec::Explicit {
+                provider: PROVIDER_ID.to_string(),
+            })
+            .build();
+
+        let worker_req = CreateSandboxRequest::worker(
+            "windows-server-2022",
+            vec![
+                "powershell.exe".into(),
+                "-NoProfile".into(),
+                "-Command".into(),
+                "Start-Sleep -Seconds 30".into(),
+            ],
+        );
+
+        // 1. spawn_worker -> drain -> sleep(60ms) -> status -> sleep(60ms) -> status -> destroy
+        let spawned1 = router
+            .spawn_worker(&worker_req, None)
+            .await
+            .expect("spawn worker 1");
+        let sbx1 = spawned1.data.sandbox_id;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let drained1 = router.drain(&sbx1).await.expect("drain worker 1");
+        assert_eq!(drained1.data.state, SandboxState::Stopped);
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let st1 = router.status(&sbx1).await.expect("post-drain status 1");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let st2 = router.status(&sbx1).await.expect("post-drain status 2");
+        let destroyed1 = router.destroy(&sbx1).await.expect("post-drain destroy");
+
+        assert_eq!(st1.data.state, SandboxState::Stopped);
+        assert_eq!(st2.data.state, SandboxState::Stopped);
+        let frozen_active_ms = st1.data.active_duration_ms.expect("status 1 active_ms");
+        assert_eq!(
+            st2.data.active_duration_ms,
+            Some(frozen_active_ms),
+            "active_duration_ms must stay frozen across post-drain status polls"
+        );
+
+        for (label, rcpt) in [
+            ("post-drain status 1", &st1.receipt),
+            ("post-drain status 2", &st2.receipt),
+            ("post-drain destroy", &destroyed1.receipt),
+        ] {
+            assert_eq!(rcpt.resources.vcpu_seconds, 0.0, "{label} vcpu_seconds");
+            assert_eq!(
+                rcpt.resources.memory_gb_seconds, 0.0,
+                "{label} memory_gb_seconds"
+            );
+            assert_eq!(
+                rcpt.cost.catalog_estimated_cost_usd, 0.0,
+                "{label} catalog_estimated_cost_usd"
+            );
+        }
+
+        let persisted1 = ledger
+            .list_receipts(&ReceiptFilter::new().with_sandbox_id(&sbx1))
+            .expect("list sbx1 receipts");
+        assert_eq!(persisted1.len(), 5);
+        for rcpt in &persisted1[2..] {
+            assert_eq!(rcpt.resources.vcpu_seconds, 0.0);
+            assert_eq!(rcpt.resources.memory_gb_seconds, 0.0);
+            assert_eq!(rcpt.cost.catalog_estimated_cost_usd, 0.0);
+        }
+
+        // 2. Resume transition (Stopped -> Running on status) restarts clock at resume instant
+        //    without billing or accumulating the suspended gap.
+        let spawned2 = router
+            .spawn_worker(&worker_req, None)
+            .await
+            .expect("spawn worker 2");
+        let sbx2 = spawned2.data.sandbox_id;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        router.drain(&sbx2).await.expect("drain worker 2");
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let suspended_poll = router.status(&sbx2).await.expect("suspended status");
+        let paused_active = suspended_poll
+            .data
+            .active_duration_ms
+            .expect("paused active_ms");
+        assert_eq!(suspended_poll.receipt.resources.vcpu_seconds, 0.0);
+        assert_eq!(suspended_poll.receipt.cost.catalog_estimated_cost_usd, 0.0);
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        states
+            .lock()
+            .unwrap()
+            .insert(sbx2.clone(), "READY".to_string());
+
+        let resume_poll = router.status(&sbx2).await.expect("resumed status");
+        assert_eq!(resume_poll.data.state, SandboxState::Running);
+        assert_eq!(resume_poll.data.active_duration_ms, Some(paused_active));
+        assert_eq!(resume_poll.receipt.resources.vcpu_seconds, 0.0);
+        assert_eq!(resume_poll.receipt.resources.memory_gb_seconds, 0.0);
+        assert_eq!(resume_poll.receipt.cost.catalog_estimated_cost_usd, 0.0);
+
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        let post_resume_poll = router
+            .status(&sbx2)
+            .await
+            .expect("post-resume active status");
+        let resumed_active = post_resume_poll
+            .data
+            .active_duration_ms
+            .expect("resumed active_ms");
+        assert!(
+            resumed_active > paused_active && resumed_active < paused_active + 110,
+            "resumed active_duration_ms ({resumed_active}) must advance from paused ({paused_active}) without counting the 160ms suspended gap"
+        );
+        assert!(post_resume_poll.receipt.resources.vcpu_seconds >= 0.03);
+        assert!(
+            post_resume_poll.receipt.resources.vcpu_seconds < 0.11,
+            "post-resume vcpu_seconds ({}) must bill only resumed runtime, not the suspended interval",
+            post_resume_poll.receipt.resources.vcpu_seconds
+        );
+        assert!(post_resume_poll.receipt.cost.catalog_estimated_cost_usd > 0.0);
+
+        router.destroy(&sbx2).await.expect("destroy worker 2");
+    }
+
+    #[tokio::test]
+    async fn namespace_windows_post_allocation_provision_failures_destroy_allocated_instances() {
+        let server = MockServer::start().await;
+        let create_seq = Arc::new(Mutex::new(0usize));
+        let destroyed_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        struct CleanupCreateResponder(Arc<Mutex<usize>>);
+        impl Respond for CleanupCreateResponder {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                let mut g = self.0.lock().unwrap();
+                *g += 1;
+                let idx = *g;
+                let status = if idx == 4 { "FAILED" } else { "STARTING" };
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "metadata": {
+                        "instanceId": format!("nsc_cleanup_{idx}"),
+                        "status": status
+                    }
+                }))
+            }
+        }
+
+        struct CleanupWaitResponder;
+        impl Respond for CleanupWaitResponder {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let id = v["instanceId"].as_str().unwrap_or("");
+                match id {
+                    "nsc_cleanup_1" => ResponseTemplate::new(503).set_body_json(json!({
+                        "code": "unavailable",
+                        "message": "wait unavailable"
+                    })),
+                    "nsc_cleanup_2" => ResponseTemplate::new(200).set_body_json(json!({
+                        "metadata": { "instanceId": id, "status": "FAILED" }
+                    })),
+                    "nsc_cleanup_3" => ResponseTemplate::new(200).set_body_json(json!({
+                        "metadata": { "instanceId": id, "status": "STARTING" }
+                    })),
+                    _ => ResponseTemplate::new(400),
+                }
+            }
+        }
+
+        struct CleanupDestroyResponder(Arc<Mutex<Vec<String>>>);
+        impl Respond for CleanupDestroyResponder {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let id = v["instanceId"].as_str().unwrap().to_string();
+                self.0.lock().unwrap().push(id);
+                ResponseTemplate::new(200).set_body_json(json!({}))
+            }
+        }
+
+        struct CleanupDescribeResponder(Arc<Mutex<Vec<String>>>);
+        impl Respond for CleanupDescribeResponder {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let id = v["instanceId"].as_str().unwrap_or("");
+                let status = if self.0.lock().unwrap().iter().any(|d| d == id) {
+                    "DESTROYED"
+                } else {
+                    "STARTING"
+                };
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "metadata": { "instanceId": id, "status": status }
+                }))
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path(CREATE_INSTANCE_PATH))
+            .and(bearer_token(TEST_NS_WIN_TOKEN))
+            .respond_with(CleanupCreateResponder(Arc::clone(&create_seq)))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path(WAIT_INSTANCE_SYNC_PATH))
+            .and(bearer_token(TEST_NS_WIN_TOKEN))
+            .respond_with(CleanupWaitResponder)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path(DESTROY_INSTANCE_PATH))
+            .and(bearer_token(TEST_NS_WIN_TOKEN))
+            .respond_with(CleanupDestroyResponder(Arc::clone(&destroyed_ids)))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path(DESCRIBE_INSTANCE_PATH))
+            .and(bearer_token(TEST_NS_WIN_TOKEN))
+            .respond_with(CleanupDescribeResponder(Arc::clone(&destroyed_ids)))
+            .mount(&server)
+            .await;
+
+        let provider = build_test_provider(server.uri());
+        let req = CreateSandboxRequest::command("windows-server-2022");
+
+        // 1. WaitInstanceSync HTTP 503 destroys allocated instance via DestroyInstance.
+        let err1 = provider.create(&req).await.unwrap_err();
+        assert_eq!(err1.failure_code(), FailureCode::Provider5xx);
+        assert_eq!(err1.diagnostic_step(), DiagnosticStep::Provision);
+        assert_eq!(
+            err1.receipt().unwrap().sandbox_id.as_deref(),
+            Some("nsc_cleanup_1")
+        );
+        assert_eq!(destroyed_ids.lock().unwrap().as_slice(), &["nsc_cleanup_1"]);
+
+        // 2. Post-wait FAILED lifecycle destroys allocated instance via DestroyInstance.
+        let err2 = provider.create(&req).await.unwrap_err();
+        assert_eq!(err2.failure_code(), FailureCode::Provider5xx);
+        assert_eq!(err2.diagnostic_step(), DiagnosticStep::Provision);
+        assert_eq!(
+            destroyed_ids.lock().unwrap().as_slice(),
+            &["nsc_cleanup_1", "nsc_cleanup_2"]
+        );
+
+        // 3. Post-wait non-Running (still STARTING) destroys allocated instance via DestroyInstance.
+        let err3 = provider.create(&req).await.unwrap_err();
+        assert_eq!(err3.failure_code(), FailureCode::ProvisionTimeout);
+        assert_eq!(err3.diagnostic_step(), DiagnosticStep::Provision);
+        assert_eq!(
+            destroyed_ids.lock().unwrap().as_slice(),
+            &["nsc_cleanup_1", "nsc_cleanup_2", "nsc_cleanup_3"]
+        );
+
+        // 4. Initial FAILED lifecycle on CreateInstance destroys allocated instance via DestroyInstance.
+        let err4 = provider.create(&req).await.unwrap_err();
+        assert_eq!(err4.failure_code(), FailureCode::Provider5xx);
+        assert_eq!(err4.diagnostic_step(), DiagnosticStep::Provision);
+        assert_eq!(
+            destroyed_ids.lock().unwrap().as_slice(),
+            &[
+                "nsc_cleanup_1",
+                "nsc_cleanup_2",
+                "nsc_cleanup_3",
+                "nsc_cleanup_4"
+            ]
+        );
+        assert_eq!(provider.active_session_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn namespace_windows_rejects_unobserved_disk_requests_and_enforces_max_resources_ceiling()
+    {
+        let server = MockServer::start().await;
+        let create_shapes: Arc<Mutex<Vec<(u32, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+
+        struct ShapeCreateResponder(Arc<Mutex<Vec<(u32, u64)>>>);
+        impl Respond for ShapeCreateResponder {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let vcpu = v["shape"]["virtualCpu"].as_u64().unwrap() as u32;
+                let mem = v["shape"]["memoryMegabytes"].as_u64().unwrap();
+                self.0.lock().unwrap().push((vcpu, mem));
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "metadata": {
+                        "instanceId": "nsc_disk_none_01",
+                        "status": "READY",
+                        "shape": {
+                            "virtualCpu": vcpu,
+                            "memoryMegabytes": mem
+                        }
+                    }
+                }))
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path(CREATE_INSTANCE_PATH))
+            .and(bearer_token(TEST_NS_WIN_TOKEN))
+            .respond_with(ShapeCreateResponder(Arc::clone(&create_shapes)))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path(DESCRIBE_INSTANCE_PATH))
+            .and(bearer_token(TEST_NS_WIN_TOKEN))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "metadata": {
+                    "instanceId": "nsc_disk_none_01",
+                    "status": "READY",
+                    "shape": {
+                        "virtualCpu": 4,
+                        "memoryMegabytes": 8_192
+                    }
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = build_test_provider(server.uri());
+        assert_eq!(
+            provider.max_resources(),
+            Some(ResourceSpec {
+                vcpu: 32.0,
+                memory_mb: 131_072,
+                disk_mb: None,
+            })
+        );
+
+        // 1. Explicit req.resources.disk_mb fails fast at CapabilityGate without calling CreateInstance.
+        let mut disk_req = CreateSandboxRequest::command("windows-server-2022");
+        disk_req.resources = ResourceSpec {
+            vcpu: 2.0,
+            memory_mb: 4_096,
+            disk_mb: Some(102_400),
+        };
+        let disk_err = provider.create(&disk_req).await.unwrap_err();
+        assert_eq!(disk_err.failure_code(), FailureCode::CapabilityUnsatisfied);
+        assert_eq!(disk_err.diagnostic_step(), DiagnosticStep::CapabilityGate);
+        let disk_rcpt = disk_err.receipt().expect("attached failure receipt");
+        assert_eq!(disk_rcpt.resources.disk_gb_seconds, None);
+        assert!(create_shapes.lock().unwrap().is_empty());
+
+        // 2. min_resources with disk_mb fails fast at CapabilityGate without calling CreateInstance.
+        let mut min_disk_req = CreateSandboxRequest::command("windows-server-2022");
+        min_disk_req.capabilities = CapabilityRequirements {
+            min_resources: Some(ResourceSpec {
+                vcpu: 2.0,
+                memory_mb: 4_096,
+                disk_mb: Some(51_200),
+            }),
+            ..CapabilityRequirements::default()
+        };
+        let min_disk_err = provider.create(&min_disk_req).await.unwrap_err();
+        assert_eq!(
+            min_disk_err.failure_code(),
+            FailureCode::CapabilityUnsatisfied
+        );
+        assert_eq!(
+            min_disk_err.diagnostic_step(),
+            DiagnosticStep::CapabilityGate
+        );
+        assert_eq!(
+            min_disk_err.receipt().unwrap().resources.disk_gb_seconds,
+            None
+        );
+        assert!(create_shapes.lock().unwrap().is_empty());
+
+        // 3. Exceeding 32x128 ceiling is blocked by both filter_eligible_providers and direct create().
+        let mut over_ceiling = CreateSandboxRequest::command("windows-server-2022");
+        over_ceiling.resources = ResourceSpec::new(64.0, 262_144);
+        let slice: [&dyn SandboxProvider; 1] = [&provider];
+        assert!(filter_eligible_providers(&slice, &over_ceiling).is_empty());
+        let ceiling_err = provider.create(&over_ceiling).await.unwrap_err();
+        assert_eq!(
+            ceiling_err.failure_code(),
+            FailureCode::CapabilityUnsatisfied
+        );
+        assert_eq!(
+            ceiling_err.diagnostic_step(),
+            DiagnosticStep::CapabilityGate
+        );
+        assert!(create_shapes.lock().unwrap().is_empty());
+
+        // 4. Normal disk_mb == None creation succeeds and reports SandboxStatus.resources with disk_mb == None.
+        let mut valid_req = CreateSandboxRequest::command("windows-server-2022");
+        valid_req.capabilities = CapabilityRequirements {
+            min_resources: Some(ResourceSpec::new(4.0, 8_192)),
+            ..CapabilityRequirements::default()
+        };
+        let created = provider
+            .create(&valid_req)
+            .await
+            .expect("create with disk_mb None");
+        assert_eq!(created.receipt.resources.vcpu, 4.0);
+        assert_eq!(created.receipt.resources.memory_mb, 8_192);
+        assert_eq!(created.receipt.resources.disk_gb_seconds, None);
+        assert_eq!(create_shapes.lock().unwrap().as_slice(), &[(4, 8_192)]);
+
+        let st = provider
+            .status(&created.data.sandbox_id)
+            .await
+            .expect("status with disk_mb None");
+        assert_eq!(
+            st.data.resources,
+            Some(ResourceSpec {
+                vcpu: 4.0,
+                memory_mb: 8_192,
+                disk_mb: None,
+            })
+        );
     }
 }
