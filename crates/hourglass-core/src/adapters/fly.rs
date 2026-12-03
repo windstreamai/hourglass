@@ -127,6 +127,7 @@ struct FlySandboxSession {
     mode: WorkloadMode,
     resources: ResourceSpec,
     drain_grace_secs: u64,
+    draining: bool,
     created_at: Instant,
     last_billed_at: Instant,
 }
@@ -986,6 +987,7 @@ impl SandboxProvider for FlyProvider {
             mode: req.mode,
             resources: provisioned_resources.clone(),
             drain_grace_secs: req.drain_grace_secs.unwrap_or(DEFAULT_DRAIN_GRACE_SECS),
+            draining: false,
             created_at: ready_at,
             last_billed_at: ready_at,
         };
@@ -1456,17 +1458,46 @@ impl SandboxProvider for FlyProvider {
             )
         })?;
 
-        let state = map_fly_machine_state(&machine.state);
-        let (exit_code, oom_killed) = extract_latest_exit_metadata(&machine.events);
-        let failure_code = if oom_killed {
-            Some(FailureCode::OomKilled)
-        } else if state == SandboxState::Failed {
-            Some(match session.mode {
-                WorkloadMode::Worker => FailureCode::WorkerEntrypointFailed,
-                WorkloadMode::Command => FailureCode::InternalError,
-            })
-        } else {
+        let base_state = map_fly_machine_state(&machine.state);
+        let (raw_exit_code, oom_killed) = extract_latest_exit_metadata(&machine.events);
+        let exit_code = if base_state == SandboxState::Running {
             None
+        } else {
+            raw_exit_code
+        };
+        let (state, failure_code) = if oom_killed && base_state != SandboxState::Running {
+            (SandboxState::Failed, Some(FailureCode::OomKilled))
+        } else if base_state == SandboxState::Failed {
+            (
+                SandboxState::Failed,
+                Some(match session.mode {
+                    WorkloadMode::Worker => FailureCode::WorkerEntrypointFailed,
+                    WorkloadMode::Command => FailureCode::InternalError,
+                }),
+            )
+        } else if session.mode == WorkloadMode::Worker && base_state == SandboxState::Stopped {
+            match exit_code {
+                Some(code) if code != 0 => {
+                    if session.draining && (code == 143 || code == 137) {
+                        (SandboxState::Stopped, None)
+                    } else if code == 137 {
+                        (SandboxState::Failed, Some(FailureCode::OomKilled))
+                    } else {
+                        (
+                            SandboxState::Failed,
+                            Some(FailureCode::WorkerEntrypointFailed),
+                        )
+                    }
+                }
+                _ => (SandboxState::Stopped, None),
+            }
+        } else {
+            (base_state, None)
+        };
+
+        let outcome = match failure_code {
+            Some(code) => ReceiptOutcome::failure(code, DiagnosticStep::Status),
+            None => ReceiptOutcome::success(),
         };
 
         let now = Instant::now();
@@ -1493,7 +1524,7 @@ impl SandboxProvider for FlyProvider {
                 active_duration_ms: Some(active_duration_ms),
                 ..ReceiptTimings::default()
             },
-            ReceiptOutcome::success(),
+            outcome,
         );
 
         Ok(OutcomeEnvelope::new(status_snapshot, receipt))
@@ -1525,6 +1556,27 @@ impl SandboxProvider for FlyProvider {
             SandboxOperation::Drain,
             &session.resources,
         )?;
+
+        {
+            let mut guard = self.sessions.write().map_err(|_| {
+                let err = HourglassError::provider(
+                    PROVIDER_ID,
+                    FailureCode::InternalError,
+                    DiagnosticStep::Drain,
+                );
+                self.attach_failure_receipt(
+                    err,
+                    Some(sandbox_id.to_string()),
+                    session.mode,
+                    SandboxOperation::Drain,
+                    &session.resources,
+                    ReceiptTimings::default(),
+                )
+            })?;
+            if let Some(entry) = guard.get_mut(sandbox_id) {
+                entry.draining = true;
+            }
+        }
 
         let stop_url = format!(
             "{}/apps/{}/machines/{}/stop",
@@ -1961,6 +2013,7 @@ mod tests {
         image: String,
         env: BTreeMap<String, String>,
         files: BTreeMap<String, Vec<u8>>,
+        events: Vec<Value>,
         last_stop_signal: Option<String>,
         last_stop_timeout: Option<String>,
     }
@@ -2008,6 +2061,36 @@ mod tests {
 
         fn recorded_requests(&self) -> Vec<RecordedFlyRequest> {
             self.state.lock().expect("mock state lock").requests.clone()
+        }
+
+        fn set_machine_exit(
+            &self,
+            app_name: &str,
+            machine_id: &str,
+            new_state: &str,
+            exit_code: Option<i32>,
+            oom_killed: Option<bool>,
+        ) {
+            let mut guard = self.state.lock().expect("mock state lock");
+            let record = guard
+                .machines
+                .get_mut(&(app_name.to_string(), machine_id.to_string()))
+                .expect("mock machine exists");
+            record.state = new_state.to_string();
+            let mut exit_event = serde_json::Map::new();
+            if let Some(code) = exit_code {
+                exit_event.insert("exit_code".to_string(), json!(code));
+            }
+            if let Some(oom) = oom_killed {
+                exit_event.insert("oom_killed".to_string(), json!(oom));
+            }
+            record.events.push(json!({
+                "type": "exit",
+                "status": new_state,
+                "request": {
+                    "exit_event": Value::Object(exit_event)
+                }
+            }));
         }
     }
 
@@ -2098,6 +2181,7 @@ mod tests {
                         image: image.clone(),
                         env: env.clone(),
                         files: BTreeMap::new(),
+                        events: vec![json!({ "type": "start", "status": "started" })],
                         last_stop_signal: None,
                         last_stop_timeout: None,
                     };
@@ -2148,9 +2232,7 @@ mod tests {
                             "image": machine.image,
                             "env": machine.env
                         },
-                        "events": [
-                            { "type": "start", "status": "started" }
-                        ]
+                        "events": machine.events
                     }))
                 }
                 // POST /v1/apps/{app}/machines/{id}/exec
@@ -2806,5 +2888,224 @@ mod tests {
         assert_eq!(exec_to_err.failure_code(), FailureCode::ExecTimeout);
         assert_eq!(exec_to_err.failure_code().family(), FailureFamily::Command);
         assert_error_no_canary_leak(&exec_to_err, DEFAULT_CANARY_SECRET, "ExecTimeout");
+    }
+
+    #[tokio::test]
+    async fn fly_status_promotes_oom_killed_and_nonzero_worker_exits_while_respecting_graceful_drain(
+    ) {
+        let canary = DEFAULT_CANARY_SECRET;
+        let mock_server = MockServer::start().await;
+        let fly_api = StatefulMockFlyServer::new_with_preexisting_app("hg-exit-parity");
+        Mock::given(wiremock::matchers::any())
+            .respond_with(fly_api.clone())
+            .mount(&mock_server)
+            .await;
+
+        let provider = make_fly_provider(
+            &mock_server.uri(),
+            TEST_FLY_CTRL_TOKEN,
+            Some("hg-exit-parity"),
+        );
+
+        let make_worker_req = || {
+            let mut req = CreateSandboxRequest::worker(
+                "ubuntu:24.04",
+                vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
+            );
+            req.env.insert("WORKER_SECRET", canary);
+            req
+        };
+
+        // 1a. OOM-killed in Command mode (`state: "stopped"`, `oom_killed: true`, `exit_code: 137`)
+        //     -> `SandboxState::Failed` + `Some(FailureCode::OomKilled)`.
+        let mut cmd_req = CreateSandboxRequest::command("ubuntu:24.04");
+        cmd_req.env.insert("CMD_SECRET", canary);
+        let cmd_oom = provider.create(&cmd_req).await.expect("create command");
+        let cmd_oom_id = cmd_oom.data.sandbox_id;
+        let cmd_oom_mid = cmd_oom.data.provider_instance_id.expect("machine id");
+        fly_api.set_machine_exit(
+            "hg-exit-parity",
+            &cmd_oom_mid,
+            "stopped",
+            Some(137),
+            Some(true),
+        );
+
+        let cmd_oom_status = provider
+            .status(&cmd_oom_id)
+            .await
+            .expect("command OOM status");
+        assert_no_canary_leak(&cmd_oom_status, canary, "Command OOM status");
+        assert_eq!(cmd_oom_status.data.state, SandboxState::Failed);
+        assert_eq!(
+            cmd_oom_status.data.failure_code,
+            Some(FailureCode::OomKilled)
+        );
+        assert_eq!(cmd_oom_status.data.exit_code, Some(137));
+        assert!(!cmd_oom_status.receipt.outcome.ok);
+        assert_eq!(
+            cmd_oom_status.receipt.outcome.failure_code,
+            Some(FailureCode::OomKilled)
+        );
+
+        // 1b. OOM-killed in Worker mode (`state: "stopped"`, `oom_killed: true`, `exit_code: 137`)
+        //     -> `SandboxState::Failed` + `Some(FailureCode::OomKilled)`.
+        let worker_oom = provider
+            .spawn_worker(&make_worker_req())
+            .await
+            .expect("spawn worker for OOM");
+        let worker_oom_id = worker_oom.data.sandbox_id;
+        let worker_oom_mid = worker_oom.data.provider_instance_id.expect("machine id");
+        fly_api.set_machine_exit(
+            "hg-exit-parity",
+            &worker_oom_mid,
+            "stopped",
+            Some(137),
+            Some(true),
+        );
+
+        let worker_oom_status = provider
+            .status(&worker_oom_id)
+            .await
+            .expect("worker OOM status");
+        assert_no_canary_leak(&worker_oom_status, canary, "Worker OOM status");
+        assert_eq!(worker_oom_status.data.state, SandboxState::Failed);
+        assert_eq!(
+            worker_oom_status.data.failure_code,
+            Some(FailureCode::OomKilled)
+        );
+        assert_eq!(worker_oom_status.data.exit_code, Some(137));
+        assert!(!worker_oom_status.receipt.outcome.ok);
+        assert_eq!(
+            worker_oom_status.receipt.outcome.failure_code,
+            Some(FailureCode::OomKilled)
+        );
+
+        // 2. Non-zero Worker exit (`state: "stopped"`, `oom_killed: false`, `exit_code: 1`)
+        //    -> `SandboxState::Failed` + `Some(FailureCode::WorkerEntrypointFailed)`.
+        let worker_crash = provider
+            .spawn_worker(&make_worker_req())
+            .await
+            .expect("spawn worker for crash");
+        let worker_crash_id = worker_crash.data.sandbox_id;
+        let worker_crash_mid = worker_crash.data.provider_instance_id.expect("machine id");
+        fly_api.set_machine_exit(
+            "hg-exit-parity",
+            &worker_crash_mid,
+            "stopped",
+            Some(1),
+            Some(false),
+        );
+
+        let crash_status = provider
+            .status(&worker_crash_id)
+            .await
+            .expect("worker crash status");
+        assert_no_canary_leak(&crash_status, canary, "Worker crash status");
+        assert_eq!(crash_status.data.state, SandboxState::Failed);
+        assert_eq!(
+            crash_status.data.failure_code,
+            Some(FailureCode::WorkerEntrypointFailed)
+        );
+        assert_eq!(crash_status.data.exit_code, Some(1));
+        assert!(!crash_status.receipt.outcome.ok);
+        assert_eq!(
+            crash_status.receipt.outcome.failure_code,
+            Some(FailureCode::WorkerEntrypointFailed)
+        );
+
+        // 3a. Worker `exit_code: 137` WITHOUT `drain()` (`oom_killed: false`)
+        //     -> `SandboxState::Failed` + `Some(FailureCode::OomKilled)`.
+        let worker_sigkill = provider
+            .spawn_worker(&make_worker_req())
+            .await
+            .expect("spawn worker for unexpected 137");
+        let worker_sigkill_id = worker_sigkill.data.sandbox_id;
+        let worker_sigkill_mid = worker_sigkill
+            .data
+            .provider_instance_id
+            .expect("machine id");
+        fly_api.set_machine_exit(
+            "hg-exit-parity",
+            &worker_sigkill_mid,
+            "stopped",
+            Some(137),
+            Some(false),
+        );
+
+        let sigkill_status = provider
+            .status(&worker_sigkill_id)
+            .await
+            .expect("worker unexpected 137 status");
+        assert_no_canary_leak(&sigkill_status, canary, "Worker unexpected 137 status");
+        assert_eq!(sigkill_status.data.state, SandboxState::Failed);
+        assert_eq!(
+            sigkill_status.data.failure_code,
+            Some(FailureCode::OomKilled)
+        );
+        assert_eq!(sigkill_status.data.exit_code, Some(137));
+
+        // 3b. Worker AFTER `drain()` exiting with `143` (SIGTERM) or `137` (SIGKILL after grace)
+        //     -> `SandboxState::Stopped` + `None`.
+        for drain_exit_code in [143, 137] {
+            let drained_worker = provider
+                .spawn_worker(&make_worker_req())
+                .await
+                .expect("spawn worker for graceful drain");
+            let drained_id = drained_worker.data.sandbox_id;
+            let drained_mid = drained_worker
+                .data
+                .provider_instance_id
+                .expect("machine id");
+
+            let drain_env = provider.drain(&drained_id).await.expect("drain worker");
+            assert_eq!(drain_env.data.state, SandboxState::Draining);
+
+            fly_api.set_machine_exit(
+                "hg-exit-parity",
+                &drained_mid,
+                "stopped",
+                Some(drain_exit_code),
+                Some(false),
+            );
+
+            let post_drain_status = provider
+                .status(&drained_id)
+                .await
+                .expect("post-drain worker status");
+            assert_no_canary_leak(&post_drain_status, canary, "Post-drain worker status");
+            assert_eq!(post_drain_status.data.state, SandboxState::Stopped);
+            assert_eq!(post_drain_status.data.failure_code, None);
+            assert_eq!(post_drain_status.data.exit_code, Some(drain_exit_code));
+            assert!(post_drain_status.receipt.outcome.ok);
+            assert_eq!(post_drain_status.receipt.outcome.failure_code, None);
+        }
+
+        // 4. Clean Worker stop (`state: "stopped"`, `oom_killed: false`, `exit_code: 0`)
+        //    -> `SandboxState::Stopped` + `None`.
+        let clean_worker = provider
+            .spawn_worker(&make_worker_req())
+            .await
+            .expect("spawn worker for clean exit");
+        let clean_id = clean_worker.data.sandbox_id;
+        let clean_mid = clean_worker.data.provider_instance_id.expect("machine id");
+        fly_api.set_machine_exit(
+            "hg-exit-parity",
+            &clean_mid,
+            "stopped",
+            Some(0),
+            Some(false),
+        );
+
+        let clean_status = provider
+            .status(&clean_id)
+            .await
+            .expect("clean worker stop status");
+        assert_no_canary_leak(&clean_status, canary, "Clean worker stop status");
+        assert_eq!(clean_status.data.state, SandboxState::Stopped);
+        assert_eq!(clean_status.data.failure_code, None);
+        assert_eq!(clean_status.data.exit_code, Some(0));
+        assert!(clean_status.receipt.outcome.ok);
+        assert_eq!(clean_status.receipt.outcome.failure_code, None);
     }
 }
