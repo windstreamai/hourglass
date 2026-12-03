@@ -211,20 +211,23 @@ pub(crate) const WINDOWS_WORKSPACE_ROOT: &str = r"C:\workspace";
 pub(crate) const WINDOWS_MAX_INLINE_PAYLOAD_BYTES: usize = 16 * 1024;
 
 /// Constant zero-interpolation PowerShell script writing or appending `HG_IO_B64` bytes to `HG_IO_PATH`
-/// according to optional `HG_IO_MODE` (`"truncate"` default vs `"append"`).
+/// according to optional `HG_IO_MODE` (`"truncate"` default vs `"append"`), enforcing `C:\workspace\`
+/// confinement after `.NET [System.IO.Path]::GetFullPath` canonicalization.
 pub(crate) const PS_WRITE_FILE_SCRIPT: &str = "\
 $ErrorActionPreference = 'Stop'\n\
 $p = [Environment]::GetEnvironmentVariable('HG_IO_PATH')\n\
 $b64 = [Environment]::GetEnvironmentVariable('HG_IO_B64')\n\
 $mode = [Environment]::GetEnvironmentVariable('HG_IO_MODE')\n\
-if ([string]::IsNullOrEmpty($p)) { exit 2 }\n\
-$dir = [System.IO.Path]::GetDirectoryName($p)\n\
+if ([string]::IsNullOrEmpty($p) -or $p.StartsWith('\\')) { exit 2 }\n\
+$full = [System.IO.Path]::GetFullPath($p)\n\
+if (-not $full.StartsWith('C:\\workspace\\', [System.StringComparison]::OrdinalIgnoreCase) -or $full.Length -le 13) { exit 2 }\n\
+$dir = [System.IO.Path]::GetDirectoryName($full)\n\
 if (-not [string]::IsNullOrEmpty($dir)) {\n\
     [void][System.IO.Directory]::CreateDirectory($dir)\n\
 }\n\
 $bytes = if ([string]::IsNullOrEmpty($b64)) { [byte[]]@() } else { [Convert]::FromBase64String($b64) }\n\
 if ($mode -eq 'append') {\n\
-    $fs = New-Object System.IO.FileStream($p, [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)\n\
+    $fs = New-Object System.IO.FileStream($full, [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)\n\
     try {\n\
         $fs.Write($bytes, 0, $bytes.Length)\n\
         $fs.Flush()\n\
@@ -232,26 +235,32 @@ if ($mode -eq 'append') {\n\
         $fs.Dispose()\n\
     }\n\
 } elseif ([string]::IsNullOrEmpty($mode) -or $mode -eq 'truncate') {\n\
-    [System.IO.File]::WriteAllBytes($p, $bytes)\n\
+    [System.IO.File]::WriteAllBytes($full, $bytes)\n\
 } else {\n\
     exit 3\n\
 }\n\
 exit 0";
 
-/// Constant zero-interpolation PowerShell script reading `HG_IO_PATH` as base64 on stdout.
+/// Constant zero-interpolation PowerShell script reading `HG_IO_PATH` as base64 on stdout
+/// after verifying `C:\workspace\` canonical confinement.
 pub(crate) const PS_READ_FILE_SCRIPT: &str = "\
 $ErrorActionPreference = 'Stop'\n\
 $p = [Environment]::GetEnvironmentVariable('HG_IO_PATH')\n\
-if ([string]::IsNullOrEmpty($p) -or -not [System.IO.File]::Exists($p)) { exit 44 }\n\
-[Console]::Write([Convert]::ToBase64String([System.IO.File]::ReadAllBytes($p)))\n\
+if ([string]::IsNullOrEmpty($p) -or $p.StartsWith('\\')) { exit 2 }\n\
+$full = [System.IO.Path]::GetFullPath($p)\n\
+if (-not $full.StartsWith('C:\\workspace\\', [System.StringComparison]::OrdinalIgnoreCase) -or $full.Length -le 13) { exit 2 }\n\
+if (-not [System.IO.File]::Exists($full)) { exit 44 }\n\
+[Console]::Write([Convert]::ToBase64String([System.IO.File]::ReadAllBytes($full)))\n\
 exit 0";
 
-/// Constant zero-interpolation PowerShell script removing `HG_IO_PATH` if present.
+/// Constant zero-interpolation PowerShell script removing `HG_IO_PATH` if present inside `C:\workspace\`.
 pub(crate) const PS_DELETE_FILE_SCRIPT: &str = "\
 $ErrorActionPreference = 'Stop'\n\
 $p = [Environment]::GetEnvironmentVariable('HG_IO_PATH')\n\
-if ([string]::IsNullOrEmpty($p)) { exit 2 }\n\
-Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue\n\
+if ([string]::IsNullOrEmpty($p) -or $p.StartsWith('\\')) { exit 2 }\n\
+$full = [System.IO.Path]::GetFullPath($p)\n\
+if (-not $full.StartsWith('C:\\workspace\\', [System.StringComparison]::OrdinalIgnoreCase) -or $full.Length -le 13) { exit 2 }\n\
+Remove-Item -LiteralPath $full -Force -ErrorAction SilentlyContinue\n\
 exit 0";
 
 /// Constant zero-interpolation PowerShell bootstrap executing `HG_EXEC_EXE` + `HG_EXEC_ARGS_LINE`
@@ -498,10 +507,67 @@ pub(crate) fn parse_command_line_to_argv_w_for_test(cmd_line: &str) -> Vec<Strin
     args
 }
 
+/// Returns `true` if a Windows path segment resolves to a legacy Win32 DOS device alias
+/// (`CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `CLOCK$`, `COM1..9`/`COM¹..³`, `LPT1..9`/`LPT¹..³`),
+/// including extension-suffixed or space-padded stems such as `NUL.txt` or `COM1   .log`.
+fn is_reserved_windows_device_name(seg: &str) -> bool {
+    let stem = seg.split('.').next().unwrap_or("").trim_end_matches(' ');
+    if stem.eq_ignore_ascii_case("CON")
+        || stem.eq_ignore_ascii_case("PRN")
+        || stem.eq_ignore_ascii_case("AUX")
+        || stem.eq_ignore_ascii_case("NUL")
+        || stem.eq_ignore_ascii_case("CONIN$")
+        || stem.eq_ignore_ascii_case("CONOUT$")
+        || stem.eq_ignore_ascii_case("CLOCK$")
+    {
+        return true;
+    }
+    let bytes = stem.as_bytes();
+    if bytes.len() >= 4
+        && (bytes[..3].eq_ignore_ascii_case(b"COM") || bytes[..3].eq_ignore_ascii_case(b"LPT"))
+    {
+        let suffix = &stem[3..];
+        if matches!(
+            suffix,
+            "1" | "2"
+                | "3"
+                | "4"
+                | "5"
+                | "6"
+                | "7"
+                | "8"
+                | "9"
+                | "\u{00b9}"
+                | "\u{00b2}"
+                | "\u{00b3}"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validates a non-empty, non-`.` Windows path component so Win32 / `.NET` canonicalization
+/// cannot rewrite or redirect it (`..`, trailing spaces/dots such as `.. ` or `...`, ASCII
+/// control characters, invalid Win32 filename characters, or DOS device names).
+fn is_valid_windows_path_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && !seg.ends_with(' ')
+        && !seg.ends_with('.')
+        && !seg.chars().any(|c| {
+            (c as u32) <= 0x1F || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+        })
+        && !is_reserved_windows_device_name(seg)
+}
+
 /// Validates and maps a caller `/workspace/<rel>` file path to `(canonical_posix_path, C:\workspace\<rel>)`.
 ///
-/// Rejects NUL bytes, trailing slashes/backslashes, drive letters / NTFS ADS (`:`), and `..` segments
-/// across both `/` and `\` separators.
+/// Rejects NUL/control bytes, invalid Win32 filename characters, trailing slashes/backslashes,
+/// drive letters / NTFS ADS (`:`), DOS device aliases (`NUL`, `CON`, `COM1`, etc.), `..`, and
+/// trailing-space or trailing-dot segments (`.. `, `...`, `dir.`) that Win32 path normalization
+/// strips across both `/` and `\` separators.
 pub(crate) fn normalize_windows_workspace_path(
     raw_path: &str,
     provider_id: &str,
@@ -535,7 +601,7 @@ pub(crate) fn normalize_windows_workspace_path(
         if seg.is_empty() || seg == "." {
             continue;
         }
-        if seg == ".." {
+        if !is_valid_windows_path_segment(seg) {
             return Err(invalid());
         }
         segments.push(seg);
@@ -1196,12 +1262,74 @@ mod tests {
             r"\workspace\a.bin",
             r"..\Windows\win.ini",
             r"/workspace/..\secret.txt",
+            "/workspace/.. /outside.txt",
+            r"/workspace/.. \outside.txt",
+            "../outside.txt",
+            ".. /outside.txt",
+            r".. \outside.txt",
+            "/workspace/.../outside.txt",
+            r"/workspace\...\outside.txt",
+            "/workspace/.. ./outside.txt",
+            r"/workspace\.. .\outside.txt",
+            "/workspace/. /outside.txt",
+            r"/workspace\. \outside.txt",
+            "/workspace/sub/.. /.. /outside.txt",
+            r"/workspace\sub\.. \.. \outside.txt",
+            "/workspace/trailing_space /file.txt",
+            "/workspace/trailing_dot./file.txt",
+            "/workspace/file.txt ",
+            "/workspace/file.txt.",
+            "/workspace/NUL",
+            "/workspace/nul.txt",
+            "/workspace/NUL   .txt",
+            "/workspace/sub/CON",
+            "/workspace/sub/prn.log",
+            "/workspace/sub/aux",
+            "/workspace/sub/com1.json",
+            "/workspace/sub/LPT9",
+            "/workspace/sub/conin$",
+            "/workspace/sub/clock$.dat",
+            "/workspace/sub/COM\u{00b9}.txt",
+            "/workspace/sub/LPT\u{00b3}",
+            "/workspace/wild*card.txt",
+            "/workspace/quest?ion.txt",
+            "/workspace/pi|pe.txt",
+            "/workspace/ang<le>.txt",
+            "/workspace/quo\"te.txt",
+            "/workspace/ctrl\x1fchar.txt",
             r"C:\Windows\System32\cmd.exe",
             "/workspace/file.txt:$DATA",
             "/workspace/a\0b",
         ] {
-            let err = normalize_windows_workspace_path(bad, "daytona_windows").unwrap_err();
+            let err = normalize_windows_workspace_path(bad, "daytona_windows")
+                .expect_err(&format!("expected path rejection for {bad:?}"));
             assert_eq!(err.failure_code(), FailureCode::FileIoError);
+        }
+
+        // Legitimate leading-dot and internal-double-dot filenames remain valid and canonicalize
+        // strictly beneath `C:\workspace\` under Win32 DOS path normalization rules.
+        for (good_in, expected_posix, expected_win) in [
+            ("/workspace/.env", "/workspace/.env", r"C:\workspace\.env"),
+            (
+                "/workspace/.hourglass_stdin_01.tmp",
+                "/workspace/.hourglass_stdin_01.tmp",
+                r"C:\workspace\.hourglass_stdin_01.tmp",
+            ),
+            (
+                "/workspace/sub/archive..tar.gz",
+                "/workspace/sub/archive..tar.gz",
+                r"C:\workspace\sub\archive..tar.gz",
+            ),
+            (
+                "/workspace/sub/console.log",
+                "/workspace/sub/console.log",
+                r"C:\workspace\sub\console.log",
+            ),
+        ] {
+            let (canon, win) =
+                normalize_windows_workspace_path(good_in, "namespace_windows").unwrap();
+            assert_eq!(canon, expected_posix);
+            assert_eq!(win, expected_win);
         }
 
         assert_eq!(map_windows_workspace_cwd(None), r"C:\workspace");

@@ -937,13 +937,12 @@ fn extract_resources_from_envelope(
             let vcpu = s
                 .virtual_cpu
                 .filter(|&v| v > 0)
-                .map(|v| f64::from(v.max(MIN_WINDOWS_VCPU)))
-                .unwrap_or_else(|| fallback.vcpu.max(f64::from(MIN_WINDOWS_VCPU)));
+                .map(f64::from)
+                .unwrap_or(fallback.vcpu);
             let memory_mb = s
                 .memory_megabytes
                 .filter(|&m| m > 0)
-                .map(|m| m.max(MIN_WINDOWS_MEMORY_MB))
-                .unwrap_or_else(|| fallback.memory_mb.max(MIN_WINDOWS_MEMORY_MB));
+                .unwrap_or(fallback.memory_mb);
             ResourceSpec {
                 vcpu,
                 memory_mb,
@@ -951,8 +950,8 @@ fn extract_resources_from_envelope(
             }
         }
         None => ResourceSpec {
-            vcpu: fallback.vcpu.max(f64::from(MIN_WINDOWS_VCPU)),
-            memory_mb: fallback.memory_mb.max(MIN_WINDOWS_MEMORY_MB),
+            vcpu: fallback.vcpu,
+            memory_mb: fallback.memory_mb,
             disk_mb: None,
         },
     }
@@ -1017,10 +1016,11 @@ impl SandboxProvider for NamespaceWindowsProvider {
             WorkloadMode::Worker => SandboxOperation::SpawnWorker,
         };
         let ceiling = max_namespace_windows_resources();
-        let mut effective_resources = provisioned_namespace_windows_resources(
+        let requested_resources = provisioned_namespace_windows_resources(
             &req.resources,
             req.capabilities.min_resources.as_ref(),
         );
+        let mut effective_resources = requested_resources.clone();
 
         if !req.resources.fits_within(&ceiling)
             || req
@@ -1315,7 +1315,8 @@ impl SandboxProvider for NamespaceWindowsProvider {
             ));
         }
 
-        if !req.resources.fits_within(&effective_resources)
+        if !requested_resources.fits_within(&effective_resources)
+            || !req.resources.fits_within(&effective_resources)
             || req
                 .capabilities
                 .min_resources
@@ -3652,5 +3653,139 @@ mod tests {
                 disk_mb: None,
             })
         );
+    }
+
+    #[tokio::test]
+    async fn namespace_windows_retains_verbatim_observed_resources_and_rejects_undersized_shapes() {
+        let server = MockServer::start().await;
+        let create_seq = Arc::new(Mutex::new(0usize));
+        let destroyed_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        struct UndersizedCreateResponder(Arc<Mutex<usize>>);
+        impl Respond for UndersizedCreateResponder {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                // Outbound request still enforces the 2,048 MiB Windows minimum.
+                assert_eq!(v["shape"]["virtualCpu"], 1);
+                assert_eq!(v["shape"]["memoryMegabytes"], 2_048);
+
+                let mut g = self.0.lock().unwrap();
+                *g += 1;
+                let idx = *g;
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "metadata": {
+                        "instanceId": format!("nsc_undersized_{idx}"),
+                        "status": "READY",
+                        "shape": {
+                            "virtualCpu": 1,
+                            "memoryMegabytes": 1_024
+                        }
+                    }
+                }))
+            }
+        }
+
+        struct UndersizedDestroyResponder(Arc<Mutex<Vec<String>>>);
+        impl Respond for UndersizedDestroyResponder {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let id = v["instanceId"].as_str().unwrap().to_string();
+                self.0.lock().unwrap().push(id);
+                ResponseTemplate::new(200).set_body_json(json!({}))
+            }
+        }
+
+        struct UndersizedDescribeResponder(Arc<Mutex<Vec<String>>>);
+        impl Respond for UndersizedDescribeResponder {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let id = v["instanceId"].as_str().unwrap_or("");
+                let status = if self.0.lock().unwrap().iter().any(|d| d == id) {
+                    "DESTROYED"
+                } else {
+                    "READY"
+                };
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "metadata": {
+                        "instanceId": id,
+                        "status": status,
+                        "shape": {
+                            "virtualCpu": 1,
+                            "memoryMegabytes": 1_024
+                        }
+                    }
+                }))
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path(CREATE_INSTANCE_PATH))
+            .and(bearer_token(TEST_NS_WIN_TOKEN))
+            .respond_with(UndersizedCreateResponder(Arc::clone(&create_seq)))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path(DESTROY_INSTANCE_PATH))
+            .and(bearer_token(TEST_NS_WIN_TOKEN))
+            .respond_with(UndersizedDestroyResponder(Arc::clone(&destroyed_ids)))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path(DESCRIBE_INSTANCE_PATH))
+            .and(bearer_token(TEST_NS_WIN_TOKEN))
+            .respond_with(UndersizedDescribeResponder(Arc::clone(&destroyed_ids)))
+            .mount(&server)
+            .await;
+
+        let provider = build_test_provider(server.uri());
+
+        // 1. Explicit 2,048 MiB request receiving a 1,024 MiB upstream shape is rejected,
+        //    destroys the undersized VM, and records verbatim 1,024 MiB on the failure receipt.
+        let mut req_2048 = CreateSandboxRequest::command("windows-server-2022");
+        req_2048.resources = ResourceSpec::new(1.0, 2_048);
+        let err1 = provider.create(&req_2048).await.unwrap_err();
+        assert_eq!(err1.failure_code(), FailureCode::CapabilityUnsatisfied);
+        assert_eq!(err1.diagnostic_step(), DiagnosticStep::CapabilityGate);
+        let rcpt1 = err1.receipt().expect("undersized failure receipt");
+        assert_eq!(rcpt1.sandbox_id.as_deref(), Some("nsc_undersized_1"));
+        assert_eq!(rcpt1.resources.vcpu, 1.0);
+        assert_eq!(rcpt1.resources.memory_mb, 1_024);
+        assert_eq!(
+            destroyed_ids.lock().unwrap().as_slice(),
+            &["nsc_undersized_1"]
+        );
+
+        // 2. Default request (which requests 2,048 MiB on the wire) receiving a 1,024 MiB shape
+        //    below the Windows minimum is also rejected and cleaned up without inflating 1,024 -> 2,048.
+        let err2 = provider
+            .create(&CreateSandboxRequest::command("windows-server-2022"))
+            .await
+            .unwrap_err();
+        assert_eq!(err2.failure_code(), FailureCode::CapabilityUnsatisfied);
+        assert_eq!(err2.diagnostic_step(), DiagnosticStep::CapabilityGate);
+        let rcpt2 = err2.receipt().expect("undersized default failure receipt");
+        assert_eq!(rcpt2.resources.memory_mb, 1_024);
+        assert_eq!(
+            destroyed_ids.lock().unwrap().as_slice(),
+            &["nsc_undersized_1", "nsc_undersized_2"]
+        );
+
+        // 3. Cold `status()` against an instance reporting 1,024 MiB retains the verbatim 1,024 MiB
+        //    observation on both `SandboxStatus.resources` and the receipt.
+        let st = provider
+            .status("nsc_external_small_01")
+            .await
+            .expect("status verbatim observation");
+        assert_eq!(
+            st.data.resources,
+            Some(ResourceSpec {
+                vcpu: 1.0,
+                memory_mb: 1_024,
+                disk_mb: None,
+            })
+        );
+        assert_eq!(st.receipt.resources.memory_mb, 1_024);
     }
 }
