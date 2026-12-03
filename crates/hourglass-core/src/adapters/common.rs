@@ -1,6 +1,7 @@
 //! Shared validation, `/workspace` path confinement, POSIX shell quoting, and scrubbed receipt
 //! construction utilities for cloud sandbox provider adapters.
 
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -201,6 +202,263 @@ pub(crate) fn build_base64_read_command(canonical_workspace_path: &str) -> Strin
     )
 }
 
+/// Canonical Windows guest workspace root mapped from `/workspace`.
+pub(crate) const WINDOWS_WORKSPACE_ROOT: &str = r"C:\workspace";
+
+/// Constant zero-interpolation PowerShell script writing `HG_IO_B64` bytes to `HG_IO_PATH`.
+pub(crate) const PS_WRITE_FILE_SCRIPT: &str = "\
+$ErrorActionPreference = 'Stop'\n\
+$p = [Environment]::GetEnvironmentVariable('HG_IO_PATH')\n\
+$b64 = [Environment]::GetEnvironmentVariable('HG_IO_B64')\n\
+if ([string]::IsNullOrEmpty($p)) { exit 2 }\n\
+$dir = [System.IO.Path]::GetDirectoryName($p)\n\
+if (-not [string]::IsNullOrEmpty($dir)) {\n\
+    [void][System.IO.Directory]::CreateDirectory($dir)\n\
+}\n\
+$bytes = if ([string]::IsNullOrEmpty($b64)) { [byte[]]@() } else { [Convert]::FromBase64String($b64) }\n\
+[System.IO.File]::WriteAllBytes($p, $bytes)\n\
+exit 0";
+
+/// Constant zero-interpolation PowerShell script reading `HG_IO_PATH` as base64 on stdout.
+pub(crate) const PS_READ_FILE_SCRIPT: &str = "\
+$ErrorActionPreference = 'Stop'\n\
+$p = [Environment]::GetEnvironmentVariable('HG_IO_PATH')\n\
+if ([string]::IsNullOrEmpty($p) -or -not [System.IO.File]::Exists($p)) { exit 44 }\n\
+[Console]::Write([Convert]::ToBase64String([System.IO.File]::ReadAllBytes($p)))\n\
+exit 0";
+
+/// Constant zero-interpolation PowerShell bootstrap executing `HG_EXEC_ARG_0..N` in `HG_EXEC_CWD`
+/// after removing all `HG_EXEC_*` helper environment variables from the process environment block.
+pub(crate) const PS_EXEC_BOOTSTRAP_SCRIPT: &str = "\
+$ErrorActionPreference = 'Stop'\n\
+[void][System.IO.Directory]::CreateDirectory('C:\\workspace')\n\
+$cwd = [Environment]::GetEnvironmentVariable('HG_EXEC_CWD')\n\
+$argc = [int][Environment]::GetEnvironmentVariable('HG_EXEC_ARGC')\n\
+$exe = [Environment]::GetEnvironmentVariable('HG_EXEC_ARG_0')\n\
+$argCount = [Math]::Max(0, $argc - 1)\n\
+$argList = New-Object string[] $argCount\n\
+for ($i = 1; $i -lt $argc; $i++) {\n\
+    $val = [Environment]::GetEnvironmentVariable(\"HG_EXEC_ARG_$i\")\n\
+    if ($null -eq $val) { $val = '' }\n\
+    $argList[$i - 1] = $val\n\
+}\n\
+[Environment]::SetEnvironmentVariable('HG_EXEC_CWD', $null)\n\
+[Environment]::SetEnvironmentVariable('HG_EXEC_ARGC', $null)\n\
+for ($i = 0; $i -lt $argc; $i++) {\n\
+    [Environment]::SetEnvironmentVariable(\"HG_EXEC_ARG_$i\", $null)\n\
+}\n\
+Get-ChildItem Env:HG_EXEC_* -ErrorAction SilentlyContinue | ForEach-Object {\n\
+    [Environment]::SetEnvironmentVariable($_.Name, $null)\n\
+}\n\
+if (-not [string]::IsNullOrEmpty($cwd)) {\n\
+    Set-Location -LiteralPath $cwd\n\
+}\n\
+$global:LASTEXITCODE = $null\n\
+$ErrorActionPreference = 'Continue'\n\
+& $exe @argList\n\
+if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE } else { exit 0 }";
+
+/// Encodes a PowerShell script as UTF-16LE base64 for `powershell.exe -EncodedCommand`.
+pub(crate) fn encode_powershell_utf16le_b64(script: &str) -> String {
+    let mut utf16le = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        utf16le.extend_from_slice(&unit.to_le_bytes());
+    }
+    BASE64_STANDARD.encode(&utf16le)
+}
+
+/// Builds a `powershell.exe -NoProfile -NonInteractive -EncodedCommand <utf16le_b64>` argv array.
+pub(crate) fn build_powershell_encoded_argv(script: &str) -> [String; 5] {
+    [
+        "powershell.exe".to_string(),
+        "-NoProfile".to_string(),
+        "-NonInteractive".to_string(),
+        "-EncodedCommand".to_string(),
+        encode_powershell_utf16le_b64(script),
+    ]
+}
+
+#[cfg(test)]
+pub(crate) fn decode_powershell_utf16le_b64(encoded: &str) -> Option<String> {
+    let bytes = BASE64_STANDARD.decode(encoded.trim().as_bytes()).ok()?;
+    let (pairs, rem) = bytes.as_chunks::<2>();
+    if !rem.is_empty() {
+        return None;
+    }
+    let units: Vec<u16> = pairs.iter().copied().map(u16::from_le_bytes).collect();
+    String::from_utf16(&units).ok()
+}
+
+/// Validates and maps a caller `/workspace/<rel>` file path to `(canonical_posix_path, C:\workspace\<rel>)`.
+///
+/// Rejects NUL bytes, trailing slashes/backslashes, drive letters / NTFS ADS (`:`), and `..` segments
+/// across both `/` and `\` separators.
+pub(crate) fn normalize_windows_workspace_path(
+    raw_path: &str,
+    provider_id: &str,
+) -> Result<(String, String), HourglassError> {
+    let invalid = || {
+        let mut err = HourglassError::config(ConfigErrorKind::InvalidSandboxPath);
+        err.provider_id = Some(provider_id.to_string());
+        err.code = FailureCode::FileIoError;
+        err.step = DiagnosticStep::FileIo;
+        err
+    };
+
+    if raw_path.is_empty()
+        || raw_path.contains('\0')
+        || raw_path.contains(':')
+        || raw_path.starts_with('\\')
+        || raw_path.ends_with('/')
+        || raw_path.ends_with('\\')
+    {
+        return Err(invalid());
+    }
+
+    let relative = if raw_path.starts_with('/') {
+        raw_path.strip_prefix("/workspace/").ok_or_else(invalid)?
+    } else {
+        raw_path
+    };
+
+    let mut segments = Vec::new();
+    for seg in relative.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(invalid());
+        }
+        segments.push(seg);
+    }
+
+    if segments.is_empty() {
+        return Err(invalid());
+    }
+
+    let canonical_posix = format!("/workspace/{}", segments.join("/"));
+    let windows_guest = format!(r"{WINDOWS_WORKSPACE_ROOT}\{}", segments.join(r"\"));
+    Ok((canonical_posix, windows_guest))
+}
+
+/// Maps `/workspace` -> `C:\workspace` and `/workspace/<rel>` -> `C:\workspace\<rel>` for Windows `cwd`.
+pub(crate) fn map_windows_workspace_cwd(raw_cwd: Option<&str>) -> String {
+    match raw_cwd.map(str::trim).filter(|c| !c.is_empty()) {
+        None | Some("/workspace") | Some("/workspace/") => WINDOWS_WORKSPACE_ROOT.to_string(),
+        Some(dir) => match dir.strip_prefix("/workspace/") {
+            Some(rest) => {
+                let trimmed = rest.trim_end_matches('/');
+                if trimmed.is_empty() {
+                    WINDOWS_WORKSPACE_ROOT.to_string()
+                } else {
+                    format!(r"{WINDOWS_WORKSPACE_ROOT}\{}", trimmed.replace('/', r"\"))
+                }
+            }
+            None => dir.to_string(),
+        },
+    }
+}
+
+/// Rewrites standalone `/workspace` prefixes in an `exec` argument token to `C:\workspace`,
+/// converting `/` separators under `/workspace/...` to `\`.
+pub(crate) fn rewrite_windows_workspace_arg(arg: &str) -> String {
+    const PREFIX: &str = "/workspace";
+    if !arg.contains(PREFIX) {
+        return arg.to_string();
+    }
+    if arg == "/workspace" || arg == "/workspace/" {
+        return WINDOWS_WORKSPACE_ROOT.to_string();
+    }
+    if let Some(rest) = arg.strip_prefix("/workspace/") {
+        if !rest.contains(['\'', '"', ';', '|', '&', '\r', '\n']) {
+            let trimmed = rest.trim_end_matches('/');
+            return if trimmed.is_empty() {
+                WINDOWS_WORKSPACE_ROOT.to_string()
+            } else {
+                format!(r"{WINDOWS_WORKSPACE_ROOT}\{}", trimmed.replace('/', r"\"))
+            };
+        }
+    }
+
+    let mut out = String::with_capacity(arg.len() + 16);
+    let mut cursor = 0;
+    while let Some(rel_idx) = arg[cursor..].find(PREFIX) {
+        let idx = cursor + rel_idx;
+        let after_idx = idx + PREFIX.len();
+
+        let prev_ok = if idx == 0 {
+            true
+        } else {
+            let prev = arg[..idx].chars().next_back().unwrap_or(' ');
+            !(prev.is_ascii_alphanumeric() || matches!(prev, '_' | '.' | '-' | '/' | '\\' | ':'))
+        };
+        let next_ok = if after_idx == arg.len() {
+            true
+        } else {
+            let next = arg[after_idx..].chars().next().unwrap_or(' ');
+            next == '/' || !(next.is_ascii_alphanumeric() || matches!(next, '_' | '.' | '-'))
+        };
+
+        if prev_ok && next_ok {
+            out.push_str(&arg[cursor..idx]);
+            out.push_str(WINDOWS_WORKSPACE_ROOT);
+            if after_idx < arg.len() && arg.as_bytes()[after_idx] == b'/' {
+                let mut path_end = after_idx;
+                for (off, ch) in arg[after_idx..].char_indices() {
+                    if ch.is_whitespace()
+                        || matches!(ch, '\'' | '"' | ';' | '|' | '&' | ')' | '(' | ',' | '`')
+                    {
+                        break;
+                    }
+                    path_end = after_idx + off + ch.len_utf8();
+                }
+                let suffix = &arg[after_idx..path_end];
+                if suffix != "/" {
+                    out.push_str(&suffix.replace('/', r"\"));
+                }
+                cursor = path_end;
+            } else {
+                cursor = after_idx;
+            }
+        } else {
+            let step = arg[idx..].chars().next().map(char::len_utf8).unwrap_or(1);
+            out.push_str(&arg[cursor..idx + step]);
+            cursor = idx + step;
+        }
+    }
+    out.push_str(&arg[cursor..]);
+    out
+}
+
+/// Populates `HOURGLASS_WORKSPACE=C:\workspace`, caller guest `env`, and `HG_EXEC_*` bootstrap
+/// variables (`HG_EXEC_CWD`, `HG_EXEC_ARGC`, `HG_EXEC_ARG_0..N`) into `merged_env`, returning
+/// the mapped Windows working directory.
+pub(crate) fn populate_windows_exec_env(
+    merged_env: &mut BTreeMap<String, String>,
+    guest_exec_env: &BTreeMap<String, String>,
+    argv: &[String],
+    cwd: Option<&str>,
+) -> String {
+    merged_env
+        .entry("HOURGLASS_WORKSPACE".to_string())
+        .or_insert_with(|| WINDOWS_WORKSPACE_ROOT.to_string());
+    for (k, v) in guest_exec_env {
+        merged_env.insert(k.clone(), v.clone());
+    }
+    merged_env.retain(|k, _| !k.starts_with("HG_EXEC_"));
+
+    let mapped_cwd = map_windows_workspace_cwd(cwd);
+    merged_env.insert("HG_EXEC_CWD".to_string(), mapped_cwd.clone());
+    merged_env.insert("HG_EXEC_ARGC".to_string(), argv.len().to_string());
+    for (idx, raw_arg) in argv.iter().enumerate() {
+        merged_env.insert(
+            format!("HG_EXEC_ARG_{idx}"),
+            rewrite_windows_workspace_arg(raw_arg),
+        );
+    }
+    mapped_cwd
+}
+
 /// Builds a scrubbed [`Receipt`] using either the embedded [`PricingCatalog`] or a fallback billing model.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_provider_receipt(
@@ -338,9 +596,10 @@ pub(crate) fn map_upstream_http_status(
 mod tests {
     use super::*;
     use crate::adapters::{
-        blaxel::BlaxelProvider, boat::BoatProvider, daytona::DaytonaProvider, modal::ModalProvider,
-        namespace::NamespaceProvider, smolmachines::SmolMachinesProvider,
-        tensorlake::TensorlakeProvider,
+        blaxel::BlaxelProvider, boat::BoatProvider, daytona::DaytonaProvider,
+        daytona_windows::DaytonaWindowsProvider, modal::ModalProvider,
+        namespace::NamespaceProvider, namespace_windows::NamespaceWindowsProvider,
+        smolmachines::SmolMachinesProvider, tensorlake::TensorlakeProvider,
     };
     use crate::config::HourglassConfig;
     use crate::router::filter_eligible_providers;
@@ -406,8 +665,10 @@ mod tests {
         let boat = BoatProvider::new(Arc::clone(&creds));
         let namespace = NamespaceProvider::new(Arc::clone(&creds));
         let smolmachines = SmolMachinesProvider::new(Arc::clone(&creds));
+        let namespace_windows = NamespaceWindowsProvider::new(Arc::clone(&creds));
+        let daytona_windows = DaytonaWindowsProvider::new(Arc::clone(&creds));
 
-        let all: [&dyn SandboxProvider; 7] = [
+        let all: [&dyn SandboxProvider; 9] = [
             &modal,
             &daytona,
             &blaxel,
@@ -415,6 +676,8 @@ mod tests {
             &boat,
             &namespace,
             &smolmachines,
+            &namespace_windows,
+            &daytona_windows,
         ];
 
         // 1. macOS requirement selects exclusively Namespace Cloud (`OsEnvironment::Macos`).
@@ -470,5 +733,69 @@ mod tests {
             gvisor_ids,
             vec!["modal", "blaxel", "tensorlake", "boat", "smolmachines"]
         );
+
+        // 5. Windows requirement (`OsEnvironment::Windows`) selects exclusively `namespace_windows` and `daytona_windows`.
+        let mut windows_req = CreateSandboxRequest::command("windows-small");
+        windows_req.egress = EgressPolicy::None;
+        windows_req.capabilities = CapabilityRequirements {
+            os_environment: Some(OsEnvironment::Windows),
+            ..CapabilityRequirements::default()
+        };
+        let windows_ids: Vec<&str> = filter_eligible_providers(&all, &windows_req)
+            .into_iter()
+            .map(|p| p.provider_id())
+            .collect();
+        assert_eq!(windows_ids, vec!["namespace_windows", "daytona_windows"]);
+    }
+
+    #[test]
+    fn windows_workspace_confinement_and_powershell_utf16le_bootstrap_invariants_hold() {
+        assert_eq!(
+            normalize_windows_workspace_path("/workspace/sub/conformance.bin", "namespace_windows")
+                .unwrap(),
+            (
+                "/workspace/sub/conformance.bin".to_string(),
+                r"C:\workspace\sub\conformance.bin".to_string()
+            )
+        );
+        for bad in [
+            "",
+            "/",
+            "/workspace/",
+            r"\workspace\a.bin",
+            r"..\Windows\win.ini",
+            r"/workspace/..\secret.txt",
+            r"C:\Windows\System32\cmd.exe",
+            "/workspace/file.txt:$DATA",
+            "/workspace/a\0b",
+        ] {
+            let err = normalize_windows_workspace_path(bad, "daytona_windows").unwrap_err();
+            assert_eq!(err.failure_code(), FailureCode::FileIoError);
+        }
+
+        assert_eq!(map_windows_workspace_cwd(None), r"C:\workspace");
+        assert_eq!(
+            map_windows_workspace_cwd(Some("/workspace")),
+            r"C:\workspace"
+        );
+        assert_eq!(
+            map_windows_workspace_cwd(Some("/workspace/nested/dir")),
+            r"C:\workspace\nested\dir"
+        );
+        assert_eq!(
+            rewrite_windows_workspace_arg("/workspace/a/b.ps1"),
+            r"C:\workspace\a\b.ps1"
+        );
+        assert_eq!(
+            rewrite_windows_workspace_arg("Get-Content '/workspace/a/b.txt'"),
+            r"Get-Content 'C:\workspace\a\b.txt'"
+        );
+        assert_eq!(rewrite_windows_workspace_arg("/c"), "/c");
+
+        let argv = build_powershell_encoded_argv(PS_EXEC_BOOTSTRAP_SCRIPT);
+        assert_eq!(argv[0], "powershell.exe");
+        assert_eq!(argv[3], "-EncodedCommand");
+        let decoded = decode_powershell_utf16le_b64(&argv[4]).expect("decode UTF-16LE PowerShell");
+        assert_eq!(decoded, PS_EXEC_BOOTSTRAP_SCRIPT);
     }
 }

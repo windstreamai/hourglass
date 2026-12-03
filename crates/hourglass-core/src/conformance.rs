@@ -138,7 +138,17 @@ pub async fn run_command_conformance(
     );
     receipts.push(read_back.receipt);
 
-    let mut exec_req = ExecRequest::new(["/bin/sh", "-c", "printf 'conformance-ok'"]);
+    let mut exec_req = if provider.capabilities().os_environment == OsEnvironment::Windows {
+        ExecRequest::new([
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Console]::Write('conformance-ok')",
+        ])
+    } else {
+        ExecRequest::new(["/bin/sh", "-c", "printf 'conformance-ok'"])
+    };
     exec_req.env.insert("EXEC_CANARY", canary);
     assert_no_canary_leak(&exec_req, canary, "command exec request");
 
@@ -307,20 +317,22 @@ pub async fn run_mode_aware_conformance(
         assert_eq!(err.failure_code(), FailureCode::CapabilityUnsatisfied);
     }
 
-    if caps.worker_mode {
-        receipts.extend(
-            run_worker_conformance(
-                provider,
-                test_image,
-                vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
-            )
-            .await?,
-        );
+    let worker_entrypoint = if caps.os_environment == OsEnvironment::Windows {
+        vec![
+            "powershell.exe".into(),
+            "-NoProfile".into(),
+            "-NonInteractive".into(),
+            "-Command".into(),
+            "Start-Sleep -Seconds 30".into(),
+        ]
     } else {
-        let req = CreateSandboxRequest::worker(
-            test_image,
-            vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
-        );
+        vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()]
+    };
+
+    if caps.worker_mode {
+        receipts.extend(run_worker_conformance(provider, test_image, worker_entrypoint).await?);
+    } else {
+        let req = CreateSandboxRequest::worker(test_image, worker_entrypoint);
         let err = provider
             .spawn_worker(&req)
             .await
@@ -848,6 +860,36 @@ fn simulate_shell_argv(argv: &[String]) -> Vec<u8> {
                 .as_bytes()
                 .to_vec();
             out.push(b'\n');
+            return out;
+        }
+    }
+    if argv
+        .first()
+        .is_some_and(|exe| exe.eq_ignore_ascii_case("powershell.exe"))
+    {
+        if let Some(cmd_idx) = argv.iter().position(|a| a.eq_ignore_ascii_case("-Command")) {
+            if let Some(script) = argv.get(cmd_idx + 1).map(|s| s.trim()) {
+                if let Some(inner) = script
+                    .strip_prefix("[Console]::Write(")
+                    .and_then(|s| s.strip_suffix(')'))
+                {
+                    return inner
+                        .trim()
+                        .trim_matches('\'')
+                        .trim_matches('"')
+                        .as_bytes()
+                        .to_vec();
+                }
+            }
+        }
+    }
+    if argv.len() >= 3
+        && argv[0].eq_ignore_ascii_case("cmd.exe")
+        && argv[1].eq_ignore_ascii_case("/c")
+    {
+        if let Some(rest) = argv[2].trim().strip_prefix("echo ") {
+            let mut out = rest.as_bytes().to_vec();
+            out.extend_from_slice(b"\r\n");
             return out;
         }
     }

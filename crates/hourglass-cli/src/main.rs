@@ -166,7 +166,7 @@ mod tests {
     use crate::bench::{run_bench_with_providers, BenchCommandArgs};
     use crate::commands::{
         build_providers_report, run_sandbox_with_router, CliDestroyAck, CliExecOutputData,
-        CliFileReadData, CliFileWriteAck, CliIsolationTier, CliSandboxStateStore,
+        CliFileReadData, CliFileWriteAck, CliIsolationTier, CliOsEnvironment, CliSandboxStateStore,
         SandboxCommandArgs, SandboxSubcommand, StatelessCliDockerProvider,
     };
     use crate::format::{
@@ -311,6 +311,27 @@ mod tests {
             other => panic!("expected Sandbox, got {other:?}"),
         }
 
+        let parsed_win_create = Cli::try_parse_from([
+            "hourglass",
+            "sandbox",
+            "create",
+            "--os",
+            "windows",
+            "--min-isolation",
+            "micro-vm",
+        ])
+        .expect("parse `sandbox create --os windows`");
+        match parsed_win_create.command {
+            Some(Commands::Sandbox(SandboxCommandArgs {
+                action: SandboxSubcommand::Create(c),
+                ..
+            })) => {
+                assert_eq!(c.os, Some(CliOsEnvironment::Windows));
+                assert_eq!(OsEnvironment::from(c.os.unwrap()), OsEnvironment::Windows);
+            }
+            other => panic!("expected Sandbox Create, got {other:?}"),
+        }
+
         let parsed_exec = Cli::try_parse_from([
             "hourglass",
             "sandbox",
@@ -398,6 +419,8 @@ mod tests {
         assert!(!cfg.is_provider_enabled("fly"));
         assert!(!cfg.is_provider_enabled("e2b"));
         assert!(!cfg.is_provider_enabled("cloudflare"));
+        assert!(!cfg.is_provider_enabled("namespace_windows"));
+        assert!(!cfg.is_provider_enabled("daytona_windows"));
         assert_eq!(cfg.server.bind, "127.0.0.1:8080");
         assert_eq!(cfg.telemetry.sink, TelemetrySinkKind::LocalLedger);
         assert_eq!(
@@ -442,13 +465,29 @@ mod tests {
         ]);
 
         let report = build_providers_report(&cfg, &catalog, Some(env_map)).unwrap();
-        assert_eq!(report.providers.len(), 11);
+        assert_eq!(report.providers.len(), 13);
         assert_eq!(report.providers[10].provider_id, "smolmachines");
         assert!(!report.providers[10].enabled);
         assert!(!report.providers[10].configured);
         assert!(report.providers[10].capabilities.secret_proxy_supported);
         assert!(report.providers[10].capabilities.snapshot_pause_supported);
         assert_eq!(report.providers[10].billing_model, BillingModel::ActiveCpu);
+        assert_eq!(report.providers[11].provider_id, "namespace_windows");
+        assert_eq!(
+            report.providers[11].capabilities.os_environment,
+            OsEnvironment::Windows
+        );
+        assert_eq!(report.providers[11].billing_model, BillingModel::Uptime);
+        assert_eq!(report.providers[12].provider_id, "daytona_windows");
+        assert_eq!(
+            report.providers[12].capabilities.os_environment,
+            OsEnvironment::Windows
+        );
+        assert_eq!(
+            report.providers[12].capabilities.isolation_tier,
+            IsolationTier::MicroVm
+        );
+        assert_eq!(report.providers[12].billing_model, BillingModel::Uptime);
         assert_eq!(report.providers[0].provider_id, "docker");
         assert!(report.providers[0].enabled);
         assert!(report.providers[0].configured);
@@ -1078,7 +1117,7 @@ mod tests {
 
         let parsed_report: BenchmarkReportJson =
             serde_json::from_str(&all_json).expect("parse BenchmarkReportJson");
-        assert_eq!(parsed_report.pricing_catalog_version, "2026.12.1");
+        assert_eq!(parsed_report.pricing_catalog_version, "2026.12.2");
         assert_eq!(parsed_report.summaries.len(), 5);
 
         // Verify strict `(provider, mode, measurement_vantage)` separation on `cloudflare`:
@@ -1579,5 +1618,206 @@ mod tests {
             serde_json::from_str(&destroy_out).unwrap();
         assert!(destroy_env.data.destroyed);
         assert!(state_store.get(&sandbox_id).is_none());
+    }
+
+    #[tokio::test]
+    async fn bench_selects_windows_cmd_and_powershell_entrypoints_for_windows_providers() {
+        use hourglass_core::conformance::FakeSandboxProvider;
+
+        struct RecordingWindowsBenchProvider {
+            inner: FakeSandboxProvider,
+            seen_exec_argv: Mutex<Vec<Vec<String>>>,
+            seen_worker_entrypoints: Mutex<Vec<Vec<String>>>,
+        }
+
+        impl SandboxProvider for RecordingWindowsBenchProvider {
+            fn capabilities(&self) -> &CapabilityDescriptor {
+                self.inner.capabilities()
+            }
+
+            fn create<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                req: &'life1 CreateSandboxRequest,
+            ) -> BoxFut<'async_trait, Result<OutcomeEnvelope<SandboxHandle>, HourglassError>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    if req.mode == WorkloadMode::Worker {
+                        self.seen_worker_entrypoints
+                            .lock()
+                            .unwrap()
+                            .push(req.entrypoint.clone());
+                    }
+                    self.inner.create(req).await
+                })
+            }
+
+            fn exec<'life0, 'life1, 'life2, 'async_trait>(
+                &'life0 self,
+                sandbox_id: &'life1 str,
+                req: &'life2 ExecRequest,
+            ) -> BoxFut<'async_trait, Result<OutcomeEnvelope<ExecOutput>, HourglassError>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                'life2: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    self.seen_exec_argv.lock().unwrap().push(req.argv.clone());
+                    self.inner.exec(sandbox_id, req).await
+                })
+            }
+
+            fn write_file<'life0, 'life1, 'life2, 'async_trait>(
+                &'life0 self,
+                sandbox_id: &'life1 str,
+                req: &'life2 FileWriteRequest,
+            ) -> BoxFut<'async_trait, Result<OutcomeEnvelope<()>, HourglassError>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                'life2: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move { self.inner.write_file(sandbox_id, req).await })
+            }
+
+            fn read_file<'life0, 'life1, 'life2, 'async_trait>(
+                &'life0 self,
+                sandbox_id: &'life1 str,
+                path: &'life2 str,
+            ) -> BoxFut<'async_trait, Result<OutcomeEnvelope<FileReadResponse>, HourglassError>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                'life2: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move { self.inner.read_file(sandbox_id, path).await })
+            }
+
+            fn status<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                sandbox_id: &'life1 str,
+            ) -> BoxFut<'async_trait, Result<OutcomeEnvelope<SandboxStatus>, HourglassError>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move { self.inner.status(sandbox_id).await })
+            }
+
+            fn drain<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                sandbox_id: &'life1 str,
+            ) -> BoxFut<'async_trait, Result<OutcomeEnvelope<SandboxStatus>, HourglassError>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move { self.inner.drain(sandbox_id).await })
+            }
+
+            fn destroy<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                sandbox_id: &'life1 str,
+            ) -> BoxFut<'async_trait, Result<OutcomeEnvelope<()>, HourglassError>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move { self.inner.destroy(sandbox_id).await })
+            }
+        }
+
+        let win_provider = Arc::new(RecordingWindowsBenchProvider {
+            inner: FakeSandboxProvider::with_capabilities(
+                CapabilityDescriptor {
+                    provider_id: "namespace_windows".to_string(),
+                    os_environment: OsEnvironment::Windows,
+                    isolation_tier: IsolationTier::MicroVm,
+                    egress_modes: vec![EgressCapability::None, EgressCapability::Full],
+                    secret_proxy_supported: false,
+                    zero_ambient_credentials: true,
+                    warm_pool_supported: true,
+                    snapshot_pause_supported: true,
+                    command_mode: true,
+                    worker_mode: true,
+                },
+                BillingModel::Uptime,
+            ),
+            seen_exec_argv: Mutex::new(Vec::new()),
+            seen_worker_entrypoints: Mutex::new(Vec::new()),
+        });
+
+        let catalog = PricingCatalog::builtin().unwrap();
+        let ledger = Arc::new(LocalLedgerSink::in_memory().unwrap());
+        let providers: Vec<Arc<dyn SandboxProvider>> =
+            vec![Arc::clone(&win_provider) as Arc<dyn SandboxProvider>];
+
+        let cmd_json = run_bench_with_providers(
+            &BenchCommandArgs {
+                providers: Some(vec!["namespace_windows".into()]),
+                iterations: 1,
+                mode: CliWorkloadMode::Command,
+                image: "windows-small".into(),
+                ledger: None,
+                format: TableOutputFormat::Json,
+                output: None,
+            },
+            &catalog,
+            Arc::clone(&ledger),
+            providers.clone(),
+        )
+        .await
+        .expect("windows command bench");
+        let parsed_cmd: BenchmarkReportJson = serde_json::from_str(&cmd_json).unwrap();
+        assert_eq!(parsed_cmd.summaries[0].summary.failed_ops, 0);
+        assert_eq!(
+            win_provider.seen_exec_argv.lock().unwrap().as_slice(),
+            &[vec![
+                "cmd.exe".to_string(),
+                "/c".to_string(),
+                "echo ok".to_string()
+            ]]
+        );
+
+        run_bench_with_providers(
+            &BenchCommandArgs {
+                providers: Some(vec!["namespace_windows".into()]),
+                iterations: 1,
+                mode: CliWorkloadMode::Worker,
+                image: "windows-small".into(),
+                ledger: None,
+                format: TableOutputFormat::Json,
+                output: None,
+            },
+            &catalog,
+            Arc::clone(&ledger),
+            providers,
+        )
+        .await
+        .expect("windows worker bench");
+        assert_eq!(
+            win_provider
+                .seen_worker_entrypoints
+                .lock()
+                .unwrap()
+                .as_slice(),
+            &[vec![
+                "powershell.exe".to_string(),
+                "-NoProfile".to_string(),
+                "-NonInteractive".to_string(),
+                "-Command".to_string(),
+                "Start-Sleep -Seconds 30".to_string()
+            ]]
+        );
     }
 }
