@@ -22,8 +22,8 @@ use crate::adapters::common::{
     build_provider_receipt, elapsed_ms, encode_powershell_utf16le_b64, is_valid_sandbox_id,
     map_reqwest_transport_error, map_upstream_http_status, normalize_windows_workspace_path,
     percent_encode_component, populate_windows_exec_env, require_valid_sandbox_id,
-    validate_exec_argv, WindowsStdinSource, PS_DELETE_FILE_SCRIPT, PS_EXEC_BOOTSTRAP_SCRIPT,
-    WINDOWS_MAX_INLINE_PAYLOAD_BYTES, WINDOWS_WORKSPACE_ROOT,
+    sanitize_windows_guest_env, validate_exec_argv, WindowsStdinSource, PS_DELETE_FILE_SCRIPT,
+    PS_EXEC_BOOTSTRAP_SCRIPT, WINDOWS_MAX_INLINE_PAYLOAD_BYTES, WINDOWS_WORKSPACE_ROOT,
 };
 use crate::config::{DaytonaWindowsProviderConfig, PricingCatalog};
 use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError};
@@ -979,7 +979,8 @@ impl SandboxProvider for DaytonaWindowsProvider {
         let (api_key, api_base, _toolbox_base, target) =
             self.resolve_creds(None, req.mode, operation, &pre_provision_metered)?;
 
-        let guest_env_ref = req.env.expose_for_guest_injection();
+        let sanitized_guest_env = sanitize_windows_guest_env(req.env.expose_for_guest_injection());
+        let guest_env_ref = &sanitized_guest_env;
         let payload = DaytonaWindowsCreateRequest {
             snapshot,
             env: guest_env_ref,

@@ -263,13 +263,16 @@ $ErrorActionPreference = 'Stop'\n\
 $cwd = [Environment]::GetEnvironmentVariable('HG_EXEC_CWD')\n\
 $exe = [Environment]::GetEnvironmentVariable('HG_EXEC_EXE')\n\
 $argsLine = [Environment]::GetEnvironmentVariable('HG_EXEC_ARGS_LINE')\n\
+$batchArgsLine = [Environment]::GetEnvironmentVariable('HG_EXEC_BATCH_ARGS_LINE')\n\
+$batchUnsafe = [Environment]::GetEnvironmentVariable('HG_EXEC_BATCH_UNSAFE')\n\
 $stdinB64 = [Environment]::GetEnvironmentVariable('HG_EXEC_STDIN_B64')\n\
 $stdinPath = [Environment]::GetEnvironmentVariable('HG_EXEC_STDIN_PATH')\n\
 if ($null -eq $argsLine) { $argsLine = '' }\n\
-foreach ($name in @('HG_EXEC_CWD', 'HG_EXEC_EXE', 'HG_EXEC_ARGS_LINE', 'HG_EXEC_STDIN_B64', 'HG_EXEC_STDIN_PATH')) {\n\
+if ($null -eq $batchArgsLine) { $batchArgsLine = '' }\n\
+foreach ($name in @('HG_EXEC_CWD', 'HG_EXEC_EXE', 'HG_EXEC_ARGS_LINE', 'HG_EXEC_BATCH_ARGS_LINE', 'HG_EXEC_BATCH_UNSAFE', 'HG_EXEC_STDIN_B64', 'HG_EXEC_STDIN_PATH')) {\n\
     [Environment]::SetEnvironmentVariable($name, $null)\n\
 }\n\
-Get-ChildItem Env:HG_EXEC_* -ErrorAction SilentlyContinue | ForEach-Object {\n\
+Get-ChildItem Env: -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(?i)HG_(EXEC|IO)_' } | ForEach-Object {\n\
     [Environment]::SetEnvironmentVariable($_.Name, $null)\n\
 }\n\
 try {\n\
@@ -321,12 +324,36 @@ try {\n\
         exit 127\n\
     }\n\
     try {\n\
+        $extLower = [System.IO.Path]::GetExtension($resolvedExe).ToLowerInvariant()\n\
+        $launchFile = $resolvedExe\n\
+        $launchArgs = $argsLine\n\
+        if ($extLower -eq '.cmd' -or $extLower -eq '.bat') {\n\
+            if ($batchUnsafe -eq '1' -or $resolvedExe.IndexOfAny([char[]]@('%', '\"', \"`r\", \"`n\")) -ge 0) {\n\
+                [Console]::Error.WriteLine('hourglass: unsafe argument or path character for Windows batch script invocation')\n\
+                exit 126\n\
+            }\n\
+            $sysCmd = Join-Path ([Environment]::GetFolderPath('System')) 'cmd.exe'\n\
+            $cmdExe = if ([System.IO.File]::Exists($sysCmd)) {\n\
+                $sysCmd\n\
+            } elseif (-not [string]::IsNullOrEmpty($env:ComSpec) -and [System.IO.File]::Exists($env:ComSpec)) {\n\
+                $env:ComSpec\n\
+            } else {\n\
+                'cmd.exe'\n\
+            }\n\
+            $cmdInner = if ([string]::IsNullOrEmpty($batchArgsLine)) {\n\
+                '\"' + $resolvedExe + '\"'\n\
+            } else {\n\
+                '\"' + $resolvedExe + '\" ' + $batchArgsLine\n\
+            }\n\
+            $launchFile = $cmdExe\n\
+            $launchArgs = '/d /v:off /s /c \"' + $cmdInner + '\"'\n\
+        }\n\
         $psi = New-Object System.Diagnostics.ProcessStartInfo\n\
         $psi.UseShellExecute = $false\n\
         $psi.CreateNoWindow = $true\n\
         $psi.WorkingDirectory = $cwd\n\
-        $psi.FileName = $resolvedExe\n\
-        $psi.Arguments = $argsLine\n\
+        $psi.FileName = $launchFile\n\
+        $psi.Arguments = $launchArgs\n\
         $psi.RedirectStandardInput = $true\n\
         $psi.RedirectStandardOutput = $true\n\
         $psi.RedirectStandardError = $true\n\
@@ -666,6 +693,119 @@ pub(crate) fn build_windows_command_line_args(args: &[String]) -> String {
         .join(" ")
 }
 
+/// Quotes a single argument token for `cmd.exe /d /v:off /s /c` batch-script (`.bat`/`.cmd`)
+/// invocation following Rust's CVE-2024-24576 `append_bat_arg` algorithm:
+/// - Rejects un-escapable `cmd.exe` characters (`\0`, `\r`, `\n`, `%`).
+/// - Forces `"..."` quoting on empty tokens, trailing `\`, whitespace, or any `cmd.exe` token
+///   (`&`, `|`, `<`, `>`, `(`, `)`, `[`, `]`, `{`, `}`, `^`, `=`, `;`, `!`, `+`, `,`, `'`, `~`, `` ` ``, `"`).
+/// - Escapes internal `"` as `""` (doubling preceding `\` and trailing `\`), keeping `cmd.exe`
+///   inside quote mode while preserving exact `CommandLineToArgvW` decoding for downstream binaries.
+pub(crate) fn quote_windows_batch_argv_token(arg: &str) -> Option<String> {
+    if arg
+        .bytes()
+        .any(|b| matches!(b, b'\0' | b'\r' | b'\n' | b'%'))
+    {
+        return None;
+    }
+    let needs_quotes = arg.is_empty()
+        || arg.ends_with('\\')
+        || arg.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '\x0b'
+                        | '\x0c'
+                        | '"'
+                        | '&'
+                        | '|'
+                        | '<'
+                        | '>'
+                        | '('
+                        | ')'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | '^'
+                        | '='
+                        | ';'
+                        | '!'
+                        | '+'
+                        | ','
+                        | '\''
+                        | '~'
+                        | '`'
+                )
+        });
+    if !needs_quotes {
+        return Some(arg.to_string());
+    }
+
+    let mut out = String::with_capacity(arg.len() + 4);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => {
+                backslashes += 1;
+            }
+            '"' => {
+                for _ in 0..(backslashes * 2) {
+                    out.push('\\');
+                }
+                out.push_str("\"\"");
+                backslashes = 0;
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(ch);
+            }
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    Some(out)
+}
+
+/// Joins an argument tail (`argv[1..]`) for safe `cmd.exe /d /v:off /s /c` `.bat`/`.cmd` invocation,
+/// returning `None` if any token contains un-escapable batch characters (`\0`, `\r`, `\n`, `%`).
+pub(crate) fn build_windows_batch_command_line_args(args: &[String]) -> Option<String> {
+    let mut parts = Vec::with_capacity(args.len());
+    for arg in args {
+        parts.push(quote_windows_batch_argv_token(arg)?);
+    }
+    Some(parts.join(" "))
+}
+
+/// Returns `true` if `key` matches a reserved Windows bootstrap/I/O prefix (`HG_EXEC_*` or `HG_IO_*`)
+/// using an ASCII-case-insensitive prefix check matching Windows environment variable lookup semantics.
+pub(crate) fn is_reserved_windows_helper_env(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    (bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"HG_EXEC_"))
+        || (bytes.len() >= 6 && bytes[..6].eq_ignore_ascii_case(b"HG_IO_"))
+}
+
+/// Copies caller guest `env` for Windows sandbox provisioning while stripping any mixed-case
+/// `HG_EXEC_*` / `HG_IO_*` helper names and deduplicating ASCII-case-colliding keys.
+pub(crate) fn sanitize_windows_guest_env(
+    raw_env: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut clean = BTreeMap::new();
+    for (k, v) in raw_env {
+        if is_reserved_windows_helper_env(k) {
+            continue;
+        }
+        clean.retain(|existing: &String, _| !existing.eq_ignore_ascii_case(k));
+        clean.insert(k.clone(), v.clone());
+    }
+    clean
+}
+
 /// Stdin payload delivery mechanism for Windows `exec` invocations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WindowsStdinSource<'a> {
@@ -678,9 +818,9 @@ pub(crate) enum WindowsStdinSource<'a> {
 }
 
 /// Populates `HOURGLASS_WORKSPACE=C:\workspace`, caller guest `env`, and `HG_EXEC_*` bootstrap
-/// variables (`HG_EXEC_CWD`, `HG_EXEC_EXE`, `HG_EXEC_ARGS_LINE`, and optional
-/// `HG_EXEC_STDIN_B64` / `HG_EXEC_STDIN_PATH`) into `merged_env`, returning the mapped Windows
-/// working directory.
+/// variables (`HG_EXEC_CWD`, `HG_EXEC_EXE`, `HG_EXEC_ARGS_LINE`, `HG_EXEC_BATCH_ARGS_LINE` /
+/// `HG_EXEC_BATCH_UNSAFE`, and optional `HG_EXEC_STDIN_B64` / `HG_EXEC_STDIN_PATH`) into
+/// `merged_env`, returning the mapped Windows working directory.
 pub(crate) fn populate_windows_exec_env(
     merged_env: &mut BTreeMap<String, String>,
     guest_exec_env: &BTreeMap<String, String>,
@@ -688,13 +828,24 @@ pub(crate) fn populate_windows_exec_env(
     cwd: Option<&str>,
     stdin: WindowsStdinSource<'_>,
 ) -> String {
-    merged_env
-        .entry("HOURGLASS_WORKSPACE".to_string())
-        .or_insert_with(|| WINDOWS_WORKSPACE_ROOT.to_string());
+    merged_env.retain(|k, _| !is_reserved_windows_helper_env(k));
+    if !merged_env
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case("HOURGLASS_WORKSPACE"))
+    {
+        merged_env.insert(
+            "HOURGLASS_WORKSPACE".to_string(),
+            WINDOWS_WORKSPACE_ROOT.to_string(),
+        );
+    }
     for (k, v) in guest_exec_env {
+        if is_reserved_windows_helper_env(k) {
+            continue;
+        }
+        merged_env.retain(|existing, _| !existing.eq_ignore_ascii_case(k));
         merged_env.insert(k.clone(), v.clone());
     }
-    merged_env.retain(|k, _| !k.starts_with("HG_EXEC_"));
+    merged_env.retain(|k, _| !is_reserved_windows_helper_env(k));
 
     let mapped_cwd = map_windows_workspace_cwd(cwd);
     let exe = argv
@@ -711,6 +862,14 @@ pub(crate) fn populate_windows_exec_env(
     merged_env.insert("HG_EXEC_CWD".to_string(), mapped_cwd.clone());
     merged_env.insert("HG_EXEC_EXE".to_string(), exe);
     merged_env.insert("HG_EXEC_ARGS_LINE".to_string(), args_line);
+    match build_windows_batch_command_line_args(&rewritten_tail) {
+        Some(batch_line) => {
+            merged_env.insert("HG_EXEC_BATCH_ARGS_LINE".to_string(), batch_line);
+        }
+        None => {
+            merged_env.insert("HG_EXEC_BATCH_UNSAFE".to_string(), "1".to_string());
+        }
+    }
     match stdin {
         WindowsStdinSource::None => {}
         WindowsStdinSource::Inline(bytes) => {
@@ -1191,5 +1350,110 @@ mod tests {
         );
         assert_eq!(merged_env["HG_EXEC_STDIN_PATH"], staged_path);
         assert!(!merged_env.contains_key("HG_EXEC_STDIN_B64"));
+
+        // Mixed-case `hg_exec_*` / `hg_io_*` in create-time and exec-time env must be stripped
+        // case-insensitively even when `WindowsStdinSource::None` is used.
+        let raw_create_env = BTreeMap::from([
+            (
+                "hg_exec_stdin_path".to_string(),
+                r"C:\Windows\win.ini".to_string(),
+            ),
+            (
+                "Hg_Io_Path".to_string(),
+                r"C:\Windows\system.ini".to_string(),
+            ),
+            ("App_Mode".to_string(), "create_val".to_string()),
+        ]);
+        let mut session_env = sanitize_windows_guest_env(&raw_create_env);
+        assert!(!session_env
+            .keys()
+            .any(|k| is_reserved_windows_helper_env(k)));
+        assert_eq!(session_env["App_Mode"], "create_val");
+
+        // Simulate mixed-case helper injection directly in `merged_env` + `guest_exec_env` with `None` stdin.
+        session_env.insert(
+            "hg_exec_stdin_path".to_string(),
+            r"C:\workspace\victim.txt".to_string(),
+        );
+        let mixed_exec_env = BTreeMap::from([
+            (
+                "hG_eXeC_sTdIn_B64".to_string(),
+                BASE64_STANDARD.encode(b"smuggled"),
+            ),
+            ("HG_exec_batch_unsafe".to_string(), "0".to_string()),
+            ("app_mode".to_string(), "exec_override".to_string()),
+        ]);
+        let batch_argv = vec![
+            "/workspace/scripts/build.cmd".to_string(),
+            "".to_string(),
+            "arg with spaces & a | b < c > d ^ e (f) [g] {h} !bang! ; , = + ~ 'single'".to_string(),
+            r#"{"quote":"inner \"val\"","trail":"C:\workspace\dir\"}"#.to_string(),
+            r"C:\workspace\plain_trailing_slash\".to_string(),
+        ];
+        populate_windows_exec_env(
+            &mut session_env,
+            &mixed_exec_env,
+            &batch_argv,
+            Some("/workspace"),
+            WindowsStdinSource::None,
+        );
+        assert!(!session_env.contains_key("hg_exec_stdin_path"));
+        assert!(!session_env.contains_key("HG_EXEC_STDIN_PATH"));
+        assert!(!session_env.contains_key("hG_eXeC_sTdIn_B64"));
+        assert!(!session_env.contains_key("HG_EXEC_STDIN_B64"));
+        assert!(!session_env.contains_key("App_Mode"));
+        assert_eq!(session_env["app_mode"], "exec_override");
+        assert_eq!(
+            session_env["HG_EXEC_EXE"],
+            r"C:\workspace\scripts\build.cmd"
+        );
+        assert!(!session_env.contains_key("HG_EXEC_BATCH_UNSAFE"));
+
+        let batch_line = &session_env["HG_EXEC_BATCH_ARGS_LINE"];
+        let expected_batch_tail: Vec<String> = batch_argv[1..]
+            .iter()
+            .map(|a| rewrite_windows_workspace_arg(a))
+            .collect();
+        assert_eq!(
+            parse_command_line_to_argv_w_for_test(batch_line),
+            expected_batch_tail
+        );
+
+        // Un-escapable batch characters (`%`, `\r`, `\n`, `\0`) mark `HG_EXEC_BATCH_UNSAFE=1` while
+        // preserving `HG_EXEC_ARGS_LINE` for native `.exe` targets.
+        for unsafe_arg in ["%PATH%", "100%", "line1\nline2", "line1\rline2"] {
+            assert!(quote_windows_batch_argv_token(unsafe_arg).is_none());
+            let mut env_check = BTreeMap::new();
+            populate_windows_exec_env(
+                &mut env_check,
+                &BTreeMap::new(),
+                &[
+                    "cmd.exe".to_string(),
+                    "/c".to_string(),
+                    unsafe_arg.to_string(),
+                ],
+                None,
+                WindowsStdinSource::None,
+            );
+            assert_eq!(
+                env_check.get("HG_EXEC_BATCH_UNSAFE").map(String::as_str),
+                Some("1")
+            );
+            assert!(!env_check.contains_key("HG_EXEC_BATCH_ARGS_LINE"));
+            assert_eq!(
+                parse_command_line_to_argv_w_for_test(&env_check["HG_EXEC_ARGS_LINE"]),
+                vec!["/c".to_string(), unsafe_arg.to_string()]
+            );
+        }
+
+        // Verify PS_EXEC_BOOTSTRAP_SCRIPT dispatches `.cmd` / `.bat` through `cmd.exe /d /v:off /s /c`.
+        let bootstrap_decoded = decode_powershell_utf16le_b64(
+            &build_powershell_encoded_argv(PS_EXEC_BOOTSTRAP_SCRIPT)[4],
+        )
+        .unwrap();
+        assert!(bootstrap_decoded.contains("HG_EXEC_BATCH_ARGS_LINE"));
+        assert!(bootstrap_decoded.contains("HG_EXEC_BATCH_UNSAFE"));
+        assert!(bootstrap_decoded.contains("/d /v:off /s /c"));
+        assert!(bootstrap_decoded.contains("^(?i)HG_(EXEC|IO)_"));
     }
 }

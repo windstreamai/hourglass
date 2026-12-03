@@ -26,9 +26,10 @@ use uuid::Uuid;
 use crate::adapters::common::{
     build_powershell_encoded_argv, build_provider_receipt, elapsed_ms, is_valid_sandbox_id,
     map_reqwest_transport_error, map_upstream_http_status, normalize_windows_workspace_path,
-    populate_windows_exec_env, require_valid_sandbox_id, validate_exec_argv, WindowsStdinSource,
-    PS_DELETE_FILE_SCRIPT, PS_EXEC_BOOTSTRAP_SCRIPT, PS_READ_FILE_SCRIPT, PS_WRITE_FILE_SCRIPT,
-    WINDOWS_MAX_INLINE_PAYLOAD_BYTES, WINDOWS_WORKSPACE_ROOT,
+    populate_windows_exec_env, require_valid_sandbox_id, sanitize_windows_guest_env,
+    validate_exec_argv, WindowsStdinSource, PS_DELETE_FILE_SCRIPT, PS_EXEC_BOOTSTRAP_SCRIPT,
+    PS_READ_FILE_SCRIPT, PS_WRITE_FILE_SCRIPT, WINDOWS_MAX_INLINE_PAYLOAD_BYTES,
+    WINDOWS_WORKSPACE_ROOT,
 };
 use crate::config::{NamespaceWindowsProviderConfig, PricingCatalog};
 use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError};
@@ -1099,7 +1100,8 @@ impl SandboxProvider for NamespaceWindowsProvider {
             + chrono::Duration::seconds(i64::try_from(req.ttl_secs.max(60)).unwrap_or(3600)))
         .to_rfc3339();
 
-        let guest_env_ref = req.env.expose_for_guest_injection();
+        let sanitized_guest_env = sanitize_windows_guest_env(req.env.expose_for_guest_injection());
+        let guest_env_ref = &sanitized_guest_env;
         let image_ref = Some(req.image.trim()).filter(|s| !s.is_empty());
         let applications = if !req.entrypoint.is_empty() && !req.entrypoint[0].trim().is_empty() {
             let app_name = match req.mode {
