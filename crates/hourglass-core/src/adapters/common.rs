@@ -227,36 +227,110 @@ if ([string]::IsNullOrEmpty($p) -or -not [System.IO.File]::Exists($p)) { exit 44
 [Console]::Write([Convert]::ToBase64String([System.IO.File]::ReadAllBytes($p)))\n\
 exit 0";
 
-/// Constant zero-interpolation PowerShell bootstrap executing `HG_EXEC_ARG_0..N` in `HG_EXEC_CWD`
-/// after removing all `HG_EXEC_*` helper environment variables from the process environment block.
+/// Constant zero-interpolation PowerShell bootstrap executing `HG_EXEC_EXE` + `HG_EXEC_ARGS_LINE`
+/// in `HG_EXEC_CWD` via `.NET [System.Diagnostics.Process]` after removing all `HG_EXEC_*`
+/// helper environment variables from the process environment block.
 pub(crate) const PS_EXEC_BOOTSTRAP_SCRIPT: &str = "\
 $ErrorActionPreference = 'Stop'\n\
 [void][System.IO.Directory]::CreateDirectory('C:\\workspace')\n\
 $cwd = [Environment]::GetEnvironmentVariable('HG_EXEC_CWD')\n\
-$argc = [int][Environment]::GetEnvironmentVariable('HG_EXEC_ARGC')\n\
-$exe = [Environment]::GetEnvironmentVariable('HG_EXEC_ARG_0')\n\
-$argCount = [Math]::Max(0, $argc - 1)\n\
-$argList = New-Object string[] $argCount\n\
-for ($i = 1; $i -lt $argc; $i++) {\n\
-    $val = [Environment]::GetEnvironmentVariable(\"HG_EXEC_ARG_$i\")\n\
-    if ($null -eq $val) { $val = '' }\n\
-    $argList[$i - 1] = $val\n\
-}\n\
-[Environment]::SetEnvironmentVariable('HG_EXEC_CWD', $null)\n\
-[Environment]::SetEnvironmentVariable('HG_EXEC_ARGC', $null)\n\
-for ($i = 0; $i -lt $argc; $i++) {\n\
-    [Environment]::SetEnvironmentVariable(\"HG_EXEC_ARG_$i\", $null)\n\
+$exe = [Environment]::GetEnvironmentVariable('HG_EXEC_EXE')\n\
+$argsLine = [Environment]::GetEnvironmentVariable('HG_EXEC_ARGS_LINE')\n\
+$stdinB64 = [Environment]::GetEnvironmentVariable('HG_EXEC_STDIN_B64')\n\
+if ($null -eq $argsLine) { $argsLine = '' }\n\
+foreach ($name in @('HG_EXEC_CWD', 'HG_EXEC_EXE', 'HG_EXEC_ARGS_LINE', 'HG_EXEC_STDIN_B64')) {\n\
+    [Environment]::SetEnvironmentVariable($name, $null)\n\
 }\n\
 Get-ChildItem Env:HG_EXEC_* -ErrorAction SilentlyContinue | ForEach-Object {\n\
     [Environment]::SetEnvironmentVariable($_.Name, $null)\n\
 }\n\
-if (-not [string]::IsNullOrEmpty($cwd)) {\n\
-    Set-Location -LiteralPath $cwd\n\
+if ([string]::IsNullOrEmpty($exe)) {\n\
+    [Console]::Error.WriteLine('hourglass: executable name is empty')\n\
+    exit 127\n\
 }\n\
-$global:LASTEXITCODE = $null\n\
-$ErrorActionPreference = 'Continue'\n\
-& $exe @argList\n\
-if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE } else { exit 0 }";
+if ([string]::IsNullOrEmpty($cwd) -or -not [System.IO.Directory]::Exists($cwd)) {\n\
+    [Console]::Error.WriteLine(\"hourglass: working directory does not exist: $cwd\")\n\
+    exit 125\n\
+}\n\
+[System.IO.Directory]::SetCurrentDirectory($cwd)\n\
+$resolvedExe = $null\n\
+if ([System.IO.Path]::IsPathRooted($exe) -or $exe.Contains('\\') -or $exe.Contains('/')) {\n\
+    try {\n\
+        $candidateBase = if ([System.IO.Path]::IsPathRooted($exe)) {\n\
+            [System.IO.Path]::GetFullPath($exe)\n\
+        } else {\n\
+            [System.IO.Path]::GetFullPath((Join-Path $cwd $exe))\n\
+        }\n\
+        if ([System.IO.File]::Exists($candidateBase)) {\n\
+            $resolvedExe = $candidateBase\n\
+        } else {\n\
+            $pathExtRaw = if ([string]::IsNullOrEmpty($env:PATHEXT)) { '.COM;.EXE;.BAT;.CMD' } else { $env:PATHEXT }\n\
+            foreach ($ext in ($pathExtRaw -split ';')) {\n\
+                $trimmedExt = $ext.Trim()\n\
+                if (-not [string]::IsNullOrEmpty($trimmedExt)) {\n\
+                    if (-not $trimmedExt.StartsWith('.')) { $trimmedExt = '.' + $trimmedExt }\n\
+                    $withExt = $candidateBase + $trimmedExt\n\
+                    if ([System.IO.File]::Exists($withExt)) {\n\
+                        $resolvedExe = $withExt\n\
+                        break\n\
+                    }\n\
+                }\n\
+            }\n\
+        }\n\
+    } catch {\n\
+        $resolvedExe = $null\n\
+    }\n\
+} elseif ($exe.IndexOfAny([System.IO.Path]::GetInvalidFileNameChars()) -lt 0) {\n\
+    $escapedExe = [System.Management.Automation.WildcardPattern]::Escape($exe)\n\
+    $cmd = Get-Command -Name $escapedExe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1\n\
+    if ($null -ne $cmd -and -not [string]::IsNullOrEmpty($cmd.Source) -and [System.IO.File]::Exists($cmd.Source)) {\n\
+        $resolvedExe = $cmd.Source\n\
+    }\n\
+}\n\
+if ([string]::IsNullOrEmpty($resolvedExe)) {\n\
+    [Console]::Error.WriteLine(\"hourglass: executable not found: $exe\")\n\
+    exit 127\n\
+}\n\
+try {\n\
+    $psi = New-Object System.Diagnostics.ProcessStartInfo\n\
+    $psi.UseShellExecute = $false\n\
+    $psi.CreateNoWindow = $true\n\
+    $psi.WorkingDirectory = $cwd\n\
+    $psi.FileName = $resolvedExe\n\
+    $psi.Arguments = $argsLine\n\
+    $psi.RedirectStandardInput = $true\n\
+    $psi.RedirectStandardOutput = $true\n\
+    $psi.RedirectStandardError = $true\n\
+    $proc = [System.Diagnostics.Process]::Start($psi)\n\
+    if ($null -eq $proc) {\n\
+        [Console]::Error.WriteLine(\"hourglass: failed to start process: $resolvedExe\")\n\
+        exit 126\n\
+    }\n\
+    $stdoutStream = [Console]::OpenStandardOutput()\n\
+    $stderrStream = [Console]::OpenStandardError()\n\
+    $outTask = $proc.StandardOutput.BaseStream.CopyToAsync($stdoutStream)\n\
+    $errTask = $proc.StandardError.BaseStream.CopyToAsync($stderrStream)\n\
+    if (-not [string]::IsNullOrEmpty($stdinB64)) {\n\
+        $inBytes = [Convert]::FromBase64String($stdinB64)\n\
+        try {\n\
+            $proc.StandardInput.BaseStream.Write($inBytes, 0, $inBytes.Length)\n\
+            $proc.StandardInput.BaseStream.Flush()\n\
+        } catch [System.IO.IOException] {\n\
+        }\n\
+    }\n\
+    try {\n\
+        $proc.StandardInput.Close()\n\
+    } catch [System.IO.IOException] {\n\
+    }\n\
+    $proc.WaitForExit()\n\
+    [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($outTask, $errTask))\n\
+    $stdoutStream.Flush()\n\
+    $stderrStream.Flush()\n\
+    exit $proc.ExitCode\n\
+} catch {\n\
+    [Console]::Error.WriteLine($_.Exception.Message)\n\
+    exit 126\n\
+}";
 
 /// Encodes a PowerShell script as UTF-16LE base64 for `powershell.exe -EncodedCommand`.
 pub(crate) fn encode_powershell_utf16le_b64(script: &str) -> String {
@@ -287,6 +361,69 @@ pub(crate) fn decode_powershell_utf16le_b64(encoded: &str) -> Option<String> {
     }
     let units: Vec<u16> = pairs.iter().copied().map(u16::from_le_bytes).collect();
     String::from_utf16(&units).ok()
+}
+
+/// Reference Win32 `CommandLineToArgvW` / MSVCRT argument-tail parser for roundtrip verification.
+#[cfg(test)]
+pub(crate) fn parse_command_line_to_argv_w_for_test(cmd_line: &str) -> Vec<String> {
+    let mut chars = cmd_line.chars().peekable();
+    let mut args = Vec::new();
+
+    loop {
+        while matches!(chars.peek(), Some(' ' | '\t')) {
+            chars.next();
+        }
+        if chars.peek().is_none() {
+            break;
+        }
+
+        let mut current = String::new();
+        let mut in_quotes = false;
+
+        loop {
+            let mut num_slashes = 0usize;
+            while chars.peek() == Some(&'\\') {
+                chars.next();
+                num_slashes += 1;
+            }
+
+            if chars.peek() == Some(&'"') {
+                chars.next();
+                for _ in 0..(num_slashes / 2) {
+                    current.push('\\');
+                }
+                if num_slashes.is_multiple_of(2) {
+                    if in_quotes && chars.peek() == Some(&'"') {
+                        chars.next();
+                        current.push('"');
+                    } else {
+                        in_quotes = !in_quotes;
+                    }
+                } else {
+                    current.push('"');
+                }
+            } else {
+                for _ in 0..num_slashes {
+                    current.push('\\');
+                }
+                match chars.peek().copied() {
+                    None => break,
+                    Some(' ' | '\t') if !in_quotes => {
+                        chars.next();
+                        break;
+                    }
+                    Some(ch) => {
+                        chars.next();
+                        current.push(ch);
+                    }
+                }
+            }
+        }
+
+        args.push(current);
+    }
+
+    args
 }
 
 /// Validates and maps a caller `/workspace/<rel>` file path to `(canonical_posix_path, C:\workspace\<rel>)`.
@@ -430,14 +567,69 @@ pub(crate) fn rewrite_windows_workspace_arg(arg: &str) -> String {
     out
 }
 
+/// Quotes a single Windows command-line argument token per the Win32 `CommandLineToArgvW` /
+/// MSVCRT specification so embedded quotes, empty strings, whitespace, and backslashes round-trip
+/// losslessly across `CreateProcessW`.
+pub(crate) fn quote_windows_argv_token(arg: &str) -> String {
+    if arg.is_empty() {
+        return "\"\"".to_string();
+    }
+    if !arg
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '\x0b' | '\x0c' | '"'))
+    {
+        return arg.to_string();
+    }
+
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => {
+                backslashes += 1;
+            }
+            '"' => {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(ch);
+            }
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+/// Joins an argument tail (`argv[1..]`) into a single Win32 `CommandLineToArgvW`-compatible
+/// argument string for `ProcessStartInfo.Arguments`.
+pub(crate) fn build_windows_command_line_args(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| quote_windows_argv_token(arg))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Populates `HOURGLASS_WORKSPACE=C:\workspace`, caller guest `env`, and `HG_EXEC_*` bootstrap
-/// variables (`HG_EXEC_CWD`, `HG_EXEC_ARGC`, `HG_EXEC_ARG_0..N`) into `merged_env`, returning
-/// the mapped Windows working directory.
+/// variables (`HG_EXEC_CWD`, `HG_EXEC_EXE`, `HG_EXEC_ARGS_LINE`, and optional `HG_EXEC_STDIN_B64`)
+/// into `merged_env`, returning the mapped Windows working directory.
 pub(crate) fn populate_windows_exec_env(
     merged_env: &mut BTreeMap<String, String>,
     guest_exec_env: &BTreeMap<String, String>,
     argv: &[String],
     cwd: Option<&str>,
+    stdin: Option<&[u8]>,
 ) -> String {
     merged_env
         .entry("HOURGLASS_WORKSPACE".to_string())
@@ -448,12 +640,24 @@ pub(crate) fn populate_windows_exec_env(
     merged_env.retain(|k, _| !k.starts_with("HG_EXEC_"));
 
     let mapped_cwd = map_windows_workspace_cwd(cwd);
+    let exe = argv
+        .first()
+        .map(|s| rewrite_windows_workspace_arg(s))
+        .unwrap_or_default();
+    let rewritten_tail: Vec<String> = argv
+        .iter()
+        .skip(1)
+        .map(|raw_arg| rewrite_windows_workspace_arg(raw_arg))
+        .collect();
+    let args_line = build_windows_command_line_args(&rewritten_tail);
+
     merged_env.insert("HG_EXEC_CWD".to_string(), mapped_cwd.clone());
-    merged_env.insert("HG_EXEC_ARGC".to_string(), argv.len().to_string());
-    for (idx, raw_arg) in argv.iter().enumerate() {
+    merged_env.insert("HG_EXEC_EXE".to_string(), exe);
+    merged_env.insert("HG_EXEC_ARGS_LINE".to_string(), args_line);
+    if let Some(bytes) = stdin {
         merged_env.insert(
-            format!("HG_EXEC_ARG_{idx}"),
-            rewrite_windows_workspace_arg(raw_arg),
+            "HG_EXEC_STDIN_B64".to_string(),
+            BASE64_STANDARD.encode(bytes),
         );
     }
     mapped_cwd
@@ -797,5 +1001,94 @@ mod tests {
         assert_eq!(argv[3], "-EncodedCommand");
         let decoded = decode_powershell_utf16le_b64(&argv[4]).expect("decode UTF-16LE PowerShell");
         assert_eq!(decoded, PS_EXEC_BOOTSTRAP_SCRIPT);
+        assert!(decoded.contains("System.Diagnostics.ProcessStartInfo"));
+        assert!(decoded.contains("CopyToAsync"));
+        assert!(decoded.contains("exit 127"));
+        assert!(decoded.contains("exit 126"));
+        assert!(decoded.contains("exit 125"));
+        assert!(!decoded.contains("& $exe"));
+    }
+
+    #[test]
+    fn windows_command_line_to_argv_w_quoting_roundtrips_edge_cases_and_populates_exec_env() {
+        assert_eq!(quote_windows_argv_token(""), "\"\"");
+        assert_eq!(quote_windows_argv_token("plain-flag"), "plain-flag");
+        assert_eq!(
+            quote_windows_argv_token(r"C:\workspace\dir\"),
+            r"C:\workspace\dir\"
+        );
+        assert_eq!(
+            quote_windows_argv_token(r"C:\workspace\my dir\"),
+            r#""C:\workspace\my dir\\""#
+        );
+
+        let corpus: Vec<Vec<String>> = vec![
+            vec![],
+            vec!["".to_string()],
+            vec!["".to_string(), "".to_string(), "non-empty".to_string()],
+            vec![
+                "--json".to_string(),
+                r#"{"key":"value","nested":"a\"b","empty":""}"#.to_string(),
+                "".to_string(),
+                "with spaces and\ttabs".to_string(),
+                "line1\nline2\r\nline3\x0b\x0c".to_string(),
+                r"C:\workspace\dir\".to_string(),
+                r"C:\workspace\dir with space\".to_string(),
+                r#"\\\"#.to_string(),
+                r#"\"leading_and_trailing\""#.to_string(),
+                r#""""#.to_string(),
+                r#"a\\b\\\"c\\\\"#.to_string(),
+            ],
+        ];
+
+        for args in corpus {
+            let encoded = build_windows_command_line_args(&args);
+            let decoded = parse_command_line_to_argv_w_for_test(&encoded);
+            assert_eq!(decoded, args, "failed roundtrip for encoded={encoded}");
+        }
+
+        let mut merged_env = BTreeMap::from([
+            ("HG_EXEC_STALE".to_string(), "must_be_removed".to_string()),
+            ("EXISTING_KEY".to_string(), "keep".to_string()),
+        ]);
+        let guest_exec_env = BTreeMap::from([
+            ("HG_EXEC_SMUGGLED".to_string(), "blocked".to_string()),
+            ("CALLER_VAR".to_string(), "ok".to_string()),
+        ]);
+        let raw_argv = vec![
+            "/workspace/bin/runner.exe".to_string(),
+            "".to_string(),
+            r#"{"msg":"hello \"world\"","path":"/workspace/in/data.json"}"#.to_string(),
+            r"C:\workspace\trailing space\".to_string(),
+        ];
+        let stdin_payload = b"binary\x00stdin\xffpayload";
+        let mapped_cwd = populate_windows_exec_env(
+            &mut merged_env,
+            &guest_exec_env,
+            &raw_argv,
+            Some("/workspace/sub"),
+            Some(stdin_payload),
+        );
+        assert_eq!(mapped_cwd, r"C:\workspace\sub");
+        assert_eq!(merged_env["HOURGLASS_WORKSPACE"], r"C:\workspace");
+        assert_eq!(merged_env["HG_EXEC_CWD"], r"C:\workspace\sub");
+        assert_eq!(merged_env["HG_EXEC_EXE"], r"C:\workspace\bin\runner.exe");
+        assert_eq!(
+            merged_env["HG_EXEC_STDIN_B64"],
+            BASE64_STANDARD.encode(stdin_payload)
+        );
+        assert!(!merged_env.contains_key("HG_EXEC_STALE"));
+        assert!(!merged_env.contains_key("HG_EXEC_SMUGGLED"));
+        assert!(!merged_env.contains_key("HG_EXEC_ARGC"));
+
+        let parsed_tail = parse_command_line_to_argv_w_for_test(&merged_env["HG_EXEC_ARGS_LINE"]);
+        assert_eq!(
+            parsed_tail,
+            vec![
+                "".to_string(),
+                r#"{"msg":"hello \"world\"","path":"C:\workspace\in\data.json"}"#.to_string(),
+                r"C:\workspace\trailing space\".to_string(),
+            ]
+        );
     }
 }

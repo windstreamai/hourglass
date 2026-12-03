@@ -41,6 +41,41 @@ const DEFAULT_WINDOWS_SNAPSHOT: &str = "windows-small";
 const MIN_WINDOWS_VCPU: f64 = 1.0;
 const MIN_WINDOWS_MEMORY_MB: u64 = 4_096;
 
+const WINDOWS_SNAPSHOT_TIERS: [(&str, ResourceSpec); 4] = [
+    (
+        "windows-small",
+        ResourceSpec {
+            vcpu: 1.0,
+            memory_mb: 4_096,
+            disk_mb: Some(30_720),
+        },
+    ),
+    (
+        "windows-medium",
+        ResourceSpec {
+            vcpu: 2.0,
+            memory_mb: 8_192,
+            disk_mb: Some(61_440),
+        },
+    ),
+    (
+        "windows-large",
+        ResourceSpec {
+            vcpu: 4.0,
+            memory_mb: 16_384,
+            disk_mb: Some(122_880),
+        },
+    ),
+    (
+        "windows-xlarge",
+        ResourceSpec {
+            vcpu: 8.0,
+            memory_mb: 32_768,
+            disk_mb: Some(245_760),
+        },
+    ),
+];
+
 const DEFAULT_PROVISION_POLL_ATTEMPTS: usize = 120;
 const DEFAULT_PROVISION_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const DEFAULT_TEARDOWN_POLL_ATTEMPTS: usize = 50;
@@ -50,9 +85,18 @@ const DEFAULT_TEARDOWN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 struct DaytonaWindowsSession {
     mode: WorkloadMode,
     toolbox_base_url: Option<String>,
-    resources: ResourceSpec,
+    observed_resources: Option<ResourceSpec>,
     guest_env: BTreeMap<String, String>,
     created_at: Instant,
+    last_billed_at: Instant,
+}
+
+impl DaytonaWindowsSession {
+    fn metered_resources(&self) -> ResourceSpec {
+        self.observed_resources
+            .clone()
+            .unwrap_or_else(default_daytona_windows_resources)
+    }
 }
 
 /// Daytona Windows [`SandboxProvider`] implementation (`Windows`, `MicroVm`, `Uptime`).
@@ -157,22 +201,119 @@ impl DaytonaWindowsProvider {
             .len()
     }
 
-    fn resolve_snapshot<'a>(&'a self, raw_image: &'a str) -> &'a str {
-        let trimmed = raw_image.trim();
-        let stripped = trimmed
-            .strip_prefix("daytona://")
-            .map(str::trim)
-            .unwrap_or(trimmed);
-        if stripped.is_empty() || stripped == "alpine:3.20" {
-            self.config
-                .default_snapshot
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(DEFAULT_WINDOWS_SNAPSHOT)
+    fn select_and_validate_snapshot<'a>(
+        &'a self,
+        req: &'a CreateSandboxRequest,
+        operation: SandboxOperation,
+    ) -> Result<(&'a str, Option<ResourceSpec>), HourglassError> {
+        let baseline = default_daytona_windows_resources();
+        let valid_spec = |s: &ResourceSpec| s.vcpu.is_finite() && s.vcpu > 0.0 && s.memory_mb > 0;
+        if !valid_spec(&req.resources)
+            || req
+                .capabilities
+                .min_resources
+                .as_ref()
+                .is_some_and(|m| !valid_spec(m))
+        {
+            let err = HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::CapabilityUnsatisfied,
+                DiagnosticStep::CapabilityGate,
+            );
+            return Err(self.attach_failure_receipt(err, None, req.mode, operation, &baseline));
+        }
+
+        let stripped = strip_daytona_scheme(&req.image);
+        let configured = self
+            .config
+            .default_snapshot
+            .as_deref()
+            .map(strip_daytona_scheme)
+            .filter(|s| !s.is_empty());
+
+        if (stripped.is_empty() || stripped == "alpine:3.20") && configured.is_none() {
+            for (tier_name, tier_spec) in &WINDOWS_SNAPSHOT_TIERS {
+                let fits_req = req.resources.fits_within(tier_spec);
+                let fits_min = req
+                    .capabilities
+                    .min_resources
+                    .as_ref()
+                    .is_none_or(|m| m.fits_within(tier_spec));
+                if fits_req && fits_min {
+                    return Ok((tier_name, Some(tier_spec.clone())));
+                }
+            }
+            let err = HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::CapabilityUnsatisfied,
+                DiagnosticStep::CapabilityGate,
+            );
+            return Err(self.attach_failure_receipt(err, None, req.mode, operation, &baseline));
+        }
+
+        let explicit = if stripped.is_empty() || stripped == "alpine:3.20" {
+            configured.unwrap_or(DEFAULT_WINDOWS_SNAPSHOT)
         } else {
             stripped
+        };
+
+        if let Some(tier_spec) = known_windows_snapshot_resources(explicit) {
+            let fits_req = req.resources.fits_within(&tier_spec);
+            let fits_min = req
+                .capabilities
+                .min_resources
+                .as_ref()
+                .is_none_or(|m| m.fits_within(&tier_spec));
+            if !fits_req || !fits_min {
+                let err = HourglassError::provider(
+                    PROVIDER_ID,
+                    FailureCode::CapabilityUnsatisfied,
+                    DiagnosticStep::CapabilityGate,
+                );
+                return Err(self.attach_failure_receipt(err, None, req.mode, operation, &tier_spec));
+            }
+            Ok((explicit, Some(tier_spec)))
+        } else {
+            Ok((explicit, None))
         }
+    }
+
+    fn take_incremental_uptime_ms(&self, sandbox_id: &str) -> Option<u64> {
+        let now = Instant::now();
+        let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+        let session = guard.get_mut(sandbox_id)?;
+        let delta = u64::try_from(
+            now.saturating_duration_since(session.last_billed_at)
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX);
+        if now > session.last_billed_at {
+            session.last_billed_at = now;
+        }
+        Some(delta)
+    }
+
+    fn require_command_mode(
+        &self,
+        sandbox_id: &str,
+        session_mode: WorkloadMode,
+        operation: SandboxOperation,
+        resources_spec: &ResourceSpec,
+    ) -> Result<(), HourglassError> {
+        if session_mode == WorkloadMode::Command {
+            return Ok(());
+        }
+        let err = HourglassError::config(ConfigErrorKind::UnsupportedWorkloadMode {
+            provider_id: PROVIDER_ID.to_string(),
+            mode: WorkloadMode::Command,
+        });
+        Err(self.attach_failure_receipt(
+            err,
+            Some(sandbox_id.to_string()),
+            session_mode,
+            operation,
+            resources_spec,
+        ))
     }
 
     fn resolve_creds(
@@ -327,13 +468,23 @@ impl DaytonaWindowsProvider {
             .as_deref()
             .map(|u| u.trim().trim_end_matches('/').to_string())
             .filter(|u| !u.is_empty());
-
+        let observed_resources = resolve_observed_daytona_resources(
+            parsed.cpu,
+            parsed.memory_mb,
+            parsed.memory,
+            parsed.disk_mb,
+            parsed.disk,
+            parsed.snapshot.as_deref(),
+            None,
+        );
+        let now = Instant::now();
         let recovered = DaytonaWindowsSession {
             mode: fallback_mode,
             toolbox_base_url,
-            resources: fallback_resources,
+            observed_resources,
             guest_env: BTreeMap::new(),
-            created_at: Instant::now(),
+            created_at: now,
+            last_billed_at: now,
         };
 
         let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
@@ -415,8 +566,20 @@ struct DaytonaCreateResponse {
     id: String,
     #[serde(default)]
     state: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "toolbox_proxy_url")]
     toolbox_proxy_url: Option<String>,
+    #[serde(default, alias = "vcpu")]
+    cpu: Option<f64>,
+    #[serde(default, alias = "memoryGiB", alias = "memory_gib")]
+    memory: Option<f64>,
+    #[serde(default, alias = "memory_mb")]
+    memory_mb: Option<u64>,
+    #[serde(default, alias = "diskGiB", alias = "disk_gib")]
+    disk: Option<f64>,
+    #[serde(default, alias = "disk_mb")]
+    disk_mb: Option<u64>,
+    #[serde(default, alias = "snapshotName", alias = "snapshot_name")]
+    snapshot: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -449,18 +612,81 @@ struct DaytonaGetResponse {
     state: Option<String>,
     #[serde(default, alias = "toolbox_proxy_url")]
     toolbox_proxy_url: Option<String>,
+    #[serde(default, alias = "vcpu")]
+    cpu: Option<f64>,
+    #[serde(default, alias = "memoryGiB", alias = "memory_gib")]
+    memory: Option<f64>,
+    #[serde(default, alias = "memory_mb")]
+    memory_mb: Option<u64>,
+    #[serde(default, alias = "diskGiB", alias = "disk_gib")]
+    disk: Option<f64>,
+    #[serde(default, alias = "disk_mb")]
+    disk_mb: Option<u64>,
+    #[serde(default, alias = "snapshotName", alias = "snapshot_name")]
+    snapshot: Option<String>,
 }
 
 fn default_daytona_windows_resources() -> ResourceSpec {
     ResourceSpec::new(MIN_WINDOWS_VCPU, MIN_WINDOWS_MEMORY_MB)
 }
 
-fn provisioned_daytona_windows_resources(requested: &ResourceSpec) -> ResourceSpec {
-    ResourceSpec {
-        vcpu: requested.vcpu.max(MIN_WINDOWS_VCPU),
-        memory_mb: requested.memory_mb.max(MIN_WINDOWS_MEMORY_MB),
-        disk_mb: requested.disk_mb,
+fn strip_daytona_scheme(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix("daytona://")
+        .map(str::trim)
+        .unwrap_or(trimmed)
+}
+
+fn known_windows_snapshot_resources(snapshot: &str) -> Option<ResourceSpec> {
+    let clean = strip_daytona_scheme(snapshot);
+    WINDOWS_SNAPSHOT_TIERS
+        .iter()
+        .find(|(name, _)| clean.eq_ignore_ascii_case(name))
+        .map(|(_, spec)| spec.clone())
+}
+
+fn resolve_observed_daytona_resources(
+    cpu: Option<f64>,
+    memory_mb: Option<u64>,
+    memory_gib: Option<f64>,
+    disk_mb: Option<u64>,
+    disk_gib: Option<f64>,
+    upstream_snapshot: Option<&str>,
+    fallback_snapshot: Option<&str>,
+) -> Option<ResourceSpec> {
+    let parsed_cpu = cpu.filter(|&c| c.is_finite() && c > 0.0);
+    let parsed_mem_mb = memory_mb.filter(|&m| m > 0).or_else(|| {
+        memory_gib
+            .filter(|&g| g.is_finite() && g > 0.0)
+            .map(|g| (g * 1024.0).round() as u64)
+            .filter(|&m| m > 0)
+    });
+    let parsed_disk_mb = disk_mb.filter(|&d| d > 0).or_else(|| {
+        disk_gib
+            .filter(|&g| g.is_finite() && g > 0.0)
+            .map(|g| (g * 1024.0).round() as u64)
+            .filter(|&d| d > 0)
+    });
+
+    if let (Some(vcpu), Some(mem_mb)) = (parsed_cpu, parsed_mem_mb) {
+        let disk_mb = parsed_disk_mb.or_else(|| {
+            upstream_snapshot
+                .and_then(known_windows_snapshot_resources)
+                .or_else(|| fallback_snapshot.and_then(known_windows_snapshot_resources))
+                .filter(|tier| (tier.vcpu - vcpu).abs() < f64::EPSILON && tier.memory_mb == mem_mb)
+                .and_then(|tier| tier.disk_mb)
+        });
+        return Some(ResourceSpec {
+            vcpu,
+            memory_mb: mem_mb,
+            disk_mb,
+        });
     }
+
+    upstream_snapshot
+        .and_then(known_windows_snapshot_resources)
+        .or_else(|| fallback_snapshot.and_then(known_windows_snapshot_resources))
 }
 
 fn map_daytona_state(raw: Option<&str>) -> SandboxState {
@@ -488,6 +714,19 @@ impl SandboxProvider for DaytonaWindowsProvider {
         &self.capabilities
     }
 
+    fn max_resources(&self) -> Option<ResourceSpec> {
+        match self
+            .config
+            .default_snapshot
+            .as_deref()
+            .map(strip_daytona_scheme)
+            .filter(|s| !s.is_empty())
+        {
+            None => known_windows_snapshot_resources("windows-xlarge"),
+            Some(configured) => known_windows_snapshot_resources(configured),
+        }
+    }
+
     async fn create(
         &self,
         req: &CreateSandboxRequest,
@@ -496,7 +735,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
             WorkloadMode::Command => SandboxOperation::Create,
             WorkloadMode::Worker => SandboxOperation::SpawnWorker,
         };
-        let effective_resources = provisioned_daytona_windows_resources(&req.resources);
+        let baseline_resources = default_daytona_windows_resources();
 
         let network_block_all = match &req.egress {
             EgressPolicy::None => true,
@@ -512,10 +751,16 @@ impl SandboxProvider for DaytonaWindowsProvider {
                     None,
                     req.mode,
                     operation,
-                    &effective_resources,
+                    &baseline_resources,
                 ));
             }
         };
+
+        let (snapshot, mut observed_resources) =
+            self.select_and_validate_snapshot(req, operation)?;
+        let pre_provision_metered = observed_resources
+            .clone()
+            .unwrap_or_else(default_daytona_windows_resources);
 
         if req.mode == WorkloadMode::Worker
             && (req.entrypoint.is_empty() || req.entrypoint[0].trim().is_empty())
@@ -530,14 +775,13 @@ impl SandboxProvider for DaytonaWindowsProvider {
                 None,
                 req.mode,
                 operation,
-                &effective_resources,
+                &pre_provision_metered,
             ));
         }
 
         let (api_key, api_base, _toolbox_base, target) =
-            self.resolve_creds(None, req.mode, operation, &effective_resources)?;
+            self.resolve_creds(None, req.mode, operation, &pre_provision_metered)?;
 
-        let snapshot = self.resolve_snapshot(&req.image);
         let guest_env_ref = req.env.expose_for_guest_injection();
         let payload = DaytonaWindowsCreateRequest {
             snapshot,
@@ -561,7 +805,13 @@ impl SandboxProvider for DaytonaWindowsProvider {
             .map_err(|err| {
                 let hg_err =
                     map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Provision);
-                self.attach_failure_receipt(hg_err, None, req.mode, operation, &effective_resources)
+                self.attach_failure_receipt(
+                    hg_err,
+                    None,
+                    req.mode,
+                    operation,
+                    &pre_provision_metered,
+                )
             })?;
 
         if !response.status().is_success() {
@@ -574,7 +824,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
                 None,
                 req.mode,
                 operation,
-                &effective_resources,
+                &pre_provision_metered,
             ));
         }
 
@@ -584,7 +834,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
                 FailureCode::Provider5xx,
                 DiagnosticStep::Provision,
             );
-            self.attach_failure_receipt(err, None, req.mode, operation, &effective_resources)
+            self.attach_failure_receipt(err, None, req.mode, operation, &pre_provision_metered)
         })?;
         if !is_valid_sandbox_id(&created.id) {
             let err = HourglassError::provider(
@@ -597,9 +847,23 @@ impl SandboxProvider for DaytonaWindowsProvider {
                 None,
                 req.mode,
                 operation,
-                &effective_resources,
+                &pre_provision_metered,
             ));
         }
+
+        observed_resources = resolve_observed_daytona_resources(
+            created.cpu,
+            created.memory_mb,
+            created.memory,
+            created.disk_mb,
+            created.disk,
+            created.snapshot.as_deref(),
+            Some(snapshot),
+        )
+        .or(observed_resources);
+        let mut metered_resources = observed_resources
+            .clone()
+            .unwrap_or_else(default_daytona_windows_resources);
 
         let mut current_state = created.state;
         let mut session_toolbox = created
@@ -619,7 +883,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
                 Some(created.id),
                 req.mode,
                 operation,
-                &effective_resources,
+                &metered_resources,
             ));
         }
 
@@ -647,7 +911,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
                             Some(created.id.clone()),
                             req.mode,
                             operation,
-                            &effective_resources,
+                            &metered_resources,
                         )
                     })?;
 
@@ -665,7 +929,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
                         Some(created.id.clone()),
                         req.mode,
                         operation,
-                        &effective_resources,
+                        &metered_resources,
                     ));
                 }
 
@@ -680,9 +944,22 @@ impl SandboxProvider for DaytonaWindowsProvider {
                         Some(created.id.clone()),
                         req.mode,
                         operation,
-                        &effective_resources,
+                        &metered_resources,
                     )
                 })?;
+
+                if let Some(obs) = resolve_observed_daytona_resources(
+                    info.cpu,
+                    info.memory_mb,
+                    info.memory,
+                    info.disk_mb,
+                    info.disk,
+                    info.snapshot.as_deref(),
+                    Some(snapshot),
+                ) {
+                    metered_resources = obs.clone();
+                    observed_resources = Some(obs);
+                }
 
                 if session_toolbox.is_none() {
                     session_toolbox = info
@@ -703,7 +980,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
                         Some(created.id),
                         req.mode,
                         operation,
-                        &effective_resources,
+                        &metered_resources,
                     ));
                 }
 
@@ -725,12 +1002,15 @@ impl SandboxProvider for DaytonaWindowsProvider {
                     Some(created.id),
                     req.mode,
                     operation,
-                    &effective_resources,
+                    &metered_resources,
                 ));
             }
         }
 
-        let provision_ms = elapsed_ms(started).max(1);
+        let ready_at = Instant::now();
+        let provision_ms = u64::try_from(ready_at.saturating_duration_since(started).as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
         self.sessions
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -739,9 +1019,10 @@ impl SandboxProvider for DaytonaWindowsProvider {
                 DaytonaWindowsSession {
                     mode: req.mode,
                     toolbox_base_url: session_toolbox,
-                    resources: effective_resources.clone(),
+                    observed_resources,
                     guest_env: guest_env_ref.clone(),
-                    created_at: Instant::now(),
+                    created_at: ready_at,
+                    last_billed_at: ready_at,
                 },
             );
 
@@ -761,7 +1042,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
             req.mode,
             operation,
             true,
-            &effective_resources,
+            &metered_resources,
             provision_ms,
             timings,
             ReceiptOutcome::success(),
@@ -775,19 +1056,13 @@ impl SandboxProvider for DaytonaWindowsProvider {
         req: &ExecRequest,
     ) -> Result<OutcomeEnvelope<ExecOutput>, HourglassError> {
         let session = self.session(sandbox_id);
+        let had_session = session.is_some();
         let resources_spec = session
             .as_ref()
-            .map(|s| s.resources.clone())
+            .map(DaytonaWindowsSession::metered_resources)
             .unwrap_or_else(default_daytona_windows_resources);
         if let Some(s) = &session {
-            if s.mode != WorkloadMode::Command {
-                return Err(HourglassError::config(
-                    ConfigErrorKind::UnsupportedWorkloadMode {
-                        provider_id: PROVIDER_ID.to_string(),
-                        mode: WorkloadMode::Command,
-                    },
-                ));
-            }
+            self.require_command_mode(sandbox_id, s.mode, SandboxOperation::Exec, &resources_spec)?;
         }
         require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Exec).map_err(|err| {
             self.attach_failure_receipt(
@@ -828,6 +1103,13 @@ impl SandboxProvider for DaytonaWindowsProvider {
                 .await?
             }
         };
+        let metered_spec = session.metered_resources();
+        self.require_command_mode(
+            sandbox_id,
+            session.mode,
+            SandboxOperation::Exec,
+            &metered_spec,
+        )?;
 
         let mut merged_env = session.guest_env.clone();
         let mapped_cwd = populate_windows_exec_env(
@@ -835,6 +1117,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
             req.env.expose_for_guest_injection(),
             &req.argv,
             req.cwd.as_deref(),
+            req.stdin.as_deref(),
         );
         let encoded_ps = encode_powershell_utf16le_b64(PS_EXEC_BOOTSTRAP_SCRIPT);
         let command =
@@ -864,7 +1147,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
                     Some(sandbox_id.to_string()),
                     WorkloadMode::Command,
                     SandboxOperation::Exec,
-                    &session.resources,
+                    &metered_spec,
                 )
             })?;
 
@@ -878,7 +1161,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
                 Some(sandbox_id.to_string()),
                 WorkloadMode::Command,
                 SandboxOperation::Exec,
-                &session.resources,
+                &metered_spec,
             ));
         }
 
@@ -893,10 +1176,17 @@ impl SandboxProvider for DaytonaWindowsProvider {
                 Some(sandbox_id.to_string()),
                 WorkloadMode::Command,
                 SandboxOperation::Exec,
-                &session.resources,
+                &metered_spec,
             )
         })?;
         let exec_ms = elapsed_ms(started).max(1);
+        let metered_ms = if had_session {
+            self.take_incremental_uptime_ms(sandbox_id)
+                .unwrap_or(exec_ms)
+        } else {
+            let _ = self.take_incremental_uptime_ms(sandbox_id);
+            exec_ms
+        };
 
         let output = ExecOutput {
             exit_code: parsed.exit_code,
@@ -912,8 +1202,8 @@ impl SandboxProvider for DaytonaWindowsProvider {
             WorkloadMode::Command,
             SandboxOperation::Exec,
             false,
-            &session.resources,
-            exec_ms,
+            &metered_spec,
+            metered_ms,
             timings,
             ReceiptOutcome::success(),
         );
@@ -926,10 +1216,19 @@ impl SandboxProvider for DaytonaWindowsProvider {
         req: &FileWriteRequest,
     ) -> Result<OutcomeEnvelope<()>, HourglassError> {
         let session = self.session(sandbox_id);
+        let had_session = session.is_some();
         let resources_spec = session
             .as_ref()
-            .map(|s| s.resources.clone())
+            .map(DaytonaWindowsSession::metered_resources)
             .unwrap_or_else(default_daytona_windows_resources);
+        if let Some(s) = &session {
+            self.require_command_mode(
+                sandbox_id,
+                s.mode,
+                SandboxOperation::WriteFile,
+                &resources_spec,
+            )?;
+        }
         let (canonical_path, guest_path) = normalize_windows_workspace_path(&req.path, PROVIDER_ID)
             .map_err(|err| {
                 self.attach_failure_receipt(
@@ -972,6 +1271,13 @@ impl SandboxProvider for DaytonaWindowsProvider {
                 .await?
             }
         };
+        let metered_spec = session.metered_resources();
+        self.require_command_mode(
+            sandbox_id,
+            session.mode,
+            SandboxOperation::WriteFile,
+            &metered_spec,
+        )?;
 
         let effective_toolbox = session.toolbox_base_url.as_deref().unwrap_or(&toolbox_base);
         let encoded_path = percent_encode_component(&guest_path);
@@ -997,7 +1303,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
                     Some(sandbox_id.to_string()),
                     WorkloadMode::Command,
                     SandboxOperation::WriteFile,
-                    &session.resources,
+                    &metered_spec,
                 )
             })?;
 
@@ -1015,11 +1321,18 @@ impl SandboxProvider for DaytonaWindowsProvider {
                 Some(sandbox_id.to_string()),
                 WorkloadMode::Command,
                 SandboxOperation::WriteFile,
-                &session.resources,
+                &metered_spec,
             ));
         }
         let _ = response.bytes().await;
         let file_io_ms = elapsed_ms(started).max(1);
+        let metered_ms = if had_session {
+            self.take_incremental_uptime_ms(sandbox_id)
+                .unwrap_or(file_io_ms)
+        } else {
+            let _ = self.take_incremental_uptime_ms(sandbox_id);
+            file_io_ms
+        };
         let timings = ReceiptTimings {
             file_io_ms: Some(file_io_ms),
             ..ReceiptTimings::default()
@@ -1029,8 +1342,8 @@ impl SandboxProvider for DaytonaWindowsProvider {
             WorkloadMode::Command,
             SandboxOperation::WriteFile,
             false,
-            &session.resources,
-            file_io_ms,
+            &metered_spec,
+            metered_ms,
             timings,
             ReceiptOutcome::success(),
         );
@@ -1043,11 +1356,20 @@ impl SandboxProvider for DaytonaWindowsProvider {
         path: &str,
     ) -> Result<OutcomeEnvelope<FileReadResponse>, HourglassError> {
         let session = self.session(sandbox_id);
+        let had_session = session.is_some();
         let resources_spec = session
             .as_ref()
-            .map(|s| s.resources.clone())
+            .map(DaytonaWindowsSession::metered_resources)
             .unwrap_or_else(default_daytona_windows_resources);
-        let (_canonical_path, guest_path) = normalize_windows_workspace_path(path, PROVIDER_ID)
+        if let Some(s) = &session {
+            self.require_command_mode(
+                sandbox_id,
+                s.mode,
+                SandboxOperation::ReadFile,
+                &resources_spec,
+            )?;
+        }
+        let (canonical_path, guest_path) = normalize_windows_workspace_path(path, PROVIDER_ID)
             .map_err(|err| {
                 self.attach_failure_receipt(
                     err,
@@ -1089,6 +1411,13 @@ impl SandboxProvider for DaytonaWindowsProvider {
                 .await?
             }
         };
+        let metered_spec = session.metered_resources();
+        self.require_command_mode(
+            sandbox_id,
+            session.mode,
+            SandboxOperation::ReadFile,
+            &metered_spec,
+        )?;
 
         let effective_toolbox = session.toolbox_base_url.as_deref().unwrap_or(&toolbox_base);
         let encoded_path = percent_encode_component(&guest_path);
@@ -1107,7 +1436,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
                     Some(sandbox_id.to_string()),
                     WorkloadMode::Command,
                     SandboxOperation::ReadFile,
-                    &session.resources,
+                    &metered_spec,
                 )
             })?;
 
@@ -1125,7 +1454,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
                 Some(sandbox_id.to_string()),
                 WorkloadMode::Command,
                 SandboxOperation::ReadFile,
-                &session.resources,
+                &metered_spec,
             ));
         }
 
@@ -1139,11 +1468,18 @@ impl SandboxProvider for DaytonaWindowsProvider {
                     Some(sandbox_id.to_string()),
                     WorkloadMode::Command,
                     SandboxOperation::ReadFile,
-                    &session.resources,
+                    &metered_spec,
                 )
             })?
             .to_vec();
         let file_io_ms = elapsed_ms(started).max(1);
+        let metered_ms = if had_session {
+            self.take_incremental_uptime_ms(sandbox_id)
+                .unwrap_or(file_io_ms)
+        } else {
+            let _ = self.take_incremental_uptime_ms(sandbox_id);
+            file_io_ms
+        };
         let timings = ReceiptTimings {
             file_io_ms: Some(file_io_ms),
             ..ReceiptTimings::default()
@@ -1153,14 +1489,14 @@ impl SandboxProvider for DaytonaWindowsProvider {
             WorkloadMode::Command,
             SandboxOperation::ReadFile,
             false,
-            &session.resources,
-            file_io_ms,
+            &metered_spec,
+            metered_ms,
             timings,
             ReceiptOutcome::success(),
         );
         Ok(OutcomeEnvelope::new(
             FileReadResponse {
-                path: path.to_string(),
+                path: canonical_path,
                 contents,
             },
             receipt,
@@ -1176,9 +1512,9 @@ impl SandboxProvider for DaytonaWindowsProvider {
             .as_ref()
             .map(|s| s.mode)
             .unwrap_or(WorkloadMode::Command);
-        let resources_spec = session
+        let prelim_metered = session
             .as_ref()
-            .map(|s| s.resources.clone())
+            .map(DaytonaWindowsSession::metered_resources)
             .unwrap_or_else(default_daytona_windows_resources);
 
         require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Status).map_err(
@@ -1188,7 +1524,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
                     Some(sandbox_id.to_string()),
                     mode,
                     SandboxOperation::Status,
-                    &resources_spec,
+                    &prelim_metered,
                 )
             },
         )?;
@@ -1197,7 +1533,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
             Some(sandbox_id.to_string()),
             mode,
             SandboxOperation::Status,
-            &resources_spec,
+            &prelim_metered,
         )?;
         let url = format!("{api_base}/sandbox/{sandbox_id}");
         let response = self
@@ -1213,7 +1549,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
                     Some(sandbox_id.to_string()),
                     mode,
                     SandboxOperation::Status,
-                    &resources_spec,
+                    &prelim_metered,
                 )
             })?;
 
@@ -1231,7 +1567,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
                 Some(sandbox_id.to_string()),
                 mode,
                 SandboxOperation::Status,
-                &resources_spec,
+                &prelim_metered,
             ));
         }
 
@@ -1246,13 +1582,66 @@ impl SandboxProvider for DaytonaWindowsProvider {
                 Some(sandbox_id.to_string()),
                 mode,
                 SandboxOperation::Status,
-                &resources_spec,
+                &prelim_metered,
             )
         })?;
+        let observed = resolve_observed_daytona_resources(
+            parsed.cpu,
+            parsed.memory_mb,
+            parsed.memory,
+            parsed.disk_mb,
+            parsed.disk,
+            parsed.snapshot.as_deref(),
+            None,
+        )
+        .or_else(|| session.as_ref().and_then(|s| s.observed_resources.clone()));
+        let recovered_toolbox = parsed
+            .toolbox_proxy_url
+            .as_deref()
+            .map(|u| u.trim().trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty());
+
+        let metered_ms = if session.is_some() {
+            if observed.is_some() || recovered_toolbox.is_some() {
+                if let Some(existing) = self
+                    .sessions
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_mut(sandbox_id)
+                {
+                    if observed.is_some() {
+                        existing.observed_resources = observed.clone();
+                    }
+                    if existing.toolbox_base_url.is_none() {
+                        existing.toolbox_base_url = recovered_toolbox;
+                    }
+                }
+            }
+            self.take_incremental_uptime_ms(sandbox_id).unwrap_or(0)
+        } else {
+            let now = Instant::now();
+            self.sessions
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(sandbox_id.to_string())
+                .or_insert_with(|| DaytonaWindowsSession {
+                    mode,
+                    toolbox_base_url: recovered_toolbox,
+                    observed_resources: observed.clone(),
+                    guest_env: BTreeMap::new(),
+                    created_at: now,
+                    last_billed_at: now,
+                });
+            0
+        };
+
         let active_ms = session
             .as_ref()
             .map(|s| elapsed_ms(s.created_at).max(1))
             .unwrap_or(1);
+        let metered_spec = observed
+            .clone()
+            .unwrap_or_else(default_daytona_windows_resources);
         let status_out = SandboxStatus {
             sandbox_id: parsed.id,
             provider_id: PROVIDER_ID.to_string(),
@@ -1261,7 +1650,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
             exit_code: None,
             active_duration_ms: Some(active_ms),
             failure_code: None,
-            resources: Some(resources_spec.clone()),
+            resources: observed,
             peak_memory_mb: None,
         };
         let timings = ReceiptTimings {
@@ -1273,8 +1662,8 @@ impl SandboxProvider for DaytonaWindowsProvider {
             mode,
             SandboxOperation::Status,
             false,
-            &resources_spec,
-            active_ms,
+            &metered_spec,
+            metered_ms,
             timings,
             ReceiptOutcome::success(),
         );
@@ -1285,9 +1674,11 @@ impl SandboxProvider for DaytonaWindowsProvider {
         &self,
         sandbox_id: &str,
     ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError> {
-        let resources_spec = self
-            .session(sandbox_id)
-            .map(|s| s.resources)
+        let session = self.session(sandbox_id);
+        let observed = session.as_ref().and_then(|s| s.observed_resources.clone());
+        let metered_spec = session
+            .as_ref()
+            .map(DaytonaWindowsSession::metered_resources)
             .unwrap_or_else(default_daytona_windows_resources);
         require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Drain).map_err(
             |err| {
@@ -1296,7 +1687,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
                     Some(sandbox_id.to_string()),
                     WorkloadMode::Worker,
                     SandboxOperation::Drain,
-                    &resources_spec,
+                    &metered_spec,
                 )
             },
         )?;
@@ -1305,7 +1696,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
             Some(sandbox_id.to_string()),
             WorkloadMode::Worker,
             SandboxOperation::Drain,
-            &resources_spec,
+            &metered_spec,
         )?;
         let url = format!("{api_base}/sandbox/{sandbox_id}/stop");
         let started = Instant::now();
@@ -1322,7 +1713,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
                     Some(sandbox_id.to_string()),
                     WorkloadMode::Worker,
                     SandboxOperation::Drain,
-                    &resources_spec,
+                    &metered_spec,
                 )
             })?;
 
@@ -1340,11 +1731,14 @@ impl SandboxProvider for DaytonaWindowsProvider {
                 Some(sandbox_id.to_string()),
                 WorkloadMode::Worker,
                 SandboxOperation::Drain,
-                &resources_spec,
+                &metered_spec,
             ));
         }
         let _ = response.bytes().await;
         let drain_ms = elapsed_ms(started).max(1);
+        let metered_ms = self
+            .take_incremental_uptime_ms(sandbox_id)
+            .unwrap_or(drain_ms);
         let status_out = SandboxStatus {
             sandbox_id: sandbox_id.to_string(),
             provider_id: PROVIDER_ID.to_string(),
@@ -1353,7 +1747,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
             exit_code: None,
             active_duration_ms: None,
             failure_code: None,
-            resources: Some(resources_spec.clone()),
+            resources: observed,
             peak_memory_mb: None,
         };
         let timings = ReceiptTimings {
@@ -1365,8 +1759,8 @@ impl SandboxProvider for DaytonaWindowsProvider {
             WorkloadMode::Worker,
             SandboxOperation::Drain,
             false,
-            &resources_spec,
-            drain_ms,
+            &metered_spec,
+            metered_ms,
             timings,
             ReceiptOutcome::success(),
         );
@@ -1379,9 +1773,9 @@ impl SandboxProvider for DaytonaWindowsProvider {
             .as_ref()
             .map(|s| s.mode)
             .unwrap_or(WorkloadMode::Command);
-        let resources_spec = session
+        let mut resources_spec = session
             .as_ref()
-            .map(|s| s.resources.clone())
+            .map(DaytonaWindowsSession::metered_resources)
             .unwrap_or_else(default_daytona_windows_resources);
 
         require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Teardown).map_err(
@@ -1424,11 +1818,14 @@ impl SandboxProvider for DaytonaWindowsProvider {
 
         if response.status() == reqwest::StatusCode::NOT_FOUND && session.is_some() {
             let _ = response.bytes().await;
+            let teardown_ms = elapsed_ms(started).max(1);
+            let metered_ms = self
+                .take_incremental_uptime_ms(sandbox_id)
+                .unwrap_or(teardown_ms);
             self.sessions
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(sandbox_id);
-            let teardown_ms = elapsed_ms(started).max(1);
             let timings = ReceiptTimings {
                 teardown_ms: Some(teardown_ms),
                 ..ReceiptTimings::default()
@@ -1439,7 +1836,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
                 SandboxOperation::Destroy,
                 false,
                 &resources_spec,
-                teardown_ms,
+                metered_ms,
                 timings,
                 ReceiptOutcome::success(),
             );
@@ -1523,6 +1920,18 @@ impl SandboxProvider for DaytonaWindowsProvider {
                 )
             })?;
 
+            if let Some(obs) = resolve_observed_daytona_resources(
+                info.cpu,
+                info.memory_mb,
+                info.memory,
+                info.disk_mb,
+                info.disk,
+                info.snapshot.as_deref(),
+                None,
+            ) {
+                resources_spec = obs;
+            }
+
             if matches!(
                 info.state
                     .as_deref()
@@ -1554,12 +1963,15 @@ impl SandboxProvider for DaytonaWindowsProvider {
             ));
         }
 
+        let teardown_ms = elapsed_ms(started).max(1);
+        let metered_ms = self
+            .take_incremental_uptime_ms(sandbox_id)
+            .unwrap_or(teardown_ms);
         self.sessions
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(sandbox_id);
 
-        let teardown_ms = elapsed_ms(started).max(1);
         let timings = ReceiptTimings {
             teardown_ms: Some(teardown_ms),
             ..ReceiptTimings::default()
@@ -1570,7 +1982,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
             SandboxOperation::Destroy,
             false,
             &resources_spec,
-            teardown_ms,
+            metered_ms,
             timings,
             ReceiptOutcome::success(),
         );
@@ -1608,13 +2020,20 @@ fn encode_multipart_file_body(boundary: &str, filename: &str, contents: &[u8]) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::adapters::common::decode_powershell_utf16le_b64;
+    use crate::adapters::common::{
+        decode_powershell_utf16le_b64, parse_command_line_to_argv_w_for_test,
+    };
     use crate::config::HourglassConfig;
     use crate::conformance::{
         assert_error_no_canary_leak, assert_no_canary_leak, run_mode_aware_conformance,
         DEFAULT_CANARY_SECRET,
     };
-    use crate::traits::EnvConfigCredentialSource;
+    use crate::router::SandboxRouter;
+    use crate::telemetry::{LocalLedgerSink, ReceiptFilter};
+    use crate::traits::{EnvConfigCredentialSource, ReceiptSink};
+    use crate::types::{CapabilityRequirements, RoutingStrategySpec};
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+    use base64::Engine as _;
     use serde_json::json;
     use std::collections::BTreeSet;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1820,11 +2239,18 @@ mod tests {
                 assert_eq!(v["cwd"], r"C:\workspace");
                 assert_eq!(v["env"]["HOURGLASS_WORKSPACE"], r"C:\workspace");
                 assert_eq!(v["env"]["HG_EXEC_CWD"], r"C:\workspace");
-                assert_eq!(v["env"]["HG_EXEC_ARGC"], "5");
-                assert_eq!(v["env"]["HG_EXEC_ARG_0"], "powershell.exe");
+                assert_eq!(v["env"]["HG_EXEC_EXE"], "powershell.exe");
+                let parsed_args = parse_command_line_to_argv_w_for_test(
+                    v["env"]["HG_EXEC_ARGS_LINE"].as_str().unwrap_or(""),
+                );
                 assert_eq!(
-                    v["env"]["HG_EXEC_ARG_4"],
-                    "[Console]::Write('conformance-ok')"
+                    parsed_args,
+                    vec![
+                        "-NoProfile".to_string(),
+                        "-NonInteractive".to_string(),
+                        "-Command".to_string(),
+                        "[Console]::Write('conformance-ok')".to_string(),
+                    ]
                 );
                 assert_eq!(v["env"]["EXEC_CANARY"], DEFAULT_CANARY_SECRET);
                 ResponseTemplate::new(200).set_body_json(json!({
@@ -1926,9 +2352,20 @@ mod tests {
             assert_eq!(r.cost.billing_model, BillingModel::Uptime);
             assert_eq!(r.resources.vcpu, 1.0);
             assert_eq!(r.resources.memory_mb, 4_096);
-            assert!(r.cost.catalog_estimated_cost_usd > 0.0);
+            assert!(r.cost.catalog_estimated_cost_usd >= 0.0);
+            if matches!(
+                r.operation,
+                SandboxOperation::Create | SandboxOperation::SpawnWorker
+            ) {
+                assert!(r.cost.catalog_estimated_cost_usd > 0.0);
+            }
             assert_no_canary_leak(r, TEST_DAYTONA_WIN_KEY, "daytona_windows control key");
         }
+        let total_cost: f64 = rcpts
+            .iter()
+            .map(|r| r.cost.catalog_estimated_cost_usd)
+            .sum();
+        assert!(total_cost > 0.0);
         assert!(files
             .lock()
             .unwrap()
@@ -1986,6 +2423,343 @@ mod tests {
             &err,
             "class windows",
             "daytona_windows 403 raw upstream message",
+        );
+    }
+
+    #[tokio::test]
+    async fn daytona_windows_snapshot_tier_selection_bounds_and_custom_resource_honesty() {
+        let server = MockServer::start().await;
+        let recorded_snapshots: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        struct TierCreateResponder(Arc<Mutex<Vec<String>>>);
+        impl Respond for TierCreateResponder {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let snap = v["snapshot"].as_str().unwrap().to_string();
+                self.0.lock().unwrap().push(snap.clone());
+                let idx = self.0.lock().unwrap().len();
+                if snap == "custom-win-reported" {
+                    ResponseTemplate::new(201).set_body_json(json!({
+                        "id": format!("dtn_tier_{idx}"),
+                        "state": "started",
+                        "cpu": 6,
+                        "memory": 24,
+                        "disk": 120
+                    }))
+                } else {
+                    ResponseTemplate::new(201).set_body_json(json!({
+                        "id": format!("dtn_tier_{idx}"),
+                        "state": "started"
+                    }))
+                }
+            }
+        }
+
+        struct TierGetResponder;
+        impl Respond for TierGetResponder {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let id = req.url.path().rsplit('/').next().unwrap_or("unknown");
+                if id == "dtn_tier_4" {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "id": id,
+                        "state": "started",
+                        "cpu": 6,
+                        "memoryGiB": 24.0,
+                        "diskGiB": 120.0
+                    }))
+                } else {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "id": id,
+                        "state": "started"
+                    }))
+                }
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path("/api/sandbox"))
+            .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+            .respond_with(TierCreateResponder(Arc::clone(&recorded_snapshots)))
+            .mount(&server)
+            .await;
+
+        for idx in 1..=5 {
+            Mock::given(method("GET"))
+                .and(path(format!("/api/sandbox/dtn_tier_{idx}")))
+                .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+                .respond_with(TierGetResponder)
+                .mount(&server)
+                .await;
+        }
+
+        Mock::given(method("GET"))
+            .and(path("/toolbox/dtn_tier_1/files/download"))
+            .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"canon-ok".to_vec()))
+            .mount(&server)
+            .await;
+
+        struct StdinExecResponder;
+        impl Respond for StdinExecResponder {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let b64 = v["env"]["HG_EXEC_STDIN_B64"].as_str().expect("stdin b64");
+                let decoded = BASE64_STANDARD.decode(b64.as_bytes()).unwrap();
+                assert_eq!(decoded, b"hello\x00stdin");
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "exitCode": 0,
+                    "result": "stdin-ok"
+                }))
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path("/toolbox/dtn_tier_1/process/execute"))
+            .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+            .respond_with(StdinExecResponder)
+            .mount(&server)
+            .await;
+
+        let provider = daytona_windows_for(&server.uri());
+        assert_eq!(
+            provider.max_resources(),
+            Some(ResourceSpec {
+                vcpu: 8.0,
+                memory_mb: 32_768,
+                disk_mb: Some(245_760),
+            })
+        );
+
+        // 1. Default image ("alpine:3.20") with 2 vCPU auto-selects "windows-medium".
+        let mut med_req = CreateSandboxRequest::command("alpine:3.20");
+        med_req.resources = ResourceSpec::new(2.0, 4_096);
+        let med = provider.create(&med_req).await.expect("windows-medium");
+        assert_eq!(med.receipt.resources.vcpu, 2.0);
+        assert_eq!(med.receipt.resources.memory_mb, 8_192);
+
+        // Verify canonical read_file path and stdin base64 wiring on dtn_tier_1.
+        let read_res = provider
+            .read_file(&med.data.sandbox_id, "sub/./note.txt")
+            .await
+            .expect("read_file canonical path");
+        assert_eq!(read_res.data.path, "/workspace/sub/note.txt");
+        assert_eq!(read_res.data.contents, b"canon-ok");
+
+        let mut stdin_exec = ExecRequest::new(["cmd.exe", "/c", "more"]);
+        stdin_exec.stdin = Some(b"hello\x00stdin".to_vec());
+        let stdin_out = provider
+            .exec(&med.data.sandbox_id, &stdin_exec)
+            .await
+            .expect("exec with stdin");
+        assert_eq!(stdin_out.data.stdout_utf8_lossy(), "stdin-ok");
+
+        // 2. Empty image ("") with min_resources = 4 vCPU auto-selects "windows-large".
+        let mut lg_req = CreateSandboxRequest::command("");
+        lg_req.capabilities = CapabilityRequirements {
+            min_resources: Some(ResourceSpec::new(4.0, 8_192)),
+            ..CapabilityRequirements::default()
+        };
+        let lg = provider.create(&lg_req).await.expect("windows-large");
+        assert_eq!(lg.receipt.resources.vcpu, 4.0);
+        assert_eq!(lg.receipt.resources.memory_mb, 16_384);
+
+        // 3. Requesting 16 vCPU against explicit "windows-small" fails fast with CapabilityUnsatisfied.
+        let mut bad_small = CreateSandboxRequest::command("windows-small");
+        bad_small.resources = ResourceSpec::new(16.0, 4_096);
+        let bad_err = provider.create(&bad_small).await.unwrap_err();
+        assert_eq!(bad_err.failure_code(), FailureCode::CapabilityUnsatisfied);
+        assert_eq!(bad_err.diagnostic_step(), DiagnosticStep::CapabilityGate);
+        let bad_rcpt = bad_err.receipt().expect("attached failure receipt");
+        assert_eq!(bad_rcpt.resources.vcpu, 1.0);
+        assert_eq!(bad_rcpt.resources.memory_mb, 4_096);
+
+        // 4. Custom snapshot without upstream cpu/memory reports SandboxStatus.resources == None
+        //    (never fabricated from caller req.resources!).
+        let mut custom_unreported = CreateSandboxRequest::command("custom-win-unreported");
+        custom_unreported.resources = ResourceSpec::new(3.0, 6_144);
+        let unreported = provider
+            .create(&custom_unreported)
+            .await
+            .expect("custom unreported create");
+        assert_eq!(unreported.receipt.resources.vcpu, 1.0);
+        assert_eq!(unreported.receipt.resources.memory_mb, 4_096);
+        let unreported_status = provider
+            .status(&unreported.data.sandbox_id)
+            .await
+            .expect("custom unreported status");
+        assert_eq!(unreported_status.data.resources, None);
+
+        // 5. Custom snapshot with upstream cpu/memory populates SandboxStatus.resources == Some(...).
+        let custom_reported = CreateSandboxRequest::command("custom-win-reported");
+        let reported = provider
+            .create(&custom_reported)
+            .await
+            .expect("custom reported create");
+        assert_eq!(reported.receipt.resources.vcpu, 6.0);
+        assert_eq!(reported.receipt.resources.memory_mb, 24_576);
+        let reported_status = provider
+            .status(&reported.data.sandbox_id)
+            .await
+            .expect("custom reported status");
+        assert_eq!(
+            reported_status.data.resources,
+            Some(ResourceSpec {
+                vcpu: 6.0,
+                memory_mb: 24_576,
+                disk_mb: Some(122_880),
+            })
+        );
+
+        assert_eq!(
+            *recorded_snapshots.lock().unwrap(),
+            vec![
+                "windows-medium".to_string(),
+                "windows-large".to_string(),
+                "custom-win-unreported".to_string(),
+                "custom-win-reported".to_string(),
+            ]
+        );
+
+        // 6. Worker-mode sandboxes reject exec / write_file / read_file with UnsupportedWorkloadMode + receipt.
+        let worker_req = CreateSandboxRequest::worker(
+            "windows-small",
+            vec!["powershell.exe".into(), "-Command".into(), "sleep 5".into()],
+        );
+        let worker = provider
+            .spawn_worker(&worker_req)
+            .await
+            .expect("spawn worker");
+        let exec_err = provider
+            .exec(&worker.data.sandbox_id, &ExecRequest::new(["whoami"]))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            exec_err.config_error,
+            Some(ConfigErrorKind::UnsupportedWorkloadMode { .. })
+        ));
+        assert!(exec_err.receipt().is_some());
+
+        let write_err = provider
+            .write_file(
+                &worker.data.sandbox_id,
+                &FileWriteRequest {
+                    path: "/workspace/x.txt".into(),
+                    contents: b"no".to_vec(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            write_err.config_error,
+            Some(ConfigErrorKind::UnsupportedWorkloadMode { .. })
+        ));
+        assert!(write_err.receipt().is_some());
+
+        let read_err = provider
+            .read_file(&worker.data.sandbox_id, "/workspace/x.txt")
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            read_err.config_error,
+            Some(ConfigErrorKind::UnsupportedWorkloadMode { .. })
+        ));
+        assert!(read_err.receipt().is_some());
+    }
+
+    #[tokio::test]
+    async fn daytona_windows_status_polling_uses_incremental_uptime_without_cumulative_overbilling()
+    {
+        let server = MockServer::start().await;
+        let deleted = Arc::new(Mutex::new(false));
+
+        Mock::given(method("POST"))
+            .and(path("/api/sandbox"))
+            .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "id": "dtn_win_meter_01",
+                "state": "started"
+            })))
+            .mount(&server)
+            .await;
+
+        struct MeterGetResponder(Arc<Mutex<bool>>);
+        impl Respond for MeterGetResponder {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                if *self.0.lock().unwrap() {
+                    ResponseTemplate::new(404)
+                } else {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "id": "dtn_win_meter_01",
+                        "state": "started"
+                    }))
+                }
+            }
+        }
+
+        struct MeterDeleteResponder(Arc<Mutex<bool>>);
+        impl Respond for MeterDeleteResponder {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                *self.0.lock().unwrap() = true;
+                ResponseTemplate::new(200)
+            }
+        }
+
+        Mock::given(method("GET"))
+            .and(path("/api/sandbox/dtn_win_meter_01"))
+            .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+            .respond_with(MeterGetResponder(Arc::clone(&deleted)))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("DELETE"))
+            .and(path("/api/sandbox/dtn_win_meter_01"))
+            .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+            .respond_with(MeterDeleteResponder(Arc::clone(&deleted)))
+            .mount(&server)
+            .await;
+
+        let provider = Arc::new(daytona_windows_for(&server.uri()));
+        let ledger = Arc::new(LocalLedgerSink::in_memory().expect("in-memory ledger"));
+        let router = SandboxRouter::builder()
+            .provider(provider as Arc<dyn SandboxProvider>)
+            .receipt_sink(Arc::clone(&ledger) as Arc<dyn ReceiptSink>)
+            .default_strategy(RoutingStrategySpec::Explicit {
+                provider: PROVIDER_ID.to_string(),
+            })
+            .build();
+
+        let wall_start = Instant::now();
+        let created = router
+            .create(&CreateSandboxRequest::command("windows-small"), None)
+            .await
+            .expect("router create");
+        let sbx_id = created.data.sandbox_id;
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let st1 = router.status(&sbx_id).await.expect("status 1");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let st2 = router.status(&sbx_id).await.expect("status 2");
+        router.destroy(&sbx_id).await.expect("destroy");
+        let wall_secs = wall_start.elapsed().as_secs_f64();
+
+        let a1 = st1.data.active_duration_ms.expect("status 1 active_ms");
+        let a2 = st2.data.active_duration_ms.expect("status 2 active_ms");
+        assert!(
+            a2 > a1,
+            "active_duration_ms must increase monotonically across polls ({a1} -> {a2})"
+        );
+
+        let summaries = ledger
+            .summarize_by_provider(&ReceiptFilter::new().with_provider(PROVIDER_ID))
+            .expect("summarize receipts");
+        assert_eq!(summaries.len(), 1);
+        let summary = &summaries[0];
+        assert_eq!(summary.total_ops, 4);
+        assert!(summary.total_vcpu_seconds >= wall_secs * 0.75);
+        assert!(
+            summary.total_vcpu_seconds < wall_secs * 1.5,
+            "total_vcpu_seconds ({:.4}s) must match ~1x wall-clock ({wall_secs:.4}s) without cumulative status overbilling",
+            summary.total_vcpu_seconds
         );
     }
 }
