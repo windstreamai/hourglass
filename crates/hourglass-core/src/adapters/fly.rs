@@ -11,21 +11,19 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
 use reqwest::{Client, Method, Response};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{DEFAULT_PRICING_CATALOG_VERSION, FlyProviderConfig, PricingCatalog};
+use crate::config::{FlyProviderConfig, PricingCatalog, DEFAULT_PRICING_CATALOG_VERSION};
 use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError};
-use crate::traits::{
-    CredentialSource, ProviderCredentials, RequestAuthContext, SandboxProvider,
-};
+use crate::traits::{CredentialSource, ProviderCredentials, RequestAuthContext, SandboxProvider};
 use crate::types::{
     BillingModel, CapabilityDescriptor, CreateSandboxRequest, EgressCapability, ExecOutput,
-    ExecRequest, FileReadResponse, FileWriteRequest, IsolationTier, OsEnvironment,
-    OutcomeEnvelope, Receipt, ReceiptCost, ReceiptOutcome, ReceiptResources, ReceiptTimings,
-    ResourceSpec, SandboxHandle, SandboxOperation, SandboxState, SandboxStatus, WorkloadMode,
+    ExecRequest, FileReadResponse, FileWriteRequest, IsolationTier, OsEnvironment, OutcomeEnvelope,
+    Receipt, ReceiptCost, ReceiptOutcome, ReceiptResources, ReceiptTimings, ResourceSpec,
+    SandboxHandle, SandboxOperation, SandboxState, SandboxStatus, WorkloadMode,
 };
 
 /// Canonical provider identifier for the Fly Machines adapter.
@@ -552,7 +550,11 @@ impl FlyProvider {
 
     fn lookup_session(&self, sandbox_id: &str) -> Result<FlySandboxSession, HourglassError> {
         let guard = self.sessions.read().map_err(|_| {
-            HourglassError::provider(PROVIDER_ID, FailureCode::InternalError, DiagnosticStep::Status)
+            HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::InternalError,
+                DiagnosticStep::Status,
+            )
         })?;
         guard.get(sandbox_id).cloned().ok_or_else(|| {
             let err = HourglassError::config(ConfigErrorKind::SandboxNotFound {
@@ -677,9 +679,10 @@ impl FlyProvider {
             )
             .await?;
 
-        let parsed: FlyExecWireResponse = resp.json().await.map_err(|_| {
-            HourglassError::provider(PROVIDER_ID, FailureCode::InternalError, step)
-        })?;
+        let parsed: FlyExecWireResponse = resp
+            .json()
+            .await
+            .map_err(|_| HourglassError::provider(PROVIDER_ID, FailureCode::InternalError, step))?;
         Ok(parsed)
     }
 }
@@ -717,11 +720,8 @@ impl SandboxProvider for FlyProvider {
         };
 
         if req.image.trim().is_empty() {
-            let err = HourglassError::provider(
-                PROVIDER_ID,
-                FailureCode::ImagePullFailed,
-                provision_step,
-            );
+            let err =
+                HourglassError::provider(PROVIDER_ID, FailureCode::ImagePullFailed, provision_step);
             return Err(self.attach_failure_receipt(
                 err,
                 None,
@@ -959,13 +959,8 @@ impl SandboxProvider for FlyProvider {
             )
             .await
         {
-            self.best_effort_cleanup(
-                &target,
-                &app_name,
-                ephemeral_app,
-                Some(&created_machine.id),
-            )
-            .await;
+            self.best_effort_cleanup(&target, &app_name, ephemeral_app, Some(&created_machine.id))
+                .await;
             let elapsed_ms = elapsed_ms_at_least_one(started_at, Instant::now());
             return Err(self.attach_failure_receipt(
                 err,
@@ -1087,7 +1082,13 @@ impl SandboxProvider for FlyProvider {
 
         let started_at = Instant::now();
         let wire = match self
-            .run_raw_fly_exec(&target, &session, &payload, http_timeout, DiagnosticStep::Exec)
+            .run_raw_fly_exec(
+                &target,
+                &session,
+                &payload,
+                http_timeout,
+                DiagnosticStep::Exec,
+            )
             .await
         {
             Ok(res) => res,
@@ -1541,7 +1542,9 @@ impl SandboxProvider for FlyProvider {
                 Method::POST,
                 &stop_url,
                 Some(&payload),
-                Some(Duration::from_secs(session.drain_grace_secs.saturating_add(10))),
+                Some(Duration::from_secs(
+                    session.drain_grace_secs.saturating_add(10),
+                )),
                 DiagnosticStep::Drain,
             )
             .await
@@ -1929,14 +1932,14 @@ fn classify_reqwest_transport_error(err: &reqwest::Error, step: DiagnosticStep) 
 mod tests {
     use std::sync::Mutex;
 
-    use serde_json::{Value, json};
+    use serde_json::{json, Value};
     use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
     use super::*;
     use crate::config::HourglassConfig;
     use crate::conformance::{
-        DEFAULT_CANARY_SECRET, assert_error_no_canary_leak, assert_no_canary_leak,
-        run_canary_scrubbing_conformance, run_mode_aware_conformance,
+        assert_error_no_canary_leak, assert_no_canary_leak, run_canary_scrubbing_conformance,
+        run_mode_aware_conformance, DEFAULT_CANARY_SECRET,
     };
     use crate::traits::EnvConfigCredentialSource;
 
@@ -2004,11 +2007,7 @@ mod tests {
         }
 
         fn recorded_requests(&self) -> Vec<RecordedFlyRequest> {
-            self.state
-                .lock()
-                .expect("mock state lock")
-                .requests
-                .clone()
+            self.state.lock().expect("mock state lock").requests.clone()
         }
     }
 
@@ -2047,8 +2046,7 @@ mod tests {
 
             for fault in &state.faults {
                 if fault.method == method_str && path.contains(fault.path_contains) {
-                    return ResponseTemplate::new(fault.status)
-                        .set_body_string(fault.body.clone());
+                    return ResponseTemplate::new(fault.status).set_body_string(fault.body.clone());
                 }
             }
 
@@ -2060,7 +2058,10 @@ mod tests {
                         return ResponseTemplate::new(400);
                     };
                     let app_name = payload["app_name"].as_str().unwrap_or_default().to_string();
-                    let org_slug = payload["org_slug"].as_str().unwrap_or("personal").to_string();
+                    let org_slug = payload["org_slug"]
+                        .as_str()
+                        .unwrap_or("personal")
+                        .to_string();
                     state.apps.insert(app_name.clone(), org_slug);
                     ResponseTemplate::new(201).set_body_json(json!({
                         "id": app_name,
@@ -2134,9 +2135,8 @@ mod tests {
                 }
                 // GET /v1/apps/{app}/machines/{id}
                 ("GET", ["v1", "apps", app, "machines", id]) => {
-                    let Some(machine) = state
-                        .machines
-                        .get(&((*app).to_string(), (*id).to_string()))
+                    let Some(machine) =
+                        state.machines.get(&((*app).to_string(), (*id).to_string()))
                     else {
                         return ResponseTemplate::new(404);
                     };
@@ -2280,11 +2280,7 @@ mod tests {
         (0, String::new(), String::new())
     }
 
-    fn make_fly_provider(
-        base_url: &str,
-        token: &str,
-        app_name: Option<&str>,
-    ) -> FlyProvider {
+    fn make_fly_provider(base_url: &str, token: &str, app_name: Option<&str>) -> FlyProvider {
         let mut cfg = HourglassConfig::default();
         cfg.providers.fly.enabled = true;
         cfg.providers.fly.org_slug = Some("acme-org".to_string());
@@ -2295,8 +2291,7 @@ mod tests {
         let fly_cfg = cfg.providers.fly.clone();
         let env_map = BTreeMap::from([("FLY_API_TOKEN".to_string(), token.to_string())]);
         let cred_source = Arc::new(
-            EnvConfigCredentialSource::with_env_map(cfg, env_map)
-                .expect("valid credential source"),
+            EnvConfigCredentialSource::with_env_map(cfg, env_map).expect("valid credential source"),
         );
 
         FlyProvider::new(cred_source, fly_cfg)
@@ -2337,7 +2332,7 @@ mod tests {
         for rcpt in &receipts {
             assert_eq!(rcpt.provider, "fly");
             assert_eq!(rcpt.cost.billing_model, BillingModel::Uptime);
-            assert_eq!(rcpt.cost.pricing_catalog_version, "2026.11.2");
+            assert_eq!(rcpt.cost.pricing_catalog_version, "2026.12.1");
             assert!(rcpt.cost.catalog_estimated_cost_usd > 0.0);
             assert!(rcpt.resources.vcpu_seconds > 0.0);
             assert!(rcpt.resources.memory_gb_seconds > 0.0);
@@ -2353,16 +2348,25 @@ mod tests {
         assert_eq!(create_reqs.len(), 2);
 
         // 1st create = Command mode (`["sleep", "infinity"]`)
-        let cmd_body = create_reqs[0].body_json.as_ref().expect("command create JSON");
+        let cmd_body = create_reqs[0]
+            .body_json
+            .as_ref()
+            .expect("command create JSON");
         assert_eq!(cmd_body["region"], "sjc");
         assert_eq!(cmd_body["config"]["restart"]["policy"], "no");
-        assert_eq!(cmd_body["config"]["init"]["cmd"], json!(["sleep", "infinity"]));
+        assert_eq!(
+            cmd_body["config"]["init"]["cmd"],
+            json!(["sleep", "infinity"])
+        );
         assert_eq!(cmd_body["config"]["guest"]["cpu_kind"], "shared");
         assert_eq!(cmd_body["config"]["guest"]["cpus"], 1);
         assert_eq!(cmd_body["config"]["guest"]["memory_mb"], 512);
 
         // 2nd create = Worker mode (`req.entrypoint` + SIGTERM drain)
-        let worker_body = create_reqs[1].body_json.as_ref().expect("worker create JSON");
+        let worker_body = create_reqs[1]
+            .body_json
+            .as_ref()
+            .expect("worker create JSON");
         assert_eq!(
             worker_body["config"]["init"]["entrypoint"],
             json!(["/bin/sh", "-c", "sleep 30"])
@@ -2389,7 +2393,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fly_provider_passes_canary_scrubbing_conformance_on_500_and_422_echoing_env_and_token() {
+    async fn fly_provider_passes_canary_scrubbing_conformance_on_500_and_422_echoing_env_and_token()
+    {
         let canary = DEFAULT_CANARY_SECRET;
 
         // Healthy server (also echoes `config.env` on 200 OK!)
@@ -2441,9 +2446,9 @@ mod tests {
             "ephemeral Fly app should be created via POST /v1/apps"
         );
         assert!(
-            healthy_reqs
-                .iter()
-                .any(|r| r.method == "DELETE" && r.path.starts_with("/v1/apps/hg-sbx-") && !r.path.contains("/machines/")),
+            healthy_reqs.iter().any(|r| r.method == "DELETE"
+                && r.path.starts_with("/v1/apps/hg-sbx-")
+                && !r.path.contains("/machines/")),
             "ephemeral Fly app should be deleted on destroy"
         );
 
@@ -2492,7 +2497,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fly_429_maps_to_retryable_quota_exceeded_and_manifest_unknown_maps_to_image_pull_failed() {
+    async fn fly_429_maps_to_retryable_quota_exceeded_and_manifest_unknown_maps_to_image_pull_failed(
+    ) {
         let canary = DEFAULT_CANARY_SECRET;
 
         // 1. 429 -> QuotaExceeded (retryable)
@@ -2523,7 +2529,10 @@ mod tests {
         assert_error_no_canary_leak(&err_429, canary, "429 error scrubbing");
         let rcpt_429 = err_429.receipt().expect("attached failure receipt on 429");
         assert!(!rcpt_429.outcome.ok);
-        assert_eq!(rcpt_429.outcome.failure_code, Some(FailureCode::QuotaExceeded));
+        assert_eq!(
+            rcpt_429.outcome.failure_code,
+            Some(FailureCode::QuotaExceeded)
+        );
 
         // 2. `manifest unknown` -> ImagePullFailed (non-retryable) with canary scrubbed
         let img_server = MockServer::start().await;
@@ -2562,8 +2571,7 @@ mod tests {
             .await;
 
         let flyv1_token = "FlyV1 fm2_macaroon_secret_xyz987";
-        let provider =
-            make_fly_provider(&mock_server.uri(), flyv1_token, Some("hg-isolation"));
+        let provider = make_fly_provider(&mock_server.uri(), flyv1_token, Some("hg-isolation"));
 
         let mut req = CreateSandboxRequest::command("alpine:3.20");
         req.env.insert("GUEST_WORKLOAD_KEY", "workload_val_123");
@@ -2595,7 +2603,10 @@ mod tests {
             "invalid workspace paths must fail locally without issuing /exec HTTP calls"
         );
 
-        provider.destroy(&sandbox_id).await.expect("destroy succeeds");
+        provider
+            .destroy(&sandbox_id)
+            .await
+            .expect("destroy succeeds");
 
         let recorded = fly_api.recorded_requests();
         let create_call = recorded
@@ -2678,7 +2689,10 @@ mod tests {
             .spawn_worker(&empty_worker_req)
             .await
             .expect_err("empty worker entrypoint must fail");
-        assert_eq!(entry_err.failure_code(), FailureCode::WorkerEntrypointFailed);
+        assert_eq!(
+            entry_err.failure_code(),
+            FailureCode::WorkerEntrypointFailed
+        );
         assert_eq!(entry_err.failure_code().family(), FailureFamily::Worker);
         assert!(entry_err.receipt().is_some());
 
@@ -2689,7 +2703,9 @@ mod tests {
             method: "GET",
             path_contains: "/wait",
             status: 504,
-            body: format!(r#"{{"error":"machine wait deadline","secret":"{DEFAULT_CANARY_SECRET}"}}"#),
+            body: format!(
+                r#"{{"error":"machine wait deadline","secret":"{DEFAULT_CANARY_SECRET}"}}"#
+            ),
         });
         Mock::given(wiremock::matchers::any())
             .respond_with(wait_timeout_api)
@@ -2705,13 +2721,21 @@ mod tests {
             "ubuntu:24.04",
             vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
         );
-        worker_req.env.insert("WORKER_SECRET", DEFAULT_CANARY_SECRET);
+        worker_req
+            .env
+            .insert("WORKER_SECRET", DEFAULT_CANARY_SECRET);
         let never_ready_err = wait_timeout_provider
             .spawn_worker(&worker_req)
             .await
             .expect_err("worker wait 504 must return WorkerNeverReady");
-        assert_eq!(never_ready_err.failure_code(), FailureCode::WorkerNeverReady);
-        assert_eq!(never_ready_err.failure_code().family(), FailureFamily::Worker);
+        assert_eq!(
+            never_ready_err.failure_code(),
+            FailureCode::WorkerNeverReady
+        );
+        assert_eq!(
+            never_ready_err.failure_code().family(),
+            FailureFamily::Worker
+        );
         assert_error_no_canary_leak(&never_ready_err, DEFAULT_CANARY_SECRET, "WorkerNeverReady");
 
         // 5. DrainDeadlineExceeded when `POST /stop` times out (504) during Worker `drain`.
@@ -2765,16 +2789,15 @@ mod tests {
             .drain(&cmd_id)
             .await
             .expect_err("drain on Command sandbox must reject");
-        assert_eq!(
-            bad_drain.failure_code(),
-            FailureCode::CapabilityUnsatisfied
-        );
+        assert_eq!(bad_drain.failure_code(), FailureCode::CapabilityUnsatisfied);
 
         cmd_api.add_fault(FaultRule {
             method: "POST",
             path_contains: "/exec",
             status: 504,
-            body: format!(r#"{{"error":"exec deadline exceeded","secret":"{DEFAULT_CANARY_SECRET}"}}"#),
+            body: format!(
+                r#"{{"error":"exec deadline exceeded","secret":"{DEFAULT_CANARY_SECRET}"}}"#
+            ),
         });
         let exec_to_err = cmd_provider
             .exec(&cmd_id, &ExecRequest::new(["sleep", "999"]))

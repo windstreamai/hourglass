@@ -10,4 +10,5 @@ pub mod e2b;
 pub mod fly;
 pub mod modal;
 pub mod namespace;
+pub mod smolmachines;
 pub mod tensorlake;

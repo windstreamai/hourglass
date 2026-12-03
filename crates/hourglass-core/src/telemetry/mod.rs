@@ -22,7 +22,7 @@ pub use cost::{
 };
 pub use http::{HttpPayloadFormat, HttpReceiptSink, DEFAULT_HTTP_SINK_TIMEOUT};
 pub use ledger::{
-     summarize_receipts, JsonlLedgerSink, LatencyStats, LocalLedgerSink, ProviderBenchmarkSummary,
+    summarize_receipts, JsonlLedgerSink, LatencyStats, LocalLedgerSink, ProviderBenchmarkSummary,
     ReceiptFilter,
 };
 pub use scrub::{
@@ -134,7 +134,10 @@ pub fn sink_from_config_with_bearer_token(
             let stdout_sink: Arc<dyn ReceiptSink> = Arc::new(StdoutJsonlSink::new());
             if let Some(jsonl_path) = &config.jsonl_path {
                 let jsonl_sink: Arc<dyn ReceiptSink> = Arc::new(JsonlLedgerSink::open(jsonl_path)?);
-                Ok(Arc::new(MultiReceiptSink::new(vec![stdout_sink, jsonl_sink])))
+                Ok(Arc::new(MultiReceiptSink::new(vec![
+                    stdout_sink,
+                    jsonl_sink,
+                ])))
             } else {
                 Ok(stdout_sink)
             }
@@ -232,7 +235,7 @@ mod tests {
     #[test]
     fn catalog_cost_calculator_covers_local_uptime_and_active_cpu_against_providers_toml() {
         let catalog = PricingCatalog::builtin().expect("load root providers.toml");
-        assert_eq!(catalog.pricing_catalog_version, "2026.11.2");
+        assert_eq!(catalog.pricing_catalog_version, "2026.12.1");
 
         // 1. BillingModel::Local (Docker) -> strictly $0.0 regardless of vCPU / RAM / duration.
         let docker_res =
@@ -282,10 +285,17 @@ mod tests {
         // Expected: 20 vcpu_s * 0.00000075 (0.000015) + 20 mem_gb_s * 0.00000193 (0.0000386) + 100 disk_gb_s * 0.00000006 (0.000006)
         // = 0.00005960 USD
         assert_eq!(stamped_fly.cost.billing_model, BillingModel::Uptime);
-        assert_eq!(stamped_fly.cost.pricing_catalog_version, "2026.11.2");
-        assert_approx_eq(stamped_fly.cost.catalog_estimated_cost_usd, 0.00005960, 1e-12);
+        assert_eq!(stamped_fly.cost.pricing_catalog_version, "2026.12.1");
+        assert_approx_eq(
+            stamped_fly.cost.catalog_estimated_cost_usd,
+            0.00005960,
+            1e-12,
+        );
         // Must NEVER overwrite provider_reported_cost_usd!
-        assert_eq!(stamped_fly.cost.provider_reported_cost_usd, Some(0.00006000));
+        assert_eq!(
+            stamped_fly.cost.provider_reported_cost_usd,
+            Some(0.00006000)
+        );
 
         // Verify drift helper: 0.00006000 - 0.00005960 = +0.00000040
         let drift = compute_cost_drift(&stamped_fly.cost).expect("drift when reported is Some");
@@ -316,7 +326,11 @@ mod tests {
         let stamped_e2b =
             build_catalog_stamped_receipt(&e2b_rcpt, &catalog).expect("stamp e2b receipt");
         // Expected: 10 * 0.00001400 (0.00014) + 5 * 0.00000450 (0.0000225) = 0.0001625
-        assert_approx_eq(stamped_e2b.cost.catalog_estimated_cost_usd, 0.0001625, 1e-12);
+        assert_approx_eq(
+            stamped_e2b.cost.catalog_estimated_cost_usd,
+            0.0001625,
+            1e-12,
+        );
         assert!(compute_cost_drift(&stamped_e2b.cost).is_none());
 
         // 3. BillingModel::ActiveCpu (Cloudflare Containers):
@@ -348,7 +362,11 @@ mod tests {
         // disk residency: 10.0 * 0.00000007 = 0.00000070
         // total = 0.00002120
         assert_eq!(stamped_cf.cost.billing_model, BillingModel::ActiveCpu);
-        assert_approx_eq(stamped_cf.cost.catalog_estimated_cost_usd, 0.00002120, 1e-12);
+        assert_approx_eq(
+            stamped_cf.cost.catalog_estimated_cost_usd,
+            0.00002120,
+            1e-12,
+        );
 
         // 4. Rate card with base_invocation_usd + CostFloor (min_billable_seconds & min_cost_usd):
         let custom_card = ProviderRateCard {
@@ -463,7 +481,11 @@ mod tests {
         // - 3 cold starts: provision_ms = [100, 200, 300], exec_ms = [10, 20, 30], file_io_ms = [4, 6, 8], teardown_ms = [15, 25, 35]
         // - 1 warm start: provision_ms = [40], exec_ms = [50], file_io_ms = [10], teardown_ms = [45]
         // - 1 failed exec (`ExecTimeout`): exec_ms = [500]
-        let cold_samples = [(100_u64, 10_u64, 4_u64, 15_u64), (200, 20, 6, 25), (300, 30, 8, 35)];
+        let cold_samples = [
+            (100_u64, 10_u64, 4_u64, 15_u64),
+            (200, 20, 6, 25),
+            (300, 30, 8, 35),
+        ];
         for (idx, (prov, exec, fio, tear)) in cold_samples.into_iter().enumerate() {
             let mut rcpt = sample_receipt(
                 "cloudflare",
@@ -675,11 +697,7 @@ mod tests {
             0.0040,
             1e-12,
         );
-        assert_approx_eq(
-            cmd_summary.observed_cost_drift_usd.unwrap(),
-            0.0005,
-            1e-12,
-        );
+        assert_approx_eq(cmd_summary.observed_cost_drift_usd.unwrap(), 0.0005, 1e-12);
 
         let worker_summary = &summaries[1];
         assert_eq!(worker_summary.provider, "cloudflare");
@@ -777,12 +795,13 @@ mod tests {
             .expect("build HttpReceiptSink from config");
 
         // Debug representation of HttpReceiptSink must redact bearer token.
-        let direct_http = HttpReceiptSink::new(format!("{}/v1/receipts?secret={bearer}", server.uri()))
-            .unwrap()
-            .with_bearer_token(bearer)
-            .unwrap()
-            .with_timeout(Duration::from_secs(2))
-            .unwrap();
+        let direct_http =
+            HttpReceiptSink::new(format!("{}/v1/receipts?secret={bearer}", server.uri()))
+                .unwrap()
+                .with_bearer_token(bearer)
+                .unwrap()
+                .with_timeout(Duration::from_secs(2))
+                .unwrap();
         let debug_str = format!("{direct_http:?}");
         assert!(!debug_str.contains(bearer));
         assert!(debug_str.contains("[REDACTED]"));

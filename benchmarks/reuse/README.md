@@ -20,7 +20,7 @@ The client uploads a small shell script and runs two arithmetic checks. Once it 
 
 Two 20-second tests separated by a five-second pause illustrate the tradeoff. At the same machine size on Namespace macOS, **one 45-second instance consumes one billable minute**. Two separate 20-second instances consume two. This calculation assumes those durations cover the entire billable instance lifetimes. On Boat.dev, the same decision can depend on how many starts the account has already used. [Namespace compute pricing](https://namespace.so/pricing) · [Boat pricing](https://docs.boat.dev/pricing)
 
-Each provider documents its own meter. These terms were checked November 29–30, 2026. Actual cloud costs for this experiment still need provider usage records.
+Each provider documents its own meter. These terms were checked November 29–December 2, 2026. Actual cloud costs for this experiment still need provider usage records.
 
 | Adapter | What changes the comparison | Evidence to collect with a run |
 | --- | --- | --- |
@@ -34,6 +34,7 @@ Each provider documents its own meter. These terms were checked November 29–30
 | Tensorlake | Paid plans meter active CPU with a floor of 20% of allocated vCPU. RAM and disk accrue while running. Suspended snapshots have a storage rate. | Record the plan, allocation, and whether the sandbox stayed running or entered suspension during the gap. [Tensorlake pricing](https://www.tensorlake.ai/pricing) |
 | Boat.dev | Creating, resuming, and forking each consume a start. After the included allowance, the first overage tier is $0.03 per start. The default 4-vCPU, 8-GB VM lists at $0.036/hour. | Record the VM size and how many starts incurred an overage. [Boat pricing](https://docs.boat.dev/pricing) |
 | Namespace macOS | Compute usage depends on machine size (at least `6 vCPU / 14 GiB` on Apple Silicon, which Hourglass records as the effective receipt shape), the macOS multiplier, and a one-minute minimum per instance. | Pin the macOS image, record the Xcode version and machine size, and report time to the first passing Apple build test alongside billed unit minutes. [Namespace compute pricing](https://namespace.so/pricing) · [Namespace macOS environments](https://namespace.so/) |
+| Smol Machines | Running machines incur a `$0.04/machine-hour` alive slot fee (with a one-minute minimum) alongside active consumed vCPU (`$0.05/vCPU-hour`) and elastic resident-set (RSS) memory (`$0.0162/GB-hour`), plus `$0.0001/GB-hour` disk. Stopping or pausing ends the slot and active compute charges while retaining disk. | Record alive machine-seconds, active `cpuMillis` and billed RSS `memoryMb`, whether the machine stayed started or paused across the gap, and per-machine `GET /v1/machines/{id}/usage` `totalMicros`. [Smol Machines pricing](https://api.smolmachines.com/v1/pricing) |
 
 ## Reproduce the Docker run
 

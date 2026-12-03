@@ -11,16 +11,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
 use futures::stream::{self, Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{DEFAULT_PRICING_CATALOG_VERSION, PricingCatalog};
+use crate::config::{PricingCatalog, DEFAULT_PRICING_CATALOG_VERSION};
 use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError};
-use crate::traits::{
-    CredentialSource, ProviderCredentials, RequestAuthContext, SandboxProvider,
-};
+use crate::traits::{CredentialSource, ProviderCredentials, RequestAuthContext, SandboxProvider};
 use crate::types::{
     BillingModel, CapabilityDescriptor, CreateSandboxRequest, EgressCapability, EgressPolicy,
     ExecOutput, ExecRequest, ExecStreamEvent, FileReadResponse, FileWriteRequest, IsolationTier,
@@ -141,7 +139,11 @@ impl CloudflareProvider {
             return Err(parse_bridge_http_error(response, DiagnosticStep::Status).await);
         }
         let body: BridgeHealthResponse = response.json().await.map_err(|_| {
-            HourglassError::provider(PROVIDER_ID, FailureCode::Provider5xx, DiagnosticStep::Status)
+            HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::Provider5xx,
+                DiagnosticStep::Status,
+            )
         })?;
         Ok(body.ok)
     }
@@ -154,7 +156,8 @@ impl CloudflareProvider {
         sandbox_id: &str,
         req: &ExecRequest,
     ) -> Result<ExecEventStream, HourglassError> {
-        let resources_spec = self.ensure_command_sandbox_resources(sandbox_id, DiagnosticStep::Exec)?;
+        let resources_spec =
+            self.ensure_command_sandbox_resources(sandbox_id, DiagnosticStep::Exec)?;
         validate_sandbox_id_segment(sandbox_id, DiagnosticStep::Exec).map_err(|err| {
             self.attach_failure_receipt(
                 err,
@@ -165,7 +168,10 @@ impl CloudflareProvider {
             )
         })?;
 
-        if req.argv.is_empty() || req.argv[0].is_empty() || req.argv.iter().any(|a| a.contains('\0')) {
+        if req.argv.is_empty()
+            || req.argv[0].is_empty()
+            || req.argv.iter().any(|a| a.contains('\0'))
+        {
             let err = HourglassError::provider(
                 PROVIDER_ID,
                 FailureCode::InternalError,
@@ -326,7 +332,13 @@ impl CloudflareProvider {
             .credential_source
             .resolve(PROVIDER_ID, &RequestAuthContext::default())
             .map_err(|err| {
-                self.attach_failure_receipt(err, sandbox_id.clone(), mode, operation, resources_spec)
+                self.attach_failure_receipt(
+                    err,
+                    sandbox_id.clone(),
+                    mode,
+                    operation,
+                    resources_spec,
+                )
             })?;
 
         match creds {
@@ -358,13 +370,7 @@ impl CloudflareProvider {
                     FailureCode::AuthFailed,
                     DiagnosticStep::Auth,
                 );
-                Err(self.attach_failure_receipt(
-                    err,
-                    sandbox_id,
-                    mode,
-                    operation,
-                    resources_spec,
-                ))
+                Err(self.attach_failure_receipt(err, sandbox_id, mode, operation, resources_spec))
             }
         }
     }
@@ -584,11 +590,8 @@ impl SandboxProvider for CloudflareProvider {
         let parsed: BridgeCreateResponse = match response.json().await {
             Ok(body) => body,
             Err(_) => {
-                let err = HourglassError::provider(
-                    PROVIDER_ID,
-                    FailureCode::Provider5xx,
-                    fallback_step,
-                );
+                let err =
+                    HourglassError::provider(PROVIDER_ID, FailureCode::Provider5xx, fallback_step);
                 return Err(self.attach_failure_receipt(
                     err,
                     None,
@@ -641,7 +644,8 @@ impl SandboxProvider for CloudflareProvider {
         sandbox_id: &str,
         req: &ExecRequest,
     ) -> Result<OutcomeEnvelope<ExecOutput>, HourglassError> {
-        let resources_spec = self.ensure_command_sandbox_resources(sandbox_id, DiagnosticStep::Exec)?;
+        let resources_spec =
+            self.ensure_command_sandbox_resources(sandbox_id, DiagnosticStep::Exec)?;
         validate_sandbox_id_segment(sandbox_id, DiagnosticStep::Exec).map_err(|err| {
             self.attach_failure_receipt(
                 err,
@@ -652,7 +656,10 @@ impl SandboxProvider for CloudflareProvider {
             )
         })?;
 
-        if req.argv.is_empty() || req.argv[0].is_empty() || req.argv.iter().any(|a| a.contains('\0')) {
+        if req.argv.is_empty()
+            || req.argv[0].is_empty()
+            || req.argv.iter().any(|a| a.contains('\0'))
+        {
             let err = HourglassError::provider(
                 PROVIDER_ID,
                 FailureCode::InternalError,
@@ -1548,9 +1555,9 @@ fn build_cloudflare_receipt(
     outcome: ReceiptOutcome,
 ) -> Receipt {
     let resources = ReceiptResources::from_spec_and_duration_ms(resources_spec, active_cpu_ms);
-    let cost = match pricing_catalog.and_then(|cat| {
-        cat.build_receipt_cost(PROVIDER_ID, &resources, None).ok()
-    }) {
+    let cost = match pricing_catalog
+        .and_then(|cat| cat.build_receipt_cost(PROVIDER_ID, &resources, None).ok())
+    {
         Some(mut built) => {
             built.billing_model = BillingModel::ActiveCpu;
             built
@@ -1622,7 +1629,10 @@ fn map_reqwest_error(err: &reqwest::Error, step: DiagnosticStep) -> HourglassErr
     HourglassError::provider(PROVIDER_ID, code, step)
 }
 
-fn validate_sandbox_id_segment(sandbox_id: &str, step: DiagnosticStep) -> Result<(), HourglassError> {
+fn validate_sandbox_id_segment(
+    sandbox_id: &str,
+    step: DiagnosticStep,
+) -> Result<(), HourglassError> {
     if sandbox_id.is_empty()
         || sandbox_id.len() > 128
         || !sandbox_id.as_bytes()[0].is_ascii_alphanumeric()
@@ -1643,8 +1653,13 @@ fn validate_sandbox_id_segment(sandbox_id: &str, step: DiagnosticStep) -> Result
 /// rejecting `..`, `.`, empty segments, absolute paths outside `/workspace/`, backslashes,
 /// percent-encoded traversal tokens, and null bytes locally before any network call.
 fn normalize_workspace_rel_path(raw_path: &str) -> Result<String, HourglassError> {
-    let invalid =
-        || HourglassError::provider(PROVIDER_ID, FailureCode::FileIoError, DiagnosticStep::FileIo);
+    let invalid = || {
+        HourglassError::provider(
+            PROVIDER_ID,
+            FailureCode::FileIoError,
+            DiagnosticStep::FileIo,
+        )
+    };
 
     if raw_path.is_empty() || raw_path.contains('\0') || raw_path.contains('\\') {
         return Err(invalid());
@@ -1828,15 +1843,15 @@ fn parse_sse_block(
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use serde_json::{Value, json};
+    use serde_json::{json, Value};
     use wiremock::matchers::{method, path, path_regex};
     use wiremock::{Mock, MockServer, Request as WireRequest, Respond, ResponseTemplate};
 
     use super::*;
     use crate::config::HourglassConfig;
     use crate::conformance::{
-        DEFAULT_CANARY_SECRET, assert_error_no_canary_leak, assert_no_canary_leak,
-        run_canary_scrubbing_conformance, run_mode_aware_conformance,
+        assert_error_no_canary_leak, assert_no_canary_leak, run_canary_scrubbing_conformance,
+        run_mode_aware_conformance, DEFAULT_CANARY_SECRET,
     };
     use crate::traits::EnvConfigCredentialSource;
     use crate::types::MeasurementVantage;
@@ -1902,7 +1917,9 @@ mod tests {
                         "control-plane key name must never enter guest env"
                     );
                     assert!(
-                        !v.as_str().unwrap_or_default().contains(&self.expected_api_key),
+                        !v.as_str()
+                            .unwrap_or_default()
+                            .contains(&self.expected_api_key),
                         "control-plane bearer token must never enter guest env values"
                     );
                 }
@@ -2202,7 +2219,8 @@ mod tests {
 
     #[test]
     fn capabilities_match_cloudflare_containers_spec() {
-        let cred = make_credential_source("https://sandbox.example.workers.dev", TEST_SANDBOX_API_KEY);
+        let cred =
+            make_credential_source("https://sandbox.example.workers.dev", TEST_SANDBOX_API_KEY);
         let provider = CloudflareProvider::new(cred);
         let caps = provider.capabilities();
 
@@ -2231,10 +2249,8 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = CloudflareProvider::new(make_credential_source(
-            &server.uri(),
-            TEST_SANDBOX_API_KEY,
-        ));
+        let provider =
+            CloudflareProvider::new(make_credential_source(&server.uri(), TEST_SANDBOX_API_KEY));
 
         assert!(provider.check_health().await.expect("bridge health check"));
 
@@ -2352,10 +2368,8 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = CloudflareProvider::new(make_credential_source(
-            &server.uri(),
-            TEST_SANDBOX_API_KEY,
-        ));
+        let provider =
+            CloudflareProvider::new(make_credential_source(&server.uri(), TEST_SANDBOX_API_KEY));
 
         let mut none_req = CreateSandboxRequest::command("cloudflare/sandbox:bookworm");
         none_req.egress = EgressPolicy::None;
@@ -2387,13 +2401,13 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = CloudflareProvider::new(make_credential_source(
-            &server.uri(),
-            TEST_SANDBOX_API_KEY,
-        ));
+        let provider =
+            CloudflareProvider::new(make_credential_source(&server.uri(), TEST_SANDBOX_API_KEY));
 
         let created = provider
-            .create(&CreateSandboxRequest::command("cloudflare/sandbox:bookworm"))
+            .create(&CreateSandboxRequest::command(
+                "cloudflare/sandbox:bookworm",
+            ))
             .await
             .unwrap();
         let sandbox_id = &created.data.sandbox_id;
@@ -2458,11 +2472,9 @@ mod tests {
             .await;
 
         let catalog = PricingCatalog::builtin().expect("builtin providers.toml");
-        let provider = CloudflareProvider::new(make_credential_source(
-            &server.uri(),
-            TEST_SANDBOX_API_KEY,
-        ))
-        .with_pricing_catalog(catalog.clone());
+        let provider =
+            CloudflareProvider::new(make_credential_source(&server.uri(), TEST_SANDBOX_API_KEY))
+                .with_pricing_catalog(catalog.clone());
 
         let mut create_req = CreateSandboxRequest::command("cloudflare/sandbox:bookworm");
         create_req.resources = ResourceSpec {
@@ -2475,13 +2487,16 @@ mod tests {
         assert!(!created.receipt.cold_start);
         assert_eq!(created.receipt.timings.provision_ms, Some(10));
         assert_eq!(created.receipt.cost.billing_model, BillingModel::ActiveCpu);
-        assert_eq!(created.receipt.cost.pricing_catalog_version, "2026.11.2");
+        assert_eq!(created.receipt.cost.pricing_catalog_version, "2026.12.1");
 
         // Simulate idle wall-clock time between create and exec; active-CPU accounting must NOT include it.
         tokio::time::sleep(Duration::from_millis(80)).await;
 
         let exec_env = provider
-            .exec(&created.data.sandbox_id, &ExecRequest::new(["echo", "active-cpu"]))
+            .exec(
+                &created.data.sandbox_id,
+                &ExecRequest::new(["echo", "active-cpu"]),
+            )
             .await
             .unwrap();
         assert_eq!(exec_env.receipt.timings.exec_ms, Some(50));
@@ -2508,11 +2523,9 @@ mod tests {
         assert_eq!(destroyed.receipt.cost.catalog_estimated_cost_usd, 0.0);
 
         // Optional catalog disabled (`without_pricing_catalog`) still stamps ActiveCpu with 0.0 estimate
-        let no_cat_provider = CloudflareProvider::new(make_credential_source(
-            &server.uri(),
-            TEST_SANDBOX_API_KEY,
-        ))
-        .without_pricing_catalog();
+        let no_cat_provider =
+            CloudflareProvider::new(make_credential_source(&server.uri(), TEST_SANDBOX_API_KEY))
+                .without_pricing_catalog();
         let created2 = no_cat_provider.create(&create_req).await.unwrap();
         assert_eq!(created2.receipt.cost.billing_model, BillingModel::ActiveCpu);
         assert_eq!(created2.receipt.cost.catalog_estimated_cost_usd, 0.0);
@@ -2526,12 +2539,12 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = CloudflareProvider::new(make_credential_source(
-            &server.uri(),
-            TEST_SANDBOX_API_KEY,
-        ));
+        let provider =
+            CloudflareProvider::new(make_credential_source(&server.uri(), TEST_SANDBOX_API_KEY));
         let created = provider
-            .create(&CreateSandboxRequest::command("cloudflare/sandbox:bookworm"))
+            .create(&CreateSandboxRequest::command(
+                "cloudflare/sandbox:bookworm",
+            ))
             .await
             .unwrap();
         let sandbox_id = &created.data.sandbox_id;
@@ -2640,7 +2653,10 @@ mod tests {
             let rcpt = err.receipt().expect("worker failure receipt attached");
             assert_eq!(rcpt.mode, WorkloadMode::Worker);
             assert_eq!(rcpt.measurement_vantage, MeasurementVantage::OutOfBand);
-            assert_eq!(rcpt.outcome.failure_code, Some(FailureCode::WorkerNeverReady));
+            assert_eq!(
+                rcpt.outcome.failure_code,
+                Some(FailureCode::WorkerNeverReady)
+            );
         }
 
         {

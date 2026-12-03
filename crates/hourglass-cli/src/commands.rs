@@ -10,8 +10,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
 use clap::{Args, Subcommand, ValueEnum};
 use hourglass_core::adapters::blaxel::BlaxelProvider;
 use hourglass_core::adapters::boat::BoatProvider;
@@ -25,34 +25,35 @@ use hourglass_core::adapters::e2b::E2bProvider;
 use hourglass_core::adapters::fly::FlyProvider;
 use hourglass_core::adapters::modal::ModalProvider;
 use hourglass_core::adapters::namespace::NamespaceProvider;
+use hourglass_core::adapters::smolmachines::SmolMachinesProvider;
 use hourglass_core::adapters::tensorlake::TensorlakeProvider;
 use hourglass_core::router::SandboxRouter;
 use hourglass_core::telemetry::{
-    LocalLedgerSink, MultiReceiptSink, NoopReceiptSink, is_safe_receipt_identifier,
-    sink_from_config,
+    is_safe_receipt_identifier, sink_from_config, LocalLedgerSink, MultiReceiptSink,
+    NoopReceiptSink,
 };
 use hourglass_core::{
     BillingModel, CapabilityDescriptor, ConfigErrorKind, CreateSandboxRequest, CredentialSource,
-    DEFAULT_PRICING_CATALOG_VERSION, DiagnosticStep, EgressPolicy, EnvConfigCredentialSource,
-    ExecOutput, ExecRequest, FailureCode, FileReadResponse, FileWriteRequest, HourglassConfig,
-    HourglassError, IsolationTier, OsEnvironment, OutcomeEnvelope, PricingCatalog,
-    ProviderCredentials, ProviderRateCard, Receipt, ReceiptCost, ReceiptOutcome, ReceiptResources,
-    ReceiptSink, ReceiptTimings, RequestAuthContext, ResourceSpec, RoutingStrategySpec,
-    SandboxHandle, SandboxOperation, SandboxProvider, SandboxState, SandboxStatus, SecretEnvMap,
-    TelemetrySinkKind, WorkloadMode,
+    DiagnosticStep, EgressPolicy, EnvConfigCredentialSource, ExecOutput, ExecRequest, FailureCode,
+    FileReadResponse, FileWriteRequest, HourglassConfig, HourglassError, IsolationTier,
+    OsEnvironment, OutcomeEnvelope, PricingCatalog, ProviderCredentials, ProviderRateCard, Receipt,
+    ReceiptCost, ReceiptOutcome, ReceiptResources, ReceiptSink, ReceiptTimings, RequestAuthContext,
+    ResourceSpec, RoutingStrategySpec, SandboxHandle, SandboxOperation, SandboxProvider,
+    SandboxState, SandboxStatus, SecretEnvMap, TelemetrySinkKind, WorkloadMode,
+    DEFAULT_PRICING_CATALOG_VERSION,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::format::{
-    CliWorkloadMode, EnvelopeOutputFormat, ProviderRosterEntry, ProvidersReportJson,
-    TableOutputFormat, format_outcome_envelope, format_providers_report,
+    format_outcome_envelope, format_providers_report, CliWorkloadMode, EnvelopeOutputFormat,
+    ProviderRosterEntry, ProvidersReportJson, TableOutputFormat,
 };
 
 /// Default runtime configuration path checked in the working directory when `--config` is omitted.
 pub const DEFAULT_CONFIG_PATH: &str = "hourglass.toml";
 
 /// Canonical built-in provider IDs in display order.
-pub const CANONICAL_PROVIDER_IDS: [&str; 10] = [
+pub const CANONICAL_PROVIDER_IDS: [&str; 11] = [
     "docker",
     "fly",
     "e2b",
@@ -63,6 +64,7 @@ pub const CANONICAL_PROVIDER_IDS: [&str; 10] = [
     "tensorlake",
     "boat",
     "namespace",
+    "smolmachines",
 ];
 
 const CLI_SANDBOX_STATE_FILENAME: &str = "cli_sandboxes.json";
@@ -459,7 +461,10 @@ impl CliSandboxStateStore {
         }
     }
 
-    fn write_all(&self, map: &BTreeMap<String, PersistedSandboxRecord>) -> Result<(), HourglassError> {
+    fn write_all(
+        &self,
+        map: &BTreeMap<String, PersistedSandboxRecord>,
+    ) -> Result<(), HourglassError> {
         if let Some(parent) = self.path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)
@@ -475,7 +480,9 @@ impl CliSandboxStateStore {
 
 /// Loads `HourglassConfig` from an explicit `--config` path, `./hourglass.toml` if present,
 /// or `HourglassConfig::default()`.
-pub fn load_runtime_config(explicit_path: Option<&Path>) -> Result<HourglassConfig, HourglassError> {
+pub fn load_runtime_config(
+    explicit_path: Option<&Path>,
+) -> Result<HourglassConfig, HourglassError> {
     if let Some(path) = explicit_path {
         return HourglassConfig::from_path(path);
     }
@@ -535,6 +542,7 @@ pub fn build_providers_report(
     probe_cfg.providers.tensorlake.enabled = true;
     probe_cfg.providers.boat.enabled = true;
     probe_cfg.providers.namespace.enabled = true;
+    probe_cfg.providers.smolmachines.enabled = true;
 
     let probe_creds = match env_overrides {
         Some(map) => EnvConfigCredentialSource::with_env_map(probe_cfg, map)?,
@@ -552,6 +560,7 @@ pub fn build_providers_report(
         TensorlakeProvider::default_capabilities(),
         BoatProvider::default_capabilities(),
         NamespaceProvider::default_capabilities(),
+        SmolMachinesProvider::default_capabilities(),
     ];
 
     let ctx = RequestAuthContext::default();
@@ -561,18 +570,19 @@ pub fn build_providers_report(
         let id = caps.provider_id.clone();
         let enabled = config.is_provider_enabled(&id);
         let configured = probe_creds.resolve(&id, &ctx).is_ok();
-        let rate_card = catalog.providers.get(&id).cloned().unwrap_or(ProviderRateCard {
-            display_name: Some(id.clone()),
-            billing_model: BillingModel::Local,
-            vcpu_per_second_usd: 0.0,
-            memory_gb_per_second_usd: 0.0,
-            disk_gb_per_second_usd: 0.0,
-            base_invocation_usd: 0.0,
-        });
-        let display_name = rate_card
-            .display_name
-            .clone()
-            .unwrap_or_else(|| id.clone());
+        let rate_card = catalog
+            .providers
+            .get(&id)
+            .cloned()
+            .unwrap_or(ProviderRateCard {
+                display_name: Some(id.clone()),
+                billing_model: BillingModel::Local,
+                vcpu_per_second_usd: 0.0,
+                memory_gb_per_second_usd: 0.0,
+                disk_gb_per_second_usd: 0.0,
+                base_invocation_usd: 0.0,
+            });
+        let display_name = rate_card.display_name.clone().unwrap_or_else(|| id.clone());
         let billing_model = rate_card.billing_model;
 
         entries.push(ProviderRosterEntry {
@@ -727,7 +737,10 @@ impl StatelessCliDockerProvider {
         let cost = self
             .catalog
             .as_ref()
-            .and_then(|cat| cat.build_receipt_cost(DOCKER_PROVIDER_ID, &resources, None).ok())
+            .and_then(|cat| {
+                cat.build_receipt_cost(DOCKER_PROVIDER_ID, &resources, None)
+                    .ok()
+            })
             .unwrap_or(ReceiptCost {
                 billing_model: BillingModel::Local,
                 pricing_catalog_version: DEFAULT_PRICING_CATALOG_VERSION.to_string(),
@@ -1431,6 +1444,7 @@ pub fn build_cli_providers(
             "tensorlake" => effective_cfg.providers.tensorlake.enabled = true,
             "boat" => effective_cfg.providers.boat.enabled = true,
             "namespace" => effective_cfg.providers.namespace.enabled = true,
+            "smolmachines" => effective_cfg.providers.smolmachines.enabled = true,
             other => {
                 return Err(HourglassError::config(ConfigErrorKind::UnknownProvider {
                     provider_id: other.to_string(),
@@ -1439,8 +1453,9 @@ pub fn build_cli_providers(
         }
     }
 
-    let creds: Arc<dyn CredentialSource> =
-        Arc::new(EnvConfigCredentialSource::from_config(effective_cfg.clone())?);
+    let creds: Arc<dyn CredentialSource> = Arc::new(EnvConfigCredentialSource::from_config(
+        effective_cfg.clone(),
+    )?);
     let mut providers: Vec<Arc<dyn SandboxProvider>> = Vec::new();
 
     if effective_cfg.providers.docker.enabled {
@@ -1508,6 +1523,13 @@ pub fn build_cli_providers(
             Some(catalog.clone()),
         )));
     }
+    if effective_cfg.providers.smolmachines.enabled {
+        providers.push(Arc::new(SmolMachinesProvider::with_config(
+            Arc::clone(&creds),
+            effective_cfg.providers.smolmachines.clone(),
+            Some(catalog.clone()),
+        )));
+    }
 
     Ok(providers)
 }
@@ -1524,9 +1546,8 @@ pub fn build_cli_sink_and_state_store(
         return Ok((sink, store));
     }
 
-    let configured_sink = sink_from_config(&config.telemetry).unwrap_or_else(|_| {
-        Arc::new(NoopReceiptSink)
-    });
+    let configured_sink =
+        sink_from_config(&config.telemetry).unwrap_or_else(|_| Arc::new(NoopReceiptSink));
     let store = if config.telemetry.sink == TelemetrySinkKind::LocalLedger {
         CliSandboxStateStore::from_ledger_path(&config.telemetry.ledger_path)
     } else {
@@ -1611,12 +1632,13 @@ pub async fn run_sandbox_with_router(
             req.capabilities.min_isolation_tier = create_args.min_isolation.map(Into::into);
             req.capabilities.os_environment = create_args.os.map(Into::into);
 
-            let strategy_override = create_args
-                .provider
-                .as_ref()
-                .map(|p| RoutingStrategySpec::Explicit {
-                    provider: p.trim().to_string(),
-                });
+            let strategy_override =
+                create_args
+                    .provider
+                    .as_ref()
+                    .map(|p| RoutingStrategySpec::Explicit {
+                        provider: p.trim().to_string(),
+                    });
 
             let envelope = match mode {
                 WorkloadMode::Command => router.create(&req, strategy_override.as_ref()).await?,
@@ -1862,8 +1884,8 @@ pub fn combine_ledger_with_configured_sink(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
     use tempfile::TempDir;
     use wiremock::matchers::{bearer_token, method, path};
     use wiremock::{Mock, MockServer, Request as WireRequest, Respond, ResponseTemplate};
@@ -1874,8 +1896,7 @@ mod tests {
         "/namespace.cloud.compute.v1beta.ComputeService/DescribeInstance";
     const DESTROY_INSTANCE_PATH: &str =
         "/namespace.cloud.compute.v1beta.ComputeService/DestroyInstance";
-    const RUN_COMMAND_PATH: &str =
-        "/namespace.cloud.compute.v1beta.CommandService/RunCommandSync";
+    const RUN_COMMAND_PATH: &str = "/namespace.cloud.compute.v1beta.CommandService/RunCommandSync";
 
     #[tokio::test]
     async fn namespace_cli_invocations_recover_distinct_command_endpoint_across_fresh_routers() {
@@ -1973,8 +1994,9 @@ mod tests {
                     let dest = cmd.rsplit(" > ").next().unwrap().trim_matches('\'');
                     let bytes = BASE64_STANDARD.decode(b64_part.as_bytes()).unwrap();
                     self.0.lock().unwrap().insert(dest.to_string(), bytes);
-                    ResponseTemplate::new(200)
-                        .set_body_json(serde_json::json!({ "exitStatus": { "code": 0 }, "stdout": "" }))
+                    ResponseTemplate::new(200).set_body_json(
+                        serde_json::json!({ "exitStatus": { "code": 0 }, "stdout": "" }),
+                    )
                 } else {
                     let bytes = self
                         .0
@@ -2009,10 +2031,8 @@ mod tests {
             let mut cfg = HourglassConfig::default();
             cfg.providers.namespace.enabled = true;
             cfg.providers.namespace.api_base_url = Some(control_server.uri());
-            let env_map = BTreeMap::from([(
-                "NAMESPACE_API_TOKEN".to_string(),
-                NS_TOKEN.to_string(),
-            )]);
+            let env_map =
+                BTreeMap::from([("NAMESPACE_API_TOKEN".to_string(), NS_TOKEN.to_string())]);
             let creds: Arc<dyn CredentialSource> =
                 Arc::new(EnvConfigCredentialSource::with_env_map(cfg.clone(), env_map).unwrap());
             let ns_provider: Arc<dyn SandboxProvider> = Arc::new(NamespaceProvider::with_config(
@@ -2344,7 +2364,9 @@ mod tests {
                     .split_once(MARKER_BEGIN)
                     .and_then(|(_, rest)| rest.split_once(MARKER_END))
                     .map(|(json_body, _)| json_body.trim().to_string())
-                    .unwrap_or_else(|| panic!("missing JSON markers in child `{op_owned}` stdout:\n{stdout}"))
+                    .unwrap_or_else(|| {
+                        panic!("missing JSON markers in child `{op_owned}` stdout:\n{stdout}")
+                    })
             }
         };
 

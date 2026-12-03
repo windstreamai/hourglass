@@ -19,20 +19,20 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::config::{DEFAULT_PRICING_CATALOG_VERSION, E2bProviderConfig, PricingCatalog};
+use crate::config::{E2bProviderConfig, PricingCatalog, DEFAULT_PRICING_CATALOG_VERSION};
 use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError};
 use crate::traits::{CredentialSource, ProviderCredentials, RequestAuthContext, SandboxProvider};
 use crate::types::{
     BillingModel, CapabilityDescriptor, CreateSandboxRequest, EgressCapability, ExecOutput,
-    ExecRequest, FileReadResponse, FileWriteRequest, IsolationTier, OsEnvironment,
-    OutcomeEnvelope, Receipt, ReceiptCost, ReceiptOutcome, ReceiptResources, ReceiptTimings,
-    ResourceSpec, SandboxHandle, SandboxOperation, SandboxState, SandboxStatus, WorkloadMode,
+    ExecRequest, FileReadResponse, FileWriteRequest, IsolationTier, OsEnvironment, OutcomeEnvelope,
+    Receipt, ReceiptCost, ReceiptOutcome, ReceiptResources, ReceiptTimings, ResourceSpec,
+    SandboxHandle, SandboxOperation, SandboxState, SandboxStatus, WorkloadMode,
 };
 
 /// Canonical provider identifier for the E2B adapter.
@@ -482,10 +482,7 @@ impl E2bProvider {
         request: reqwest::RequestBuilder,
         session: &SandboxSessionMeta,
     ) -> reqwest::RequestBuilder {
-        let request = request.header(
-            reqwest::header::AUTHORIZATION,
-            DEFAULT_ENVD_USER_BASIC_AUTH,
-        );
+        let request = request.header(reqwest::header::AUTHORIZATION, DEFAULT_ENVD_USER_BASIC_AUTH);
         if let Some(token) = session
             .envd_access_token
             .as_deref()
@@ -1410,7 +1407,9 @@ impl SandboxProvider for E2bProvider {
             .active_duration_ms
             .or_else(|| {
                 detail.started_at.and_then(|started_at| {
-                    let delta = Utc::now().signed_duration_since(started_at).num_milliseconds();
+                    let delta = Utc::now()
+                        .signed_duration_since(started_at)
+                        .num_milliseconds();
                     u64::try_from(delta.max(0)).ok()
                 })
             })
@@ -1953,18 +1952,18 @@ fn elapsed_millis(started: Instant) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
 
-    use serde_json::{Value, json};
+    use serde_json::{json, Value};
     use wiremock::matchers::{any, method, path};
     use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
     use super::*;
     use crate::config::HourglassConfig;
     use crate::conformance::{
-        DEFAULT_CANARY_SECRET, assert_error_no_canary_leak, assert_no_canary_leak,
-        run_canary_scrubbing_conformance, run_mode_aware_conformance,
+        assert_error_no_canary_leak, assert_no_canary_leak, run_canary_scrubbing_conformance,
+        run_mode_aware_conformance, DEFAULT_CANARY_SECRET,
     };
     use crate::traits::EnvConfigCredentialSource;
     use crate::types::MeasurementVantage;
@@ -2040,25 +2039,23 @@ mod tests {
                     }
                     // Control-plane API key must NEVER appear inside guest `envVars`.
                     assert!(
-                        !env_vars.values().any(|v| v.contains(&self.expected_api_key)),
+                        !env_vars
+                            .values()
+                            .any(|v| v.contains(&self.expected_api_key)),
                         "E2B_API_KEY leaked into guest envVars payload"
                     );
 
                     let idx = self.state.next_id.fetch_add(1, Ordering::SeqCst) + 1;
                     let sbx_id = format!("sbx_e2b_{idx:04}");
-                    self.state
-                        .sandboxes
-                        .lock()
-                        .expect("mock lock")
-                        .insert(
-                            sbx_id.clone(),
-                            MockSandboxRecord {
-                                template_id: template_id.clone(),
-                                state: "running".to_string(),
-                                files: BTreeMap::new(),
-                                created_env_vars: env_vars,
-                            },
-                        );
+                    self.state.sandboxes.lock().expect("mock lock").insert(
+                        sbx_id.clone(),
+                        MockSandboxRecord {
+                            template_id: template_id.clone(),
+                            state: "running".to_string(),
+                            files: BTreeMap::new(),
+                            created_env_vars: env_vars,
+                        },
+                    );
 
                     return ResponseTemplate::new(201).set_body_json(json!({
                         "sandboxID": sbx_id,
@@ -2110,7 +2107,10 @@ mod tests {
             }
 
             // Data-plane `envd` routes (`/process.Process/Start` and `/files`)
-            if req_path == "/process.Process/Start" || req_path == "/commands" || req_path == "/files" {
+            if req_path == "/process.Process/Start"
+                || req_path == "/commands"
+                || req_path == "/files"
+            {
                 // Verify two-plane separation: control-plane `X-API-Key` is NOT sent to guest `envd`,
                 // while `X-Access-Token` carries `envdAccessToken` and `Authorization` carries Basic user.
                 assert!(
@@ -2202,11 +2202,11 @@ mod tests {
                             .get("Content-Type")
                             .and_then(|v| v.to_str().ok())
                             .unwrap_or("");
-                        let extracted = match extract_multipart_file_bytes(content_type, &request.body)
-                        {
-                            Some(bytes) => bytes,
-                            None => return ResponseTemplate::new(400),
-                        };
+                        let extracted =
+                            match extract_multipart_file_bytes(content_type, &request.body) {
+                                Some(bytes) => bytes,
+                                None => return ResponseTemplate::new(400),
+                            };
                         let mut guard = self.state.sandboxes.lock().expect("mock lock");
                         if let Some((_, rec)) = guard.iter_mut().next_back() {
                             rec.files.insert(file_path.clone(), extracted);
@@ -2221,8 +2221,7 @@ mod tests {
                         let guard = self.state.sandboxes.lock().expect("mock lock");
                         if let Some((_, rec)) = guard.iter().next_back() {
                             if let Some(bytes) = rec.files.get(&file_path) {
-                                return ResponseTemplate::new(200)
-                                    .set_body_bytes(bytes.clone());
+                                return ResponseTemplate::new(200).set_body_bytes(bytes.clone());
                             }
                         }
                         return ResponseTemplate::new(404).set_body_json(json!({
@@ -2241,10 +2240,18 @@ mod tests {
         if argv.len() >= 3 && argv[1] == "-c" {
             let script = argv[2].trim();
             if let Some(rest) = script.strip_prefix("printf ") {
-                return rest.trim_matches('\'').trim_matches('"').as_bytes().to_vec();
+                return rest
+                    .trim_matches('\'')
+                    .trim_matches('"')
+                    .as_bytes()
+                    .to_vec();
             }
             if let Some(rest) = script.strip_prefix("echo ") {
-                let mut out = rest.trim_matches('\'').trim_matches('"').as_bytes().to_vec();
+                let mut out = rest
+                    .trim_matches('\'')
+                    .trim_matches('"')
+                    .as_bytes()
+                    .to_vec();
                 out.push(b'\n');
                 return out;
             }
@@ -2276,10 +2283,7 @@ mod tests {
         cfg.providers.e2b.enabled = true;
         cfg.providers.e2b.api_base_url = Some(api_base_url.to_string());
 
-        let env_map = BTreeMap::from([(
-            "E2B_API_KEY".to_string(),
-            TEST_E2B_API_KEY.to_string(),
-        )]);
+        let env_map = BTreeMap::from([("E2B_API_KEY".to_string(), TEST_E2B_API_KEY.to_string())]);
         let cred_source = Arc::new(
             EnvConfigCredentialSource::with_env_map(cfg.clone(), env_map)
                 .expect("valid credential source"),
@@ -2370,7 +2374,7 @@ mod tests {
             assert_eq!(rcpt.mode, WorkloadMode::Command);
             assert_eq!(rcpt.measurement_vantage, MeasurementVantage::InPath);
             assert_eq!(rcpt.cost.billing_model, BillingModel::Uptime);
-            assert_eq!(rcpt.cost.pricing_catalog_version, "2026.11.2");
+            assert_eq!(rcpt.cost.pricing_catalog_version, "2026.12.1");
             assert!(rcpt.outcome.ok);
         }
         assert!(receipts[0].timings.provision_ms.is_some());
@@ -2392,10 +2396,16 @@ mod tests {
             .create(&worker_req)
             .await
             .expect_err("direct Worker create must fail");
-        assert_eq!(worker_err.failure_code(), FailureCode::CapabilityUnsatisfied);
+        assert_eq!(
+            worker_err.failure_code(),
+            FailureCode::CapabilityUnsatisfied
+        );
         assert_eq!(worker_err.diagnostic_step(), DiagnosticStep::CapabilityGate);
         assert_eq!(
-            worker_err.receipt().expect("failure receipt").measurement_vantage,
+            worker_err
+                .receipt()
+                .expect("failure receipt")
+                .measurement_vantage,
             MeasurementVantage::OutOfBand
         );
 
@@ -2528,7 +2538,10 @@ mod tests {
         assert_error_no_canary_leak(&err_429, TEST_E2B_API_KEY, "429 error");
         let rcpt_429 = err_429.receipt().expect("429 attaches failure receipt");
         assert!(!rcpt_429.outcome.ok);
-        assert_eq!(rcpt_429.outcome.failure_code, Some(FailureCode::QuotaExceeded));
+        assert_eq!(
+            rcpt_429.outcome.failure_code,
+            Some(FailureCode::QuotaExceeded)
+        );
         assert_eq!(rcpt_429.cost.catalog_estimated_cost_usd, 0.0);
 
         let err_401 = provider.create(&req).await.expect_err("401 fails");

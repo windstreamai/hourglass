@@ -6,13 +6,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
 use futures::future::BoxFuture;
 use futures::stream::{self, StreamExt};
 use hourglass_core::adapters::cloudflare::ExecEventStream;
 use hourglass_core::conformance::{
-    DEFAULT_CANARY_SECRET, FakeFailureInjection, FakeSandboxProvider, assert_no_canary_leak,
+    assert_no_canary_leak, FakeFailureInjection, FakeSandboxProvider, DEFAULT_CANARY_SECRET,
 };
 use hourglass_core::telemetry::{LocalLedgerSink, ReceiptFilter};
 use hourglass_core::{
@@ -23,13 +23,13 @@ use hourglass_core::{
     WorkloadMode,
 };
 use hourglass_server::{
-    ApiErrorResponse, CreateSandboxApiRequest, DestroyAck, ExecStreamChunkPayload,
-    ExecStreamExitPayload, FileReadApiResponse, FileWriteAck, GatewayAuthConfig, GatewayService,
-    HEADER_HOURGLASS_PROVIDER_KEY, HEADER_PROVIDER_API_KEY, HealthResponse, ProvidersListResponse,
-    StatsResponse, StreamingExecBackend, build_openapi_document, openapi_json_string,
-    serve_listener,
+    build_openapi_document, openapi_json_string, serve_listener, ApiErrorResponse,
+    CreateSandboxApiRequest, DestroyAck, ExecStreamChunkPayload, ExecStreamExitPayload,
+    FileReadApiResponse, FileWriteAck, GatewayAuthConfig, GatewayService, HealthResponse,
+    ProvidersListResponse, StatsResponse, StreamingExecBackend, HEADER_HOURGLASS_PROVIDER_KEY,
+    HEADER_PROVIDER_API_KEY,
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
@@ -63,13 +63,9 @@ fn make_test_service_with_providers(
     }
     let catalog = PricingCatalog::builtin().expect("builtin pricing catalog");
     let ledger = Arc::new(LocalLedgerSink::in_memory().expect("in-memory sqlite ledger"));
-    let service = GatewayService::with_ledger_and_providers(
-        cfg,
-        catalog,
-        providers,
-        Arc::clone(&ledger),
-    )
-    .expect("construct GatewayService");
+    let service =
+        GatewayService::with_ledger_and_providers(cfg, catalog, providers, Arc::clone(&ledger))
+            .expect("construct GatewayService");
     (Arc::new(service), ledger)
 }
 
@@ -165,21 +161,11 @@ fn assert_matches_openapi_schema(root_doc: &Value, schema: &Value, instance: &Va
 
         for (k, v) in obj {
             if let Some(prop_schema) = props.and_then(|p| p.get(k)) {
-                assert_matches_openapi_schema(
-                    root_doc,
-                    prop_schema,
-                    v,
-                    &format!("{ctx}.{k}"),
-                );
+                assert_matches_openapi_schema(root_doc, prop_schema, v, &format!("{ctx}.{k}"));
             } else if let Some(Value::Bool(false)) = additional {
                 panic!("unexpected additional property `{k}` at {ctx} in {instance}");
             } else if let Some(add_schema @ Value::Object(_)) = additional {
-                assert_matches_openapi_schema(
-                    root_doc,
-                    add_schema,
-                    v,
-                    &format!("{ctx}.{k}"),
-                );
+                assert_matches_openapi_schema(root_doc, add_schema, v, &format!("{ctx}.{k}"));
             }
         }
     }
@@ -305,7 +291,7 @@ async fn openapi_parity_and_live_schema_validation() {
     let typed_providers: ProvidersListResponse =
         serde_json::from_value(providers_val).expect("deserialize ProvidersListResponse");
     assert_eq!(typed_providers.providers.len(), 2);
-    assert_eq!(typed_providers.pricing_catalog_version, "2026.11.2");
+    assert_eq!(typed_providers.pricing_catalog_version, "2026.12.1");
 
     let create_resp = client
         .post(format!("{base_url}/v1/sandboxes"))
@@ -457,14 +443,9 @@ async fn true_unbuffered_sse_exec_delivers_chunk_before_barrier_release() {
     let catalog = PricingCatalog::builtin().unwrap();
     let ledger = Arc::new(LocalLedgerSink::in_memory().unwrap());
     let service = Arc::new(
-        GatewayService::with_ledger_and_providers(
-            cfg,
-            catalog,
-            vec![cf_fake],
-            Arc::clone(&ledger),
-        )
-        .unwrap()
-        .with_streaming_backend("cloudflare", streaming_backend),
+        GatewayService::with_ledger_and_providers(cfg, catalog, vec![cf_fake], Arc::clone(&ledger))
+            .unwrap()
+            .with_streaming_backend("cloudflare", streaming_backend),
     );
 
     let (base_url, server_task) =
@@ -629,15 +610,19 @@ async fn bearer_auth_byok_rejection_and_canary_scrubbing_across_all_error_paths(
             !raw_body.contains(gateway_secret),
             "gateway secret leaked in HTTP response during {ctx}: {raw_body}"
         );
-        let parsed: ApiErrorResponse =
-            serde_json::from_str(raw_body).unwrap_or_else(|e| panic!("invalid error JSON ({ctx}): {e}: {raw_body}"));
+        let parsed: ApiErrorResponse = serde_json::from_str(raw_body)
+            .unwrap_or_else(|e| panic!("invalid error JSON ({ctx}): {e}: {raw_body}"));
         assert_eq!(parsed.failure_code, expected_code, "mismatch at {ctx}");
         assert_no_canary_leak(&parsed, canary, ctx);
         parsed
     };
 
     // 1. `/health` and `/openapi.json` are unauthenticated even when gateway Bearer auth is active.
-    let health_resp = client.get(format!("{base_url}/health")).send().await.unwrap();
+    let health_resp = client
+        .get(format!("{base_url}/health"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(health_resp.status(), 200);
     let health: HealthResponse = health_resp.json().await.unwrap();
     assert!(health.ok);
@@ -667,7 +652,8 @@ async fn bearer_auth_byok_rejection_and_canary_scrubbing_across_all_error_paths(
         let resp = req.send().await.unwrap();
         assert_eq!(resp.status(), 401, "auth case #{idx}");
         let body = resp.text().await.unwrap();
-        let parsed = assert_clean_error(&body, FailureCode::AuthFailed, "gateway bearer auth reject");
+        let parsed =
+            assert_clean_error(&body, FailureCode::AuthFailed, "gateway bearer auth reject");
         assert_eq!(parsed.diagnostic_step, DiagnosticStep::Auth);
         assert!(parsed.receipt.is_some());
     }
@@ -686,11 +672,17 @@ async fn bearer_auth_byok_rejection_and_canary_scrubbing_across_all_error_paths(
             .send()
             .await
             .unwrap();
-        assert_eq!(create_byok.status(), 401, "BYOK header {byok_header} on create");
+        assert_eq!(
+            create_byok.status(),
+            401,
+            "BYOK header {byok_header} on create"
+        );
         let body = create_byok.text().await.unwrap();
         let parsed = assert_clean_error(&body, FailureCode::AuthFailed, byok_header);
         assert_eq!(parsed.diagnostic_step, DiagnosticStep::Auth);
-        let rcpt = parsed.receipt.expect("BYOK rejection must attach scrubbed receipt");
+        let rcpt = parsed
+            .receipt
+            .expect("BYOK rejection must attach scrubbed receipt");
         assert!(!rcpt.outcome.ok);
         assert_eq!(rcpt.outcome.failure_code, Some(FailureCode::AuthFailed));
 
@@ -701,7 +693,11 @@ async fn bearer_auth_byok_rejection_and_canary_scrubbing_across_all_error_paths(
             .send()
             .await
             .unwrap();
-        assert_eq!(providers_byok.status(), 401, "BYOK header {byok_header} on /v1/providers");
+        assert_eq!(
+            providers_byok.status(),
+            401,
+            "BYOK header {byok_header} on /v1/providers"
+        );
         let body = providers_byok.text().await.unwrap();
         let _ = assert_clean_error(&body, FailureCode::AuthFailed, "BYOK on /v1/providers");
     }
@@ -817,7 +813,11 @@ async fn bearer_auth_byok_rejection_and_canary_scrubbing_across_all_error_paths(
     let all_receipts = ledger.list_receipts(&ReceiptFilter::new()).unwrap();
     assert!(!all_receipts.is_empty());
     assert_no_canary_leak(&all_receipts, canary, "SQLite ledger receipts");
-    assert_no_canary_leak(&all_receipts, gateway_secret, "SQLite ledger gateway secret");
+    assert_no_canary_leak(
+        &all_receipts,
+        gateway_secret,
+        "SQLite ledger gateway secret",
+    );
 
     server_task.abort();
 }
@@ -855,7 +855,10 @@ async fn full_lifecycle_round_trip_command_and_worker_modes_with_stats() {
     assert_eq!(created.data.mode, WorkloadMode::Command);
     assert_eq!(created.data.state, SandboxState::Running);
     assert_eq!(created.receipt.operation, SandboxOperation::Create);
-    assert_eq!(created.receipt.measurement_vantage, MeasurementVantage::InPath);
+    assert_eq!(
+        created.receipt.measurement_vantage,
+        MeasurementVantage::InPath
+    );
     let sbx_id = created.data.sandbox_id;
 
     // PUT /v1/sandboxes/{id}/files (binary-safe base64 payload)
@@ -1041,9 +1044,8 @@ async fn full_lifecycle_round_trip_command_and_worker_modes_with_stats() {
         weights: BTreeMap::from([("docker".to_string(), 50), ("cloudflare".to_string(), 50)]),
     };
 
-    let assembled =
-        GatewayService::from_config(stateless_cfg, PricingCatalog::builtin().unwrap())
-            .expect("assemble GatewayService from config");
+    let assembled = GatewayService::from_config(stateless_cfg, PricingCatalog::builtin().unwrap())
+        .expect("assemble GatewayService from config");
     let listed = assembled.list_providers();
     let registered_ids: Vec<&str> = listed
         .providers
@@ -1058,8 +1060,8 @@ async fn full_lifecycle_round_trip_command_and_worker_modes_with_stats() {
 
 #[tokio::test]
 async fn cloudflare_provider_sse_and_midstream_error_scrubbing() {
-    use hourglass_core::EnvConfigCredentialSource;
     use hourglass_core::adapters::cloudflare::CloudflareProvider;
+    use hourglass_core::EnvConfigCredentialSource;
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -1205,4 +1207,3 @@ async fn cloudflare_provider_sse_and_midstream_error_scrubbing() {
 
     server_task.abort();
 }
-

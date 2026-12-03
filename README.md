@@ -26,6 +26,7 @@ A Linux test suite, an isolated worker, and a macOS build have different require
 | Blaxel Sandboxes (`blaxel`) | Linux | MicroVM | Commands, workers | On |
 | Tensorlake Sandboxes (`tensorlake`) | Linux | MicroVM | Commands | On, allowlist, or off |
 | Boat.dev Sandboxes (`boat`) | Linux | MicroVM | Commands, workers | On |
+| Smol Machines (`smolmachines`) | Linux | MicroVM | Commands, workers | On, allowlist, or off |
 | Namespace Cloud (`namespace`) | macOS | MicroVM | Commands, workers | On or off |
 
 For example, a Linux worker requiring microVM isolation and disabled outbound networking can route to Cloudflare Containers. A workload requiring `--os macos` can route to Namespace Cloud on Apple Silicon.
@@ -38,7 +39,7 @@ Sandbox lifecycle overhead matters when agents repeatedly run short commands. In
 
 ### Full-lifecycle baseline
 
-Cloud measurements cover five runs per provider from a US East (`iad`) runner on November 30, 2026. Each run created a sandbox, executed `uname -srm`, and waited for confirmed teardown. All runs succeeded. The local Docker reference uses a separate workload, described below. These measurements capture lifecycle overhead for small commands. Build and test workloads need their own measurements.
+Cloud measurements cover five runs per provider from a US East (`iad`) runner on November 30–December 2, 2026. Each run created a sandbox, executed `uname -srm`, and waited for confirmed teardown. All runs succeeded. The local Docker reference uses a separate workload, described below. These measurements capture lifecycle overhead for small commands. Build and test workloads need their own measurements.
 
 | Provider | Provision `p50` | Exec `p50` | Teardown `p50` | Lifecycle `p50` | `min`–`max` |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -47,6 +48,7 @@ Cloud measurements cover five runs per provider from a US East (`iad`) runner on
 | Daytona Sandboxes (`daytona`) | 117 ms | 131 ms | 981 ms | 1,229 ms | 1,153–1,563 ms |
 | Modal Sandboxes (`modal`)ᵇ | —ᵇ | —ᵇ | —ᵇ | 1,347 ms | 1,223–1,785 ms |
 | Blaxel Sandboxes (`blaxel`) | 228 ms | 216 ms | 1,132 ms | 1,598 ms | 1,445–1,732 ms |
+| Smol Machines (`smolmachines`) | 1,044 ms | 91 ms | 499 ms | 1,656 ms | 1,621–1,662 ms |
 | Boat.dev Sandboxes (`boat`) | 1,061 ms | 249 ms | 400 ms | 1,715 ms | 1,476–1,970 ms |
 | Cloudflare Containers (`cloudflare`)ᵇ | —ᵇ | —ᵇ | —ᵇ | 1,724 ms | 1,527–3,055 ms |
 | Tensorlake Sandboxes (`tensorlake`) | 1,551 ms | 785 ms | 166 ms | 2,503 ms | 2,448–2,887 ms |
@@ -65,6 +67,7 @@ Cloud Linux guests ran on `x86_64`. Namespace Cloud used macOS 15.7.5 on virtual
 | Daytona Sandboxes (`daytona`) | `Linux 6.8 / 6.17 / 7.0-generic x86_64` |
 | Modal Sandboxes (`modal`)ᵇ | `Linux 4.19.0-gvisor x86_64` |
 | Blaxel Sandboxes (`blaxel`) | `Linux 6.12.114 x86_64` |
+| Smol Machines (`smolmachines`) | `Linux 6.18.60 x86_64` |
 | Boat.dev Sandboxes (`boat`) | `Linux 6.8.0-117-generic x86_64` |
 | Cloudflare Containers (`cloudflare`)ᵇ | `Linux 6.18.64-cloudflare-microvm-2026.11.44 x86_64` |
 | Tensorlake Sandboxes (`tensorlake`) | `Linux 7.0.7 x86_64` |
@@ -104,7 +107,7 @@ cargo build --release -p hourglass-cli
   --providers docker --iterations 30 --ledger :memory: --output bench-report.md
 ```
 
-To compare providers, configure credentials in `hourglass.toml` and pass any combination of provider IDs (`docker`, `fly`, `e2b`, `cloudflare`, `modal`, `daytona`, `blaxel`, `tensorlake`, `boat`, or `namespace`) to `--providers`, or add `--mode worker` to benchmark long-lived worker startup, health checks, drain, and teardown. [Provider configuration](./hourglass.example.toml) · [Cloudflare bridge](./bridges/cloudflare-worker/README.md) · [Modal bridge](./bridges/modal-node/README.md)
+To compare providers, configure credentials in `hourglass.toml` and pass any combination of provider IDs (`docker`, `fly`, `e2b`, `cloudflare`, `modal`, `daytona`, `blaxel`, `tensorlake`, `boat`, `smolmachines`, or `namespace`) to `--providers`, or add `--mode worker` to benchmark long-lived worker startup, health checks, drain, and teardown. [Provider configuration](./hourglass.example.toml) · [Cloudflare bridge](./bridges/cloudflare-worker/README.md) · [Modal bridge](./bridges/modal-node/README.md)
 
 Use the CLI for individual jobs, the HTTP/SSE gateway for services, or the MCP server for an agent integration.
 

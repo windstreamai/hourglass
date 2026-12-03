@@ -10,14 +10,14 @@ pub mod traits;
 pub mod types;
 
 pub use config::{
-    BlaxelProviderConfig, BoatProviderConfig, CloudflareProviderConfig,
-    DEFAULT_PRICING_CATALOG_VERSION, DaytonaProviderConfig, DockerProviderConfig,
-    E2bProviderConfig, FlyProviderConfig, HourglassConfig, ModalProviderConfig,
-    NamespaceProviderConfig, PricingCatalog, ProviderRateCard, ProvidersConfig, ServerConfig,
-    TelemetryConfig, TelemetrySinkKind, TensorlakeProviderConfig,
+    BlaxelProviderConfig, BoatProviderConfig, CloudflareProviderConfig, DaytonaProviderConfig,
+    DockerProviderConfig, E2bProviderConfig, FlyProviderConfig, HourglassConfig,
+    ModalProviderConfig, NamespaceProviderConfig, PricingCatalog, ProviderRateCard,
+    ProvidersConfig, ServerConfig, SmolMachinesProviderConfig, TelemetryConfig, TelemetrySinkKind,
+    TensorlakeProviderConfig, DEFAULT_PRICING_CATALOG_VERSION,
 };
 pub use error::{ConfigErrorKind, DiagnosticStep, FailureCode, FailureFamily, HourglassError};
-pub use router::{CheapestStrategy, filter_eligible_providers};
+pub use router::{filter_eligible_providers, CheapestStrategy};
 pub use traits::{
     CredentialSource, EnvConfigCredentialSource, ProviderCredentials, ReceiptSink,
     RequestAuthContext, RoutingStrategy, SandboxProvider,

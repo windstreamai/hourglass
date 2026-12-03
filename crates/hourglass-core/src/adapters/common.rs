@@ -3,10 +3,10 @@
 
 use std::time::Instant;
 
-use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
 
-use crate::config::{DEFAULT_PRICING_CATALOG_VERSION, PricingCatalog};
+use crate::config::{PricingCatalog, DEFAULT_PRICING_CATALOG_VERSION};
 use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError};
 use crate::types::{
     BillingModel, Receipt, ReceiptCost, ReceiptOutcome, ReceiptResources, ReceiptTimings,
@@ -138,9 +138,9 @@ pub(crate) fn validate_exec_argv(provider_id: &str, argv: &[String]) -> Result<(
 /// Quotes a single POSIX shell argument safely using single-quote escaping.
 pub(crate) fn shell_quote_posix(arg: &str) -> String {
     if !arg.is_empty()
-        && arg
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b':' | b'='))
+        && arg.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b':' | b'=')
+        })
     {
         return arg.to_string();
     }
@@ -151,8 +151,16 @@ pub(crate) fn shell_quote_posix(arg: &str) -> String {
 /// Formats an `argv` slice (and optional `cwd`) into a deterministic POSIX `/bin/sh -c` command string
 /// for upstream providers whose process APIs accept a single shell string.
 pub(crate) fn argv_to_posix_command(argv: &[String], cwd: Option<&str>) -> String {
-    let cmd = if argv.len() == 3 && (argv[0] == "/bin/sh" || argv[0] == "sh") && (argv[1] == "-c" || argv[1] == "-lc") {
-        format!("{} {} {}", shell_quote_posix(&argv[0]), shell_quote_posix(&argv[1]), shell_quote_posix(&argv[2]))
+    let cmd = if argv.len() == 3
+        && (argv[0] == "/bin/sh" || argv[0] == "sh")
+        && (argv[1] == "-c" || argv[1] == "-lc")
+    {
+        format!(
+            "{} {} {}",
+            shell_quote_posix(&argv[0]),
+            shell_quote_posix(&argv[1]),
+            shell_quote_posix(&argv[2])
+        )
     } else {
         argv.iter()
             .map(|s| shell_quote_posix(s))
@@ -167,7 +175,10 @@ pub(crate) fn argv_to_posix_command(argv: &[String], cwd: Option<&str>) -> Strin
 }
 
 /// Builds a POSIX-portable binary-safe file write command inside `/workspace` using base64 decoding.
-pub(crate) fn build_base64_write_command(canonical_workspace_path: &str, contents: &[u8]) -> String {
+pub(crate) fn build_base64_write_command(
+    canonical_workspace_path: &str,
+    contents: &[u8],
+) -> String {
     let parent = canonical_workspace_path
         .rsplit_once('/')
         .map(|(dir, _)| if dir.is_empty() { "/workspace" } else { dir })
@@ -206,7 +217,8 @@ pub(crate) fn build_provider_receipt(
     outcome: ReceiptOutcome,
 ) -> Receipt {
     let safe_id = sandbox_id.filter(|id| is_valid_sandbox_id(id));
-    let resources = ReceiptResources::from_spec_and_duration_ms(resources_spec, metered_duration_ms);
+    let resources =
+        ReceiptResources::from_spec_and_duration_ms(resources_spec, metered_duration_ms);
     let cost = catalog
         .and_then(|cat| cat.build_receipt_cost(provider_id, &resources, None).ok())
         .unwrap_or_else(|| ReceiptCost {
@@ -294,7 +306,8 @@ mod tests {
     use super::*;
     use crate::adapters::{
         blaxel::BlaxelProvider, boat::BoatProvider, daytona::DaytonaProvider, modal::ModalProvider,
-        namespace::NamespaceProvider, tensorlake::TensorlakeProvider,
+        namespace::NamespaceProvider, smolmachines::SmolMachinesProvider,
+        tensorlake::TensorlakeProvider,
     };
     use crate::config::HourglassConfig;
     use crate::router::filter_eligible_providers;
@@ -359,9 +372,17 @@ mod tests {
         let tensorlake = TensorlakeProvider::new(Arc::clone(&creds));
         let boat = BoatProvider::new(Arc::clone(&creds));
         let namespace = NamespaceProvider::new(Arc::clone(&creds));
+        let smolmachines = SmolMachinesProvider::new(Arc::clone(&creds));
 
-        let all: [&dyn SandboxProvider; 6] =
-            [&modal, &daytona, &blaxel, &tensorlake, &boat, &namespace];
+        let all: [&dyn SandboxProvider; 7] = [
+            &modal,
+            &daytona,
+            &blaxel,
+            &tensorlake,
+            &boat,
+            &namespace,
+            &smolmachines,
+        ];
 
         // 1. macOS requirement selects exclusively Namespace Cloud (`OsEnvironment::Macos`).
         let mut macos_req = CreateSandboxRequest::command("macos-sequoia-xcode:latest");
@@ -374,15 +395,33 @@ mod tests {
         assert_eq!(macos_eligible.len(), 1);
         assert_eq!(macos_eligible[0].provider_id(), "namespace");
 
-        // 2. Domain allowlist egress on Linux selects Tensorlake (`EgressCapability::Allowlist`).
+        // 2. Domain allowlist egress on Linux selects Tensorlake and Smol Machines (`EgressCapability::Allowlist`).
         let mut allowlist_req = CreateSandboxRequest::command("ubuntu:24.04");
         allowlist_req.egress = EgressPolicy::Allowlist(vec!["api.openai.com".to_string()]);
         allowlist_req.capabilities.os_environment = Some(OsEnvironment::Linux);
-        let allowlist_eligible = filter_eligible_providers(&all, &allowlist_req);
-        assert_eq!(allowlist_eligible.len(), 1);
-        assert_eq!(allowlist_eligible[0].provider_id(), "tensorlake");
+        let allowlist_ids: Vec<&str> = filter_eligible_providers(&all, &allowlist_req)
+            .into_iter()
+            .map(|p| p.provider_id())
+            .collect();
+        assert_eq!(allowlist_ids, vec!["tensorlake", "smolmachines"]);
 
-        // 3. Linux + GVisor floor includes Modal + microVM Linux providers (Blaxel, Tensorlake, Boat) and excludes Container Daytona + macOS Namespace.
+        // 3. Secret-substituting egress proxy + MicroVm + snapshot pause selects Smol Machines.
+        let mut secret_proxy_req = CreateSandboxRequest::command("alpine:3.20");
+        secret_proxy_req.egress = EgressPolicy::Allowlist(vec!["api.anthropic.com".to_string()]);
+        secret_proxy_req.capabilities = CapabilityRequirements {
+            os_environment: Some(OsEnvironment::Linux),
+            min_isolation_tier: Some(IsolationTier::MicroVm),
+            require_secret_proxy: true,
+            require_snapshot_pause: true,
+            ..CapabilityRequirements::default()
+        };
+        let secret_proxy_ids: Vec<&str> = filter_eligible_providers(&all, &secret_proxy_req)
+            .into_iter()
+            .map(|p| p.provider_id())
+            .collect();
+        assert_eq!(secret_proxy_ids, vec!["smolmachines"]);
+
+        // 4. Linux + GVisor floor includes Modal + microVM Linux providers (Blaxel, Tensorlake, Boat, Smol Machines) and excludes Container Daytona + macOS Namespace.
         let mut gvisor_req = CreateSandboxRequest::command("alpine:3.20");
         gvisor_req.egress = EgressPolicy::Full;
         gvisor_req.capabilities = CapabilityRequirements {
@@ -394,6 +433,9 @@ mod tests {
             .into_iter()
             .map(|p| p.provider_id())
             .collect();
-        assert_eq!(gvisor_ids, vec!["modal", "blaxel", "tensorlake", "boat"]);
+        assert_eq!(
+            gvisor_ids,
+            vec!["modal", "blaxel", "tensorlake", "boat", "smolmachines"]
+        );
     }
 }
