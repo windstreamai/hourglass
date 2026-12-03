@@ -14,8 +14,8 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 use crate::adapters::common::{
@@ -168,7 +168,13 @@ impl BoatProvider {
             .credentials
             .resolve(PROVIDER_ID, &RequestAuthContext::default())
             .map_err(|err| {
-                self.attach_failure_receipt(err, sandbox_id.clone(), mode, operation, resources_spec)
+                self.attach_failure_receipt(
+                    err,
+                    sandbox_id.clone(),
+                    mode,
+                    operation,
+                    resources_spec,
+                )
             })?;
 
         match creds {
@@ -470,7 +476,8 @@ impl SandboxProvider for BoatProvider {
         if !response.status().is_success() {
             let code = response.status().as_u16();
             let _ = response.bytes().await;
-            let hg_err = map_upstream_http_status(PROVIDER_ID, code, None, DiagnosticStep::Provision);
+            let hg_err =
+                map_upstream_http_status(PROVIDER_ID, code, None, DiagnosticStep::Provision);
             return Err(self.attach_failure_receipt(
                 hg_err,
                 None,
@@ -505,7 +512,10 @@ impl SandboxProvider for BoatProvider {
         }
 
         // Live Boat returns `"state": "provisioned"` initially and transitions to `"ready"` within ~200ms.
-        if matches!(map_boat_state(created_state.as_deref()), SandboxState::Pending) {
+        if matches!(
+            map_boat_state(created_state.as_deref()),
+            SandboxState::Pending
+        ) {
             let get_url = format!("{api_base}/sandboxes/{created_id}");
             for _ in 0..50 {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -848,8 +858,7 @@ impl SandboxProvider for BoatProvider {
             .send()
             .await
             .map_err(|err| {
-                let hg_err =
-                    map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Status);
+                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Status);
                 self.attach_failure_receipt(
                     hg_err,
                     Some(sandbox_id.to_string()),
@@ -904,6 +913,8 @@ impl SandboxProvider for BoatProvider {
             exit_code: None,
             active_duration_ms: Some(active_ms),
             failure_code: None,
+            resources: Some(resources_spec.clone()),
+            peak_memory_mb: None,
         };
         let timings = ReceiptTimings {
             active_duration_ms: Some(active_ms),
@@ -930,15 +941,17 @@ impl SandboxProvider for BoatProvider {
             .session(sandbox_id)
             .map(|s| s.resources)
             .unwrap_or_default();
-        require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Drain).map_err(|err| {
-            self.attach_failure_receipt(
-                err,
-                Some(sandbox_id.to_string()),
-                WorkloadMode::Worker,
-                SandboxOperation::Drain,
-                &resources_spec,
-            )
-        })?;
+        require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Drain).map_err(
+            |err| {
+                self.attach_failure_receipt(
+                    err,
+                    Some(sandbox_id.to_string()),
+                    WorkloadMode::Worker,
+                    SandboxOperation::Drain,
+                    &resources_spec,
+                )
+            },
+        )?;
 
         let (api_key, api_base) = self.resolve_creds(
             Some(sandbox_id.to_string()),
@@ -955,8 +968,7 @@ impl SandboxProvider for BoatProvider {
             .send()
             .await
             .map_err(|err| {
-                let hg_err =
-                    map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Drain);
+                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Drain);
                 self.attach_failure_receipt(
                     hg_err,
                     Some(sandbox_id.to_string()),
@@ -993,6 +1005,8 @@ impl SandboxProvider for BoatProvider {
             exit_code: None,
             active_duration_ms: None,
             failure_code: None,
+            resources: Some(resources_spec.clone()),
+            peak_memory_mb: None,
         };
         let timings = ReceiptTimings {
             drain_ms: Some(drain_ms),
@@ -1222,8 +1236,8 @@ mod tests {
     use super::*;
     use crate::config::HourglassConfig;
     use crate::conformance::{
-        DEFAULT_CANARY_SECRET, assert_error_no_canary_leak, assert_no_canary_leak,
-        run_command_conformance, run_worker_conformance,
+        assert_error_no_canary_leak, assert_no_canary_leak, run_command_conformance,
+        run_worker_conformance, DEFAULT_CANARY_SECRET,
     };
     use crate::traits::EnvConfigCredentialSource;
     use serde_json::json;
@@ -1239,7 +1253,8 @@ mod tests {
         cfg.providers.boat.enabled = true;
         cfg.providers.boat.api_base_url = Some(format!("{uri}/api/v1"));
         let env_map = BTreeMap::from([("BOAT_API_KEY".to_string(), TEST_BOAT_KEY.to_string())]);
-        let creds = Arc::new(EnvConfigCredentialSource::with_env_map(cfg.clone(), env_map).unwrap());
+        let creds =
+            Arc::new(EnvConfigCredentialSource::with_env_map(cfg.clone(), env_map).unwrap());
         BoatProvider::with_config(creds, cfg.providers.boat, PricingCatalog::builtin().ok())
             .with_teardown_poll_policy(3, Duration::from_millis(5))
     }

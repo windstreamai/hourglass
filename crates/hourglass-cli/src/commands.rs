@@ -730,10 +730,12 @@ impl StatelessCliDockerProvider {
         operation: SandboxOperation,
         resources_spec: &ResourceSpec,
         metered_ms: u64,
+        peak_memory_mb: Option<u64>,
         timings: ReceiptTimings,
         outcome: ReceiptOutcome,
     ) -> Receipt {
-        let resources = ReceiptResources::from_spec_and_duration_ms(resources_spec, metered_ms);
+        let resources = ReceiptResources::from_spec_and_duration_ms(resources_spec, metered_ms)
+            .with_peak_memory_mb(peak_memory_mb);
         let cost = self
             .catalog
             .as_ref()
@@ -784,6 +786,7 @@ impl StatelessCliDockerProvider {
             operation,
             resources_spec,
             metered_ms,
+            None,
             timings,
             err.to_receipt_outcome(),
         );
@@ -927,8 +930,8 @@ impl SandboxProvider for StatelessCliDockerProvider {
             let timeout =
                 Duration::from_millis(req.timeout_ms.unwrap_or(DEFAULT_DOCKER_EXEC_TIMEOUT_MS));
             let spec = DockerExecSpec {
-                docker_host,
-                container_id,
+                docker_host: docker_host.clone(),
+                container_id: container_id.clone(),
                 argv: req.argv.clone(),
                 cwd: req.cwd.clone(),
                 env: req.env.clone(),
@@ -940,12 +943,21 @@ impl SandboxProvider for StatelessCliDockerProvider {
             match self.runtime.exec_container(&spec).await {
                 Ok(res) => {
                     let exec_ms = (start.elapsed().as_millis() as u64).max(res.elapsed_ms);
+                    let peak_memory_mb = self
+                        .runtime
+                        .read_peak_memory_mb(
+                            &docker_host,
+                            &container_id,
+                            Duration::from_millis(DEFAULT_DOCKER_INSPECT_TIMEOUT_MS),
+                        )
+                        .await;
                     let receipt = self.make_receipt(
                         Some(sandbox_id.to_string()),
                         WorkloadMode::Command,
                         SandboxOperation::Exec,
                         &resources,
                         exec_ms.max(1),
+                        peak_memory_mb,
                         ReceiptTimings {
                             exec_ms: Some(exec_ms),
                             ..ReceiptTimings::default()
@@ -1045,6 +1057,7 @@ impl SandboxProvider for StatelessCliDockerProvider {
                         SandboxOperation::WriteFile,
                         &resources,
                         file_io_ms.max(1),
+                        None,
                         ReceiptTimings {
                             file_io_ms: Some(file_io_ms),
                             ..ReceiptTimings::default()
@@ -1143,6 +1156,7 @@ impl SandboxProvider for StatelessCliDockerProvider {
                         SandboxOperation::ReadFile,
                         &resources,
                         file_io_ms.max(1),
+                        None,
                         ReceiptTimings {
                             file_io_ms: Some(file_io_ms),
                             ..ReceiptTimings::default()
@@ -1223,6 +1237,14 @@ impl SandboxProvider for StatelessCliDockerProvider {
                     let failure_code = inspected.oom_killed.then_some(FailureCode::OomKilled);
                     let exit_code = (!inspected.running).then_some(inspected.exit_code);
                     let active_ms = inspected.active_duration_ms.unwrap_or(1);
+                    let peak_memory_mb = self
+                        .runtime
+                        .read_peak_memory_mb(
+                            &docker_host,
+                            &container_id,
+                            Duration::from_millis(DEFAULT_DOCKER_INSPECT_TIMEOUT_MS),
+                        )
+                        .await;
 
                     let status_out = SandboxStatus {
                         sandbox_id: sandbox_id.to_string(),
@@ -1232,6 +1254,8 @@ impl SandboxProvider for StatelessCliDockerProvider {
                         exit_code,
                         active_duration_ms: inspected.active_duration_ms,
                         failure_code,
+                        resources: Some(resources.clone()),
+                        peak_memory_mb,
                     };
                     let receipt = self.make_receipt(
                         Some(sandbox_id.to_string()),
@@ -1239,6 +1263,7 @@ impl SandboxProvider for StatelessCliDockerProvider {
                         SandboxOperation::Status,
                         &resources,
                         active_ms.max(1),
+                        peak_memory_mb,
                         ReceiptTimings {
                             active_duration_ms: inspected.active_duration_ms,
                             ..ReceiptTimings::default()
@@ -1301,6 +1326,14 @@ impl SandboxProvider for StatelessCliDockerProvider {
                 SandboxOperation::Drain,
                 &resources,
             )?;
+            let peak_memory_mb = self
+                .runtime
+                .read_peak_memory_mb(
+                    &docker_host,
+                    &container_id,
+                    Duration::from_millis(DEFAULT_DOCKER_INSPECT_TIMEOUT_MS),
+                )
+                .await;
             let timeout = Duration::from_secs(drain_grace_secs.saturating_add(10));
             let start = Instant::now();
             match self
@@ -1318,6 +1351,8 @@ impl SandboxProvider for StatelessCliDockerProvider {
                         exit_code: None,
                         active_duration_ms: None,
                         failure_code: None,
+                        resources: Some(resources.clone()),
+                        peak_memory_mb,
                     };
                     let receipt = self.make_receipt(
                         Some(sandbox_id.to_string()),
@@ -1325,6 +1360,7 @@ impl SandboxProvider for StatelessCliDockerProvider {
                         SandboxOperation::Drain,
                         &resources,
                         drain_ms.max(1),
+                        peak_memory_mb,
                         ReceiptTimings {
                             drain_ms: Some(drain_ms),
                             ..ReceiptTimings::default()
@@ -1376,6 +1412,14 @@ impl SandboxProvider for StatelessCliDockerProvider {
                 SandboxOperation::Destroy,
                 &resources,
             )?;
+            let peak_memory_mb = self
+                .runtime
+                .read_peak_memory_mb(
+                    &docker_host,
+                    &container_id,
+                    Duration::from_millis(DEFAULT_DOCKER_INSPECT_TIMEOUT_MS),
+                )
+                .await;
             let start = Instant::now();
             match self
                 .runtime
@@ -1394,6 +1438,7 @@ impl SandboxProvider for StatelessCliDockerProvider {
                         SandboxOperation::Destroy,
                         &resources,
                         teardown_ms.max(1),
+                        peak_memory_mb,
                         ReceiptTimings {
                             teardown_ms: Some(teardown_ms),
                             ..ReceiptTimings::default()

@@ -26,9 +26,9 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 use crate::adapters::common::{
-    build_provider_receipt, elapsed_ms, encode_rel_path_segments, is_valid_sandbox_id,
-    map_reqwest_transport_error, map_upstream_http_status, normalize_workspace_path,
-    require_valid_sandbox_id, validate_exec_argv,
+    build_provider_receipt_with_peak_memory, elapsed_ms, encode_rel_path_segments,
+    is_valid_sandbox_id, map_reqwest_transport_error, map_upstream_http_status,
+    normalize_workspace_path, require_valid_sandbox_id, validate_exec_argv,
 };
 use crate::config::{PricingCatalog, SmolMachinesProviderConfig};
 use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError};
@@ -61,6 +61,7 @@ struct SmolSession {
     mode: WorkloadMode,
     resources: ResourceSpec,
     created_at: Instant,
+    peak_memory_mb: Option<u64>,
 }
 
 /// Smol Machines [`SandboxProvider`] implementation (`Linux`, `MicroVm`, `ActiveCpu`).
@@ -269,6 +270,51 @@ impl SmolMachinesProvider {
         Some((parsed.cost.total_micros as f64) / 1_000_000.0)
     }
 
+    async fn fetch_metrics_memory_mb(
+        &self,
+        api_base: &str,
+        api_key: &str,
+        machine_id: &str,
+    ) -> Option<u64> {
+        if !is_valid_sandbox_id(machine_id) {
+            return None;
+        }
+        let url = format!("{api_base}/v1/machines/{machine_id}/metrics");
+        let resp = self.http.get(&url).bearer_auth(api_key).send().await.ok()?;
+        if !resp.status().is_success() {
+            let _ = resp.bytes().await;
+            return None;
+        }
+        let parsed: serde_json::Value = resp.json().await.ok()?;
+        extract_smol_metrics_memory_mb(&parsed)
+    }
+
+    fn record_session_peak_memory_mb(
+        &self,
+        sandbox_id: &str,
+        sampled: Option<u64>,
+        prior: Option<u64>,
+    ) -> Option<u64> {
+        let merged = match (prior, sampled) {
+            (Some(prev), Some(curr)) => Some(prev.max(curr)),
+            (Some(prev), None) => Some(prev),
+            (None, Some(curr)) => Some(curr),
+            (None, None) => None,
+        };
+        let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get_mut(sandbox_id) {
+            entry.peak_memory_mb = match (entry.peak_memory_mb, merged) {
+                (Some(prev), Some(curr)) => Some(prev.max(curr)),
+                (Some(prev), None) => Some(prev),
+                (None, Some(curr)) => Some(curr),
+                (None, None) => None,
+            };
+            entry.peak_memory_mb
+        } else {
+            merged
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn make_receipt(
         &self,
@@ -281,7 +327,39 @@ impl SmolMachinesProvider {
         timings: ReceiptTimings,
         outcome: ReceiptOutcome,
     ) -> Receipt {
-        build_provider_receipt(
+        let peak_memory_mb = sandbox_id.as_deref().and_then(|id| {
+            self.sessions
+                .try_read()
+                .ok()
+                .and_then(|g| g.get(id).and_then(|s| s.peak_memory_mb))
+        });
+        self.make_receipt_with_peak_memory(
+            sandbox_id,
+            mode,
+            operation,
+            cold_start,
+            resources_spec,
+            metered_ms,
+            peak_memory_mb,
+            timings,
+            outcome,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_receipt_with_peak_memory(
+        &self,
+        sandbox_id: Option<String>,
+        mode: WorkloadMode,
+        operation: SandboxOperation,
+        cold_start: bool,
+        resources_spec: &ResourceSpec,
+        metered_ms: u64,
+        peak_memory_mb: Option<u64>,
+        timings: ReceiptTimings,
+        outcome: ReceiptOutcome,
+    ) -> Receipt {
+        build_provider_receipt_with_peak_memory(
             PROVIDER_ID,
             BillingModel::ActiveCpu,
             self.pricing_catalog.as_ref(),
@@ -291,6 +369,7 @@ impl SmolMachinesProvider {
             cold_start,
             resources_spec,
             metered_ms,
+            peak_memory_mb,
             timings,
             outcome,
         )
@@ -364,6 +443,19 @@ enum SmolNetworkSpec {
     },
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SmolMachineResourcesInfo {
+    #[serde(default, alias = "vcpu")]
+    cpus: Option<f64>,
+    #[serde(default, alias = "memory_mb")]
+    memory_mb: Option<u64>,
+    #[serde(default, alias = "disk_gb")]
+    disk_gb: Option<u64>,
+    #[serde(default, alias = "disk_mb")]
+    disk_mb: Option<u64>,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SmolMachineInfo {
@@ -373,6 +465,66 @@ struct SmolMachineInfo {
     ready: bool,
     #[serde(default)]
     error: Option<String>,
+    #[serde(default)]
+    resources: Option<SmolMachineResourcesInfo>,
+}
+
+fn extract_smol_resources(info: &SmolMachineInfo, fallback: &ResourceSpec) -> ResourceSpec {
+    let Some(res) = &info.resources else {
+        return fallback.clone();
+    };
+    let vcpu = res
+        .cpus
+        .filter(|&c| c.is_finite() && c > 0.0)
+        .unwrap_or(fallback.vcpu);
+    let memory_mb = res
+        .memory_mb
+        .filter(|&m| m > 0)
+        .unwrap_or(fallback.memory_mb);
+    let disk_mb = res
+        .disk_mb
+        .filter(|&d| d > 0)
+        .or_else(|| {
+            res.disk_gb
+                .filter(|&g| g > 0)
+                .map(|g| g.saturating_mul(1024))
+        })
+        .or(fallback.disk_mb);
+    ResourceSpec {
+        vcpu,
+        memory_mb,
+        disk_mb,
+    }
+}
+
+fn json_positive_mb(val: &serde_json::Value) -> Option<u64> {
+    if let Some(u) = val.as_u64() {
+        return (u > 0).then_some(u);
+    }
+    if let Some(i) = val.as_i64() {
+        return (i > 0).then_some(i as u64);
+    }
+    if let Some(f) = val.as_f64() {
+        if f.is_finite() && f > 0.0 {
+            let rounded = f.ceil();
+            if rounded <= (u64::MAX as f64) {
+                return Some(rounded as u64);
+            }
+        }
+    }
+    None
+}
+
+fn extract_smol_metrics_memory_mb(body: &serde_json::Value) -> Option<u64> {
+    let candidates = [body].into_iter().chain(body.get("metrics"));
+    for obj in candidates {
+        for key in ["rssMb", "rss_mb", "memoryMb", "memory_mb"] {
+            if let Some(mb) = obj.get(key).and_then(json_positive_mb) {
+                return Some(mb);
+            }
+        }
+    }
+    None
 }
 
 #[derive(Serialize)]
@@ -777,6 +929,7 @@ impl SandboxProvider for SmolMachinesProvider {
         }
 
         let total_boot_ms = elapsed_ms(started).max(1);
+        let allocated_resources = extract_smol_resources(&current_info, &req.resources);
         self.sessions
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -784,8 +937,9 @@ impl SandboxProvider for SmolMachinesProvider {
                 machine_id.clone(),
                 SmolSession {
                     mode: req.mode,
-                    resources: req.resources.clone(),
+                    resources: allocated_resources.clone(),
                     created_at: Instant::now(),
+                    peak_memory_mb: None,
                 },
             );
 
@@ -800,13 +954,14 @@ impl SandboxProvider for SmolMachinesProvider {
             provision_ms: Some(total_boot_ms),
             ..ReceiptTimings::default()
         };
-        let receipt = self.make_receipt(
+        let receipt = self.make_receipt_with_peak_memory(
             Some(machine_id),
             req.mode,
             operation,
             true,
-            &req.resources,
+            &allocated_resources,
             total_boot_ms,
+            None,
             timings,
             ReceiptOutcome::success(),
         );
@@ -1324,11 +1479,34 @@ impl SandboxProvider for SmolMachinesProvider {
         })?;
 
         let rpc_ms = elapsed_ms(started).max(1);
+        let resolved_resources = extract_smol_resources(&info, &resources_spec);
+        {
+            let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.get_mut(sandbox_id) {
+                entry.resources = resolved_resources.clone();
+            }
+        }
         let active_ms = session
             .as_ref()
             .map(|s| elapsed_ms(s.created_at).max(1))
             .unwrap_or(rpc_ms);
         let (state, failure_code) = map_smol_status(&info, mode);
+
+        let is_running_or_started = matches!(
+            info.state.trim().to_ascii_lowercase().as_str(),
+            "running" | "started"
+        );
+        let sampled_peak = if is_running_or_started {
+            self.fetch_metrics_memory_mb(&api_base, &api_key, sandbox_id)
+                .await
+        } else {
+            None
+        };
+        let peak_memory_mb = self.record_session_peak_memory_mb(
+            sandbox_id,
+            sampled_peak,
+            session.as_ref().and_then(|s| s.peak_memory_mb),
+        );
 
         let safe_id = if is_valid_sandbox_id(&info.id) {
             info.id
@@ -1343,18 +1521,21 @@ impl SandboxProvider for SmolMachinesProvider {
             exit_code: None,
             active_duration_ms: Some(active_ms),
             failure_code,
+            resources: Some(resolved_resources.clone()),
+            peak_memory_mb,
         };
         let timings = ReceiptTimings {
             active_duration_ms: Some(active_ms),
             ..ReceiptTimings::default()
         };
-        let receipt = self.make_receipt(
+        let receipt = self.make_receipt_with_peak_memory(
             Some(sandbox_id.to_string()),
             mode,
             SandboxOperation::Status,
             false,
-            &resources_spec,
+            &resolved_resources,
             rpc_ms,
+            peak_memory_mb,
             timings,
             ReceiptOutcome::success(),
         );
@@ -1444,7 +1625,9 @@ impl SandboxProvider for SmolMachinesProvider {
         }
 
         let body = response.bytes().await.unwrap_or_default();
+        let mut resolved_resources = resources_spec;
         let state = if let Ok(info) = serde_json::from_slice::<SmolMachineInfo>(&body) {
+            resolved_resources = extract_smol_resources(&info, &resolved_resources);
             match info.state.trim().to_ascii_lowercase().as_str() {
                 "stopping" | "pausing" | "paused" => SandboxState::Draining,
                 _ => SandboxState::Stopped,
@@ -1452,6 +1635,7 @@ impl SandboxProvider for SmolMachinesProvider {
         } else {
             SandboxState::Stopped
         };
+        let peak_memory_mb = session.as_ref().and_then(|s| s.peak_memory_mb);
 
         let drain_ms = elapsed_ms(started).max(1);
         let status_out = SandboxStatus {
@@ -1462,18 +1646,21 @@ impl SandboxProvider for SmolMachinesProvider {
             exit_code: None,
             active_duration_ms: None,
             failure_code: None,
+            resources: Some(resolved_resources.clone()),
+            peak_memory_mb,
         };
         let timings = ReceiptTimings {
             drain_ms: Some(drain_ms),
             ..ReceiptTimings::default()
         };
-        let receipt = self.make_receipt(
+        let receipt = self.make_receipt_with_peak_memory(
             Some(sandbox_id.to_string()),
             WorkloadMode::Worker,
             SandboxOperation::Drain,
             false,
-            &resources_spec,
+            &resolved_resources,
             drain_ms,
+            peak_memory_mb,
             timings,
             ReceiptOutcome::success(),
         );
@@ -1512,10 +1699,18 @@ impl SandboxProvider for SmolMachinesProvider {
 
         let started = Instant::now();
 
-        // 1. Best-effort per-machine cost read (`GET /v1/machines/{id}/usage`) prior to deletion.
+        // 1. Best-effort per-machine cost and peak-memory reads prior to deletion.
         let reported_cost_usd = self
             .fetch_usage_reported_cost_usd(&api_base, &api_key, sandbox_id)
             .await;
+        let sampled_peak = self
+            .fetch_metrics_memory_mb(&api_base, &api_key, sandbox_id)
+            .await;
+        let peak_memory_mb = self.record_session_peak_memory_mb(
+            sandbox_id,
+            sampled_peak,
+            session.as_ref().and_then(|s| s.peak_memory_mb),
+        );
 
         // 2. Initiate deletion (`DELETE /v1/machines/{id}`).
         let delete_url = format!("{api_base}/v1/machines/{sandbox_id}");
@@ -1677,13 +1872,14 @@ impl SandboxProvider for SmolMachinesProvider {
             active_duration_ms: session.as_ref().map(|_| active_ms),
             ..ReceiptTimings::default()
         };
-        let mut receipt = self.make_receipt(
+        let mut receipt = self.make_receipt_with_peak_memory(
             Some(sandbox_id.to_string()),
             mode,
             SandboxOperation::Destroy,
             false,
             &resources_spec,
             teardown_ms,
+            peak_memory_mb,
             timings,
             ReceiptOutcome::success(),
         );
@@ -2615,6 +2811,128 @@ mod tests {
         assert_eq!(
             st_worker_err.data.failure_code,
             Some(FailureCode::WorkerEntrypointFailed)
+        );
+    }
+
+    #[tokio::test]
+    async fn smolmachines_propagates_guest_resources_and_high_water_peak_memory_mb() {
+        let server = MockServer::start().await;
+        let state_json: Arc<Mutex<serde_json::Value>> = Arc::new(Mutex::new(json!({
+            "id": "smol_peak_01",
+            "state": "started",
+            "ready": true,
+            "resources": { "cpus": 2, "memoryMb": 2048, "diskGb": 10 }
+        })));
+        let metrics_json: Arc<Mutex<serde_json::Value>> =
+            Arc::new(Mutex::new(json!({ "rssMb": 240, "memoryMb": 180 })));
+
+        Mock::given(method("POST"))
+            .and(path("/v1/machines"))
+            .and(bearer_token(TEST_SMOL_TOKEN))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "id": "smol_peak_01",
+                "state": "started",
+                "ready": true,
+                "resources": { "cpus": 2, "memoryMb": 2048, "diskGb": 10 }
+            })))
+            .mount(&server)
+            .await;
+
+        struct DynamicJsonResp(Arc<Mutex<serde_json::Value>>);
+        impl Respond for DynamicJsonResp {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                ResponseTemplate::new(200).set_body_json(self.0.lock().unwrap().clone())
+            }
+        }
+
+        Mock::given(method("GET"))
+            .and(path("/v1/machines/smol_peak_01"))
+            .and(bearer_token(TEST_SMOL_TOKEN))
+            .respond_with(DynamicJsonResp(Arc::clone(&state_json)))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/v1/machines/smol_peak_01/metrics"))
+            .and(bearer_token(TEST_SMOL_TOKEN))
+            .respond_with(DynamicJsonResp(Arc::clone(&metrics_json)))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/v1/machines/smol_peak_01/usage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "cost": { "totalMicros": 900 }
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("DELETE"))
+            .and(path("/v1/machines/smol_peak_01"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/v1/machines/smol_peak_01/deletion"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "executionGone": true
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = smol_for(&server.uri());
+        let mut req = CreateSandboxRequest::command("alpine:3.20");
+        req.resources = ResourceSpec::new(1.0, 512);
+        let created = provider.create(&req).await.expect("create");
+        assert_eq!(created.receipt.resources.vcpu, 2.0);
+        assert_eq!(created.receipt.resources.memory_mb, 2048);
+
+        let expected_resources = ResourceSpec {
+            vcpu: 2.0,
+            memory_mb: 2048,
+            disk_mb: Some(10_240),
+        };
+
+        // 1. Running status reads `rssMb` = 240 and upstream `MachineInfo.resources`.
+        let st1 = provider.status("smol_peak_01").await.unwrap();
+        assert_eq!(st1.data.resources, Some(expected_resources.clone()));
+        assert_eq!(st1.data.peak_memory_mb, Some(240));
+        assert_eq!(st1.receipt.resources.peak_memory_mb, Some(240));
+
+        // 2. When `rssMb` is 0/absent, falls back to `memoryMb` = 310 and updates high-water mark.
+        *metrics_json.lock().unwrap() = json!({ "rssMb": 0, "memoryMb": 310 });
+        let st2 = provider.status("smol_peak_01").await.unwrap();
+        assert_eq!(st2.data.peak_memory_mb, Some(310));
+        assert_eq!(st2.receipt.resources.peak_memory_mb, Some(310));
+
+        // 3. Lower subsequent sample (150 MiB) keeps high-water mark at 310 MiB.
+        *metrics_json.lock().unwrap() = json!({ "rssMb": 150 });
+        let st3 = provider.status("smol_peak_01").await.unwrap();
+        assert_eq!(st3.data.peak_memory_mb, Some(310));
+
+        // 4. OOM error state skips live metrics fetch and retains both `resources` and high-water mark.
+        *state_json.lock().unwrap() = json!({
+            "id": "smol_peak_01",
+            "state": "error",
+            "ready": false,
+            "error": "oom killed",
+            "resources": { "cpus": 2, "memoryMb": 2048, "diskGb": 10 }
+        });
+        *metrics_json.lock().unwrap() = json!({ "rssMb": 999 });
+        let st_oom = provider.status("smol_peak_01").await.unwrap();
+        assert_eq!(st_oom.data.state, SandboxState::Failed);
+        assert_eq!(st_oom.data.failure_code, Some(FailureCode::OomKilled));
+        assert_eq!(st_oom.data.resources, Some(expected_resources));
+        assert_eq!(st_oom.data.peak_memory_mb, Some(310));
+
+        // 5. `destroy` samples `/metrics` right before `DELETE` and attaches high-water mark onto Receipt.
+        *metrics_json.lock().unwrap() = json!({ "rssMb": 415 });
+        let destroyed = provider.destroy("smol_peak_01").await.unwrap();
+        assert_eq!(destroyed.receipt.resources.peak_memory_mb, Some(415));
+        assert_eq!(
+            destroyed.receipt.cost.provider_reported_cost_usd,
+            Some(0.0009)
         );
     }
 }

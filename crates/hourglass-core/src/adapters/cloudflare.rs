@@ -1101,6 +1101,8 @@ impl SandboxProvider for CloudflareProvider {
             exit_code: parsed.exit_code,
             active_duration_ms: Some(parsed.active_duration_ms),
             failure_code: None,
+            resources: Some(resources_spec.clone()),
+            peak_memory_mb: None,
         };
         let timings = ReceiptTimings {
             active_duration_ms: Some(parsed.active_duration_ms),
@@ -1199,6 +1201,8 @@ impl SandboxProvider for CloudflareProvider {
             exit_code: None,
             active_duration_ms: None,
             failure_code: None,
+            resources: Some(resources_spec.clone()),
+            peak_memory_mb: None,
         };
         let timings = ReceiptTimings {
             drain_ms: Some(parsed.drain_ms),

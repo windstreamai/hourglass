@@ -78,6 +78,7 @@ fn validate_resources(resources: &ReceiptResources) -> Result<ReceiptResources, 
         vcpu_seconds,
         memory_gb_seconds,
         disk_gb_seconds,
+        peak_memory_mb: resources.peak_memory_mb,
     })
 }
 

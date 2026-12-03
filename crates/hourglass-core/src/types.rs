@@ -227,9 +227,15 @@ pub struct CapabilityRequirements {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RoutingStrategySpec {
-    Explicit { provider: String },
-    FallbackChain { providers: Vec<String> },
-    WeightedSplit { weights: BTreeMap<String, u32> },
+    Explicit {
+        provider: String,
+    },
+    FallbackChain {
+        providers: Vec<String>,
+    },
+    WeightedSplit {
+        weights: BTreeMap<String, u32>,
+    },
     /// Cost-minimizing routing seam defined in the v0.1.0 contract.
     ///
     /// Remains unwired in v0.1.0 until production `WeightedSplit` receipts validate
@@ -530,7 +536,7 @@ pub enum SandboxState {
 }
 
 /// Observed status snapshot of a sandbox without exposing guest `env` or raw upstream errors.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SandboxStatus {
     pub sandbox_id: String,
     pub provider_id: String,
@@ -542,6 +548,10 @@ pub struct SandboxStatus {
     pub active_duration_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_code: Option<FailureCode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<ResourceSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_memory_mb: Option<u64>,
 }
 
 /// Telemetry observation vantage point.
@@ -589,6 +599,8 @@ pub struct ReceiptResources {
     pub memory_gb_seconds: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_gb_seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_memory_mb: Option<u64>,
 }
 
 impl ReceiptResources {
@@ -603,7 +615,14 @@ impl ReceiptResources {
             vcpu_seconds: spec.vcpu * secs,
             memory_gb_seconds: memory_gb * secs,
             disk_gb_seconds,
+            peak_memory_mb: None,
         }
+    }
+
+    /// Attaches an optional observed peak resident/cgroup memory high-water mark in MiB.
+    pub fn with_peak_memory_mb(mut self, peak_memory_mb: Option<u64>) -> Self {
+        self.peak_memory_mb = peak_memory_mb;
+        self
     }
 }
 
@@ -615,6 +634,7 @@ impl Default for ReceiptResources {
             vcpu_seconds: 0.0,
             memory_gb_seconds: 0.0,
             disk_gb_seconds: None,
+            peak_memory_mb: None,
         }
     }
 }
@@ -781,5 +801,64 @@ mod tests {
                 .map(String::as_str),
             Some(canary)
         );
+    }
+
+    #[test]
+    fn sandbox_status_and_receipt_resources_additive_json_backward_compatibility() {
+        let minimal_status = SandboxStatus {
+            sandbox_id: "sbx_01".to_string(),
+            provider_id: "docker".to_string(),
+            mode: WorkloadMode::Command,
+            state: SandboxState::Running,
+            exit_code: None,
+            active_duration_ms: None,
+            failure_code: None,
+            resources: None,
+            peak_memory_mb: None,
+        };
+        let status_json: serde_json::Value =
+            serde_json::to_value(&minimal_status).expect("serialize minimal SandboxStatus");
+        let status_obj = status_json.as_object().unwrap();
+        assert!(!status_obj.contains_key("resources"));
+        assert!(!status_obj.contains_key("peak_memory_mb"));
+
+        let legacy_status: SandboxStatus = serde_json::from_str(
+            r#"{"sandbox_id":"sbx_legacy","provider_id":"fly","mode":"worker","state":"failed","failure_code":"oom_killed"}"#,
+        )
+        .expect("deserialize v0.2 SandboxStatus without additive fields");
+        assert_eq!(legacy_status.failure_code, Some(FailureCode::OomKilled));
+        assert_eq!(legacy_status.resources, None);
+        assert_eq!(legacy_status.peak_memory_mb, None);
+
+        let populated_status = SandboxStatus {
+            resources: Some(ResourceSpec {
+                vcpu: 2.5,
+                memory_mb: 2048,
+                disk_mb: Some(10240),
+            }),
+            peak_memory_mb: Some(412),
+            ..minimal_status
+        };
+        let roundtrip: SandboxStatus =
+            serde_json::from_str(&serde_json::to_string(&populated_status).unwrap()).unwrap();
+        assert_eq!(roundtrip, populated_status);
+
+        let base_res =
+            ReceiptResources::from_spec_and_duration_ms(&ResourceSpec::new(2.0, 1024), 5_000);
+        let base_res_val: serde_json::Value = serde_json::to_value(&base_res).unwrap();
+        assert!(!base_res_val
+            .as_object()
+            .unwrap()
+            .contains_key("peak_memory_mb"));
+
+        let legacy_res: ReceiptResources = serde_json::from_str(
+            r#"{"vcpu":1.0,"memory_mb":512,"vcpu_seconds":2.0,"memory_gb_seconds":1.0}"#,
+        )
+        .expect("deserialize v0.2 ReceiptResources without peak_memory_mb");
+        assert_eq!(legacy_res.peak_memory_mb, None);
+
+        let with_peak = base_res.with_peak_memory_mb(Some(384));
+        let with_peak_val: serde_json::Value = serde_json::to_value(&with_peak).unwrap();
+        assert_eq!(with_peak_val["peak_memory_mb"], serde_json::json!(384));
     }
 }

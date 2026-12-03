@@ -149,7 +149,13 @@ impl DaytonaProvider {
             .credentials
             .resolve(PROVIDER_ID, &RequestAuthContext::default())
             .map_err(|err| {
-                self.attach_failure_receipt(err, sandbox_id.clone(), mode, operation, resources_spec)
+                self.attach_failure_receipt(
+                    err,
+                    sandbox_id.clone(),
+                    mode,
+                    operation,
+                    resources_spec,
+                )
             })?;
 
         match creds {
@@ -481,7 +487,8 @@ impl SandboxProvider for DaytonaProvider {
         if !response.status().is_success() {
             let code = response.status().as_u16();
             let _ = response.bytes().await;
-            let hg_err = map_upstream_http_status(PROVIDER_ID, code, None, DiagnosticStep::Provision);
+            let hg_err =
+                map_upstream_http_status(PROVIDER_ID, code, None, DiagnosticStep::Provision);
             return Err(self.attach_failure_receipt(
                 hg_err,
                 None,
@@ -625,10 +632,7 @@ impl SandboxProvider for DaytonaProvider {
             timeout: req.timeout_ms.map(|ms| (ms / 1000).max(1)),
         };
 
-        let effective_toolbox = session
-            .toolbox_base_url
-            .as_deref()
-            .unwrap_or(&toolbox_base);
+        let effective_toolbox = session.toolbox_base_url.as_deref().unwrap_or(&toolbox_base);
         let url = format!("{effective_toolbox}/{sandbox_id}/process/execute");
         let started = Instant::now();
         let response = self
@@ -652,12 +656,8 @@ impl SandboxProvider for DaytonaProvider {
         if !response.status().is_success() {
             let code = response.status().as_u16();
             let _ = response.bytes().await;
-            let hg_err = map_upstream_http_status(
-                PROVIDER_ID,
-                code,
-                Some(sandbox_id),
-                DiagnosticStep::Exec,
-            );
+            let hg_err =
+                map_upstream_http_status(PROVIDER_ID, code, Some(sandbox_id), DiagnosticStep::Exec);
             return Err(self.attach_failure_receipt(
                 hg_err,
                 Some(sandbox_id.to_string()),
@@ -758,10 +758,7 @@ impl SandboxProvider for DaytonaProvider {
             }
         };
 
-        let effective_toolbox = session
-            .toolbox_base_url
-            .as_deref()
-            .unwrap_or(&toolbox_base);
+        let effective_toolbox = session.toolbox_base_url.as_deref().unwrap_or(&toolbox_base);
         let encoded_path = percent_encode_component(&canonical_path);
         let url = format!("{effective_toolbox}/{sandbox_id}/files/upload?path={encoded_path}");
         let boundary = format!("hourglass_daytona_{}", Uuid::new_v4().simple());
@@ -779,8 +776,7 @@ impl SandboxProvider for DaytonaProvider {
             .send()
             .await
             .map_err(|err| {
-                let hg_err =
-                    map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::FileIo);
+                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::FileIo);
                 self.attach_failure_receipt(
                     hg_err,
                     Some(sandbox_id.to_string()),
@@ -879,10 +875,7 @@ impl SandboxProvider for DaytonaProvider {
             }
         };
 
-        let effective_toolbox = session
-            .toolbox_base_url
-            .as_deref()
-            .unwrap_or(&toolbox_base);
+        let effective_toolbox = session.toolbox_base_url.as_deref().unwrap_or(&toolbox_base);
         let encoded_path = percent_encode_component(&canonical_path);
         let url = format!("{effective_toolbox}/{sandbox_id}/files/download?path={encoded_path}");
         let started = Instant::now();
@@ -893,8 +886,7 @@ impl SandboxProvider for DaytonaProvider {
             .send()
             .await
             .map_err(|err| {
-                let hg_err =
-                    map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::FileIo);
+                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::FileIo);
                 self.attach_failure_receipt(
                     hg_err,
                     Some(sandbox_id.to_string()),
@@ -926,8 +918,7 @@ impl SandboxProvider for DaytonaProvider {
             .bytes()
             .await
             .map_err(|err| {
-                let hg_err =
-                    map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::FileIo);
+                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::FileIo);
                 self.attach_failure_receipt(
                     hg_err,
                     Some(sandbox_id.to_string()),
@@ -1001,8 +992,7 @@ impl SandboxProvider for DaytonaProvider {
             .send()
             .await
             .map_err(|err| {
-                let hg_err =
-                    map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Status);
+                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Status);
                 self.attach_failure_receipt(
                     hg_err,
                     Some(sandbox_id.to_string()),
@@ -1056,6 +1046,8 @@ impl SandboxProvider for DaytonaProvider {
             exit_code: None,
             active_duration_ms: Some(active_ms),
             failure_code: None,
+            resources: Some(resources_spec.clone()),
+            peak_memory_mb: None,
         };
         let timings = ReceiptTimings {
             active_duration_ms: Some(active_ms),
@@ -1082,15 +1074,17 @@ impl SandboxProvider for DaytonaProvider {
             .session(sandbox_id)
             .map(|s| s.resources)
             .unwrap_or_default();
-        require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Drain).map_err(|err| {
-            self.attach_failure_receipt(
-                err,
-                Some(sandbox_id.to_string()),
-                WorkloadMode::Worker,
-                SandboxOperation::Drain,
-                &resources_spec,
-            )
-        })?;
+        require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Drain).map_err(
+            |err| {
+                self.attach_failure_receipt(
+                    err,
+                    Some(sandbox_id.to_string()),
+                    WorkloadMode::Worker,
+                    SandboxOperation::Drain,
+                    &resources_spec,
+                )
+            },
+        )?;
 
         let (api_key, api_base, _, _) = self.resolve_creds(
             Some(sandbox_id.to_string()),
@@ -1107,8 +1101,7 @@ impl SandboxProvider for DaytonaProvider {
             .send()
             .await
             .map_err(|err| {
-                let hg_err =
-                    map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Drain);
+                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Drain);
                 self.attach_failure_receipt(
                     hg_err,
                     Some(sandbox_id.to_string()),
@@ -1145,6 +1138,8 @@ impl SandboxProvider for DaytonaProvider {
             exit_code: None,
             active_duration_ms: None,
             failure_code: None,
+            resources: Some(resources_spec.clone()),
+            peak_memory_mb: None,
         };
         let timings = ReceiptTimings {
             drain_ms: Some(drain_ms),
@@ -1402,8 +1397,8 @@ mod tests {
     use super::*;
     use crate::config::HourglassConfig;
     use crate::conformance::{
-        DEFAULT_CANARY_SECRET, assert_error_no_canary_leak, assert_no_canary_leak,
-        run_command_conformance, run_worker_conformance,
+        assert_error_no_canary_leak, assert_no_canary_leak, run_command_conformance,
+        run_worker_conformance, DEFAULT_CANARY_SECRET,
     };
     use crate::traits::EnvConfigCredentialSource;
     use serde_json::json;
@@ -1418,11 +1413,10 @@ mod tests {
         cfg.providers.daytona.enabled = true;
         cfg.providers.daytona.api_base_url = Some(format!("{uri}/api"));
         cfg.providers.daytona.toolbox_base_url = Some(format!("{uri}/toolbox"));
-        let env_map = BTreeMap::from([(
-            "DAYTONA_API_KEY".to_string(),
-            TEST_DAYTONA_KEY.to_string(),
-        )]);
-        let creds = Arc::new(EnvConfigCredentialSource::with_env_map(cfg.clone(), env_map).unwrap());
+        let env_map =
+            BTreeMap::from([("DAYTONA_API_KEY".to_string(), TEST_DAYTONA_KEY.to_string())]);
+        let creds =
+            Arc::new(EnvConfigCredentialSource::with_env_map(cfg.clone(), env_map).unwrap());
         DaytonaProvider::with_config(creds, cfg.providers.daytona, PricingCatalog::builtin().ok())
             .with_teardown_poll_policy(3, Duration::from_millis(5))
     }
@@ -1690,7 +1684,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn daytona_destroy_preserves_session_on_poll_exhaustion_and_5xx_and_honors_explicit_image() {
+    async fn daytona_destroy_preserves_session_on_poll_exhaustion_and_5xx_and_honors_explicit_image(
+    ) {
         let server = MockServer::start().await;
         let seen_images: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
         let files: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::new()));
@@ -1971,17 +1966,22 @@ mod tests {
         cfg.providers.daytona.enabled = true;
         cfg.providers.daytona.api_base_url = Some(format!("{}/api", control_server.uri()));
         cfg.providers.daytona.toolbox_base_url = Some("http://127.0.0.1:9/unreachable".to_string());
-        let env_map = BTreeMap::from([(
-            "DAYTONA_API_KEY".to_string(),
-            TEST_DAYTONA_KEY.to_string(),
-        )]);
-        let creds = Arc::new(EnvConfigCredentialSource::with_env_map(cfg.clone(), env_map).unwrap());
-        let fresh_provider =
-            DaytonaProvider::with_config(creds, cfg.providers.daytona, PricingCatalog::builtin().ok());
+        let env_map =
+            BTreeMap::from([("DAYTONA_API_KEY".to_string(), TEST_DAYTONA_KEY.to_string())]);
+        let creds =
+            Arc::new(EnvConfigCredentialSource::with_env_map(cfg.clone(), env_map).unwrap());
+        let fresh_provider = DaytonaProvider::with_config(
+            creds,
+            cfg.providers.daytona,
+            PricingCatalog::builtin().ok(),
+        );
         assert_eq!(fresh_provider.active_session_count(), 0);
 
         let exec_out = fresh_provider
-            .exec("dtn_stateless_01", &ExecRequest::new(["/bin/sh", "-c", "echo ok"]))
+            .exec(
+                "dtn_stateless_01",
+                &ExecRequest::new(["/bin/sh", "-c", "echo ok"]),
+            )
             .await
             .expect("exec recovers toolboxProxyUrl from control-plane GET");
         assert_eq!(exec_out.data.stdout_utf8_lossy(), "recovered-toolbox-ok");

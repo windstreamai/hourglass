@@ -155,7 +155,13 @@ impl BlaxelProvider {
             .credentials
             .resolve(PROVIDER_ID, &RequestAuthContext::default())
             .map_err(|err| {
-                self.attach_failure_receipt(err, sandbox_id.clone(), mode, operation, resources_spec)
+                self.attach_failure_receipt(
+                    err,
+                    sandbox_id.clone(),
+                    mode,
+                    operation,
+                    resources_spec,
+                )
             })?;
 
         match creds {
@@ -523,21 +529,21 @@ impl SandboxProvider for BlaxelProvider {
 
         let url = format!("{api_base}/sandboxes");
         let started = Instant::now();
-        let response =
-            Self::apply_headers(self.http.post(&url), &api_key, workspace.as_deref())
-                .json(&payload)
-                .send()
-                .await
-                .map_err(|err| {
-                    let hg_err =
-                        map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Provision);
-                    self.attach_failure_receipt(hg_err, None, req.mode, operation, &req.resources)
-                })?;
+        let response = Self::apply_headers(self.http.post(&url), &api_key, workspace.as_deref())
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|err| {
+                let hg_err =
+                    map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Provision);
+                self.attach_failure_receipt(hg_err, None, req.mode, operation, &req.resources)
+            })?;
 
         if !response.status().is_success() {
             let code = response.status().as_u16();
             let _ = response.bytes().await;
-            let hg_err = map_upstream_http_status(PROVIDER_ID, code, None, DiagnosticStep::Provision);
+            let hg_err =
+                map_upstream_http_status(PROVIDER_ID, code, None, DiagnosticStep::Provision);
             return Err(self.attach_failure_receipt(
                 hg_err,
                 None,
@@ -689,32 +695,26 @@ impl SandboxProvider for BlaxelProvider {
 
         let url = format!("{runtime_url}/process");
         let started = Instant::now();
-        let response =
-            Self::apply_headers(self.http.post(&url), &api_key, workspace.as_deref())
-                .json(&payload)
-                .send()
-                .await
-                .map_err(|err| {
-                    let hg_err =
-                        map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Exec);
-                    self.attach_failure_receipt(
-                        hg_err,
-                        Some(sandbox_id.to_string()),
-                        WorkloadMode::Command,
-                        SandboxOperation::Exec,
-                        &resources_spec,
-                    )
-                })?;
+        let response = Self::apply_headers(self.http.post(&url), &api_key, workspace.as_deref())
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|err| {
+                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Exec);
+                self.attach_failure_receipt(
+                    hg_err,
+                    Some(sandbox_id.to_string()),
+                    WorkloadMode::Command,
+                    SandboxOperation::Exec,
+                    &resources_spec,
+                )
+            })?;
 
         if !response.status().is_success() {
             let code = response.status().as_u16();
             let _ = response.bytes().await;
-            let hg_err = map_upstream_http_status(
-                PROVIDER_ID,
-                code,
-                Some(sandbox_id),
-                DiagnosticStep::Exec,
-            );
+            let hg_err =
+                map_upstream_http_status(PROVIDER_ID, code, Some(sandbox_id), DiagnosticStep::Exec);
             return Err(self.attach_failure_receipt(
                 hg_err,
                 Some(sandbox_id.to_string()),
@@ -739,7 +739,11 @@ impl SandboxProvider for BlaxelProvider {
             )
         })?;
         let exec_ms = elapsed_ms(started).max(1);
-        let stdout = parsed.stdout.or(parsed.logs).unwrap_or_default().into_bytes();
+        let stdout = parsed
+            .stdout
+            .or(parsed.logs)
+            .unwrap_or_default()
+            .into_bytes();
         let stderr = parsed.stderr.unwrap_or_default().into_bytes();
 
         let timings = ReceiptTimings {
@@ -776,16 +780,15 @@ impl SandboxProvider for BlaxelProvider {
             .as_ref()
             .map(|s| s.resources.clone())
             .unwrap_or_default();
-        let (_abs, rel_path) =
-            normalize_workspace_path(&req.path, PROVIDER_ID).map_err(|err| {
-                self.attach_failure_receipt(
-                    err,
-                    Some(sandbox_id.to_string()),
-                    WorkloadMode::Command,
-                    SandboxOperation::WriteFile,
-                    &resources_spec,
-                )
-            })?;
+        let (_abs, rel_path) = normalize_workspace_path(&req.path, PROVIDER_ID).map_err(|err| {
+            self.attach_failure_receipt(
+                err,
+                Some(sandbox_id.to_string()),
+                WorkloadMode::Command,
+                SandboxOperation::WriteFile,
+                &resources_spec,
+            )
+        })?;
         require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::FileIo).map_err(
             |err| {
                 self.attach_failure_receipt(
@@ -903,16 +906,15 @@ impl SandboxProvider for BlaxelProvider {
             .as_ref()
             .map(|s| s.resources.clone())
             .unwrap_or_default();
-        let (_abs, rel_path) =
-            normalize_workspace_path(path, PROVIDER_ID).map_err(|err| {
-                self.attach_failure_receipt(
-                    err,
-                    Some(sandbox_id.to_string()),
-                    WorkloadMode::Command,
-                    SandboxOperation::ReadFile,
-                    &resources_spec,
-                )
-            })?;
+        let (_abs, rel_path) = normalize_workspace_path(path, PROVIDER_ID).map_err(|err| {
+            self.attach_failure_receipt(
+                err,
+                Some(sandbox_id.to_string()),
+                WorkloadMode::Command,
+                SandboxOperation::ReadFile,
+                &resources_spec,
+            )
+        })?;
         require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::FileIo).map_err(
             |err| {
                 self.attach_failure_receipt(
@@ -948,12 +950,14 @@ impl SandboxProvider for BlaxelProvider {
         let url = format!("{runtime_url}/filesystem/workspace/{encoded_rel}");
         let started = Instant::now();
         let response = Self::apply_headers(self.http.get(&url), &api_key, workspace.as_deref())
-            .header(reqwest::header::ACCEPT, "application/octet-stream, application/json")
+            .header(
+                reqwest::header::ACCEPT,
+                "application/octet-stream, application/json",
+            )
             .send()
             .await
             .map_err(|err| {
-                let hg_err =
-                    map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::FileIo);
+                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::FileIo);
                 self.attach_failure_receipt(
                     hg_err,
                     Some(sandbox_id.to_string()),
@@ -991,8 +995,7 @@ impl SandboxProvider for BlaxelProvider {
             .bytes()
             .await
             .map_err(|err| {
-                let hg_err =
-                    map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::FileIo);
+                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::FileIo);
                 self.attach_failure_receipt(
                     hg_err,
                     Some(sandbox_id.to_string()),
@@ -1069,8 +1072,7 @@ impl SandboxProvider for BlaxelProvider {
             .send()
             .await
             .map_err(|err| {
-                let hg_err =
-                    map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Status);
+                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Status);
                 self.attach_failure_receipt(
                     hg_err,
                     Some(sandbox_id.to_string()),
@@ -1124,6 +1126,8 @@ impl SandboxProvider for BlaxelProvider {
             exit_code: None,
             active_duration_ms: Some(active_ms),
             failure_code: None,
+            resources: Some(resources_spec.clone()),
+            peak_memory_mb: None,
         };
         let timings = ReceiptTimings {
             active_duration_ms: Some(active_ms),
@@ -1151,15 +1155,17 @@ impl SandboxProvider for BlaxelProvider {
             .as_ref()
             .map(|s| s.resources.clone())
             .unwrap_or_default();
-        require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Drain).map_err(|err| {
-            self.attach_failure_receipt(
-                err,
-                Some(sandbox_id.to_string()),
-                WorkloadMode::Worker,
-                SandboxOperation::Drain,
-                &resources_spec,
-            )
-        })?;
+        require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Drain).map_err(
+            |err| {
+                self.attach_failure_receipt(
+                    err,
+                    Some(sandbox_id.to_string()),
+                    WorkloadMode::Worker,
+                    SandboxOperation::Drain,
+                    &resources_spec,
+                )
+            },
+        )?;
 
         let (api_key, api_base, workspace, _) = self.resolve_creds(
             Some(sandbox_id.to_string()),
@@ -1194,8 +1200,7 @@ impl SandboxProvider for BlaxelProvider {
             .send()
             .await
             .map_err(|err| {
-                let hg_err =
-                    map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Drain);
+                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Drain);
                 self.attach_failure_receipt(
                     hg_err,
                     Some(sandbox_id.to_string()),
@@ -1232,6 +1237,8 @@ impl SandboxProvider for BlaxelProvider {
             exit_code: None,
             active_duration_ms: None,
             failure_code: None,
+            resources: Some(resources_spec.clone()),
+            peak_memory_mb: None,
         };
         let timings = ReceiptTimings {
             drain_ms: Some(drain_ms),
@@ -1280,21 +1287,20 @@ impl SandboxProvider for BlaxelProvider {
         )?;
         let url = format!("{api_base}/sandboxes/{sandbox_id}");
         let started = Instant::now();
-        let response =
-            Self::apply_headers(self.http.delete(&url), &api_key, workspace.as_deref())
-                .send()
-                .await
-                .map_err(|err| {
-                    let hg_err =
-                        map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Teardown);
-                    self.attach_failure_receipt(
-                        hg_err,
-                        Some(sandbox_id.to_string()),
-                        mode,
-                        SandboxOperation::Destroy,
-                        &resources_spec,
-                    )
-                })?;
+        let response = Self::apply_headers(self.http.delete(&url), &api_key, workspace.as_deref())
+            .send()
+            .await
+            .map_err(|err| {
+                let hg_err =
+                    map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Teardown);
+                self.attach_failure_receipt(
+                    hg_err,
+                    Some(sandbox_id.to_string()),
+                    mode,
+                    SandboxOperation::Destroy,
+                    &resources_spec,
+                )
+            })?;
 
         if response.status() == reqwest::StatusCode::NOT_FOUND && session.is_some() {
             let _ = response.bytes().await;
@@ -1343,24 +1349,20 @@ impl SandboxProvider for BlaxelProvider {
         // (`TERMINATED` / `STOPPED` / `DELETED`) before removing the handle or sealing the receipt.
         let mut confirmed = false;
         for attempt in 0..self.teardown_poll_attempts {
-            let check =
-                Self::apply_headers(self.http.get(&url), &api_key, workspace.as_deref())
-                    .send()
-                    .await
-                    .map_err(|err| {
-                        let hg_err = map_reqwest_transport_error(
-                            PROVIDER_ID,
-                            &err,
-                            DiagnosticStep::Teardown,
-                        );
-                        self.attach_failure_receipt(
-                            hg_err,
-                            Some(sandbox_id.to_string()),
-                            mode,
-                            SandboxOperation::Destroy,
-                            &resources_spec,
-                        )
-                    })?;
+            let check = Self::apply_headers(self.http.get(&url), &api_key, workspace.as_deref())
+                .send()
+                .await
+                .map_err(|err| {
+                    let hg_err =
+                        map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Teardown);
+                    self.attach_failure_receipt(
+                        hg_err,
+                        Some(sandbox_id.to_string()),
+                        mode,
+                        SandboxOperation::Destroy,
+                        &resources_spec,
+                    )
+                })?;
 
             if check.status() == reqwest::StatusCode::NOT_FOUND {
                 let _ = check.bytes().await;
@@ -1460,8 +1462,8 @@ mod tests {
     use super::*;
     use crate::config::HourglassConfig;
     use crate::conformance::{
-        DEFAULT_CANARY_SECRET, assert_error_no_canary_leak, assert_no_canary_leak,
-        run_command_conformance, run_worker_conformance,
+        assert_error_no_canary_leak, assert_no_canary_leak, run_command_conformance,
+        run_worker_conformance, DEFAULT_CANARY_SECRET,
     };
     use crate::traits::EnvConfigCredentialSource;
     use serde_json::json;
@@ -1477,7 +1479,8 @@ mod tests {
         cfg.providers.blaxel.api_base_url = Some(format!("{uri}/v0"));
         cfg.providers.blaxel.workspace = Some("ws-1".to_string());
         let env_map = BTreeMap::from([("BLAXEL_API_KEY".to_string(), TEST_BLAXEL_KEY.to_string())]);
-        let creds = Arc::new(EnvConfigCredentialSource::with_env_map(cfg.clone(), env_map).unwrap());
+        let creds =
+            Arc::new(EnvConfigCredentialSource::with_env_map(cfg.clone(), env_map).unwrap());
         BlaxelProvider::with_config(creds, cfg.providers.blaxel, PricingCatalog::builtin().ok())
             .with_teardown_poll_policy(3, Duration::from_millis(5))
     }
@@ -1667,9 +1670,13 @@ mod tests {
         cfg.providers.blaxel.api_base_url = Some(format!("{uri}/v0"));
         cfg.providers.blaxel.workspace = Some("ws-1".to_string());
         let env_map = BTreeMap::from([("BLAXEL_API_KEY".to_string(), TEST_BLAXEL_KEY.to_string())]);
-        let creds = Arc::new(EnvConfigCredentialSource::with_env_map(cfg.clone(), env_map).unwrap());
-        let provider =
-            BlaxelProvider::with_config(creds, cfg.providers.blaxel, PricingCatalog::builtin().ok());
+        let creds =
+            Arc::new(EnvConfigCredentialSource::with_env_map(cfg.clone(), env_map).unwrap());
+        let provider = BlaxelProvider::with_config(
+            creds,
+            cfg.providers.blaxel,
+            PricingCatalog::builtin().ok(),
+        );
 
         let mut create_req = CreateSandboxRequest::command("alpine:3.20");
         create_req.egress = EgressPolicy::Full;
@@ -1703,7 +1710,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn blaxel_destroy_preserves_session_on_poll_exhaustion_and_status_5xx_and_honors_explicit_image() {
+    async fn blaxel_destroy_preserves_session_on_poll_exhaustion_and_status_5xx_and_honors_explicit_image(
+    ) {
         let server = MockServer::start().await;
         let seen_images: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let phase: Arc<Mutex<&'static str>> = Arc::new(Mutex::new("DELETING"));
@@ -1861,7 +1869,11 @@ mod tests {
         impl Respond for FsPut {
             fn respond(&self, req: &WireRequest) -> ResponseTemplate {
                 let parsed: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
-                let content = parsed["content"].as_str().unwrap_or_default().as_bytes().to_vec();
+                let content = parsed["content"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .as_bytes()
+                    .to_vec();
                 self.0
                     .lock()
                     .unwrap()
@@ -1908,7 +1920,10 @@ mod tests {
         assert_eq!(fresh_provider.active_session_count(), 0);
 
         let exec_out = fresh_provider
-            .exec("blx-stateless-01", &ExecRequest::new(["/bin/sh", "-c", "echo ok"]))
+            .exec(
+                "blx-stateless-01",
+                &ExecRequest::new(["/bin/sh", "-c", "echo ok"]),
+            )
             .await
             .expect("exec recovers metadata.url on cache miss");
         assert_eq!(exec_out.data.stdout_utf8_lossy(), "recovered-blaxel-ok");

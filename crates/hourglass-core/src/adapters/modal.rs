@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
 use futures::stream::{self, Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 
@@ -283,7 +283,13 @@ impl ModalProvider {
             .credential_source
             .resolve(PROVIDER_ID, &RequestAuthContext::default())
             .map_err(|err| {
-                self.attach_failure_receipt(err, sandbox_id.clone(), mode, operation, resources_spec)
+                self.attach_failure_receipt(
+                    err,
+                    sandbox_id.clone(),
+                    mode,
+                    operation,
+                    resources_spec,
+                )
             })?;
 
         match creds {
@@ -749,8 +755,7 @@ impl SandboxProvider for ModalProvider {
             .send()
             .await
             .map_err(|err| {
-                let hg_err =
-                    map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::FileIo);
+                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::FileIo);
                 self.attach_failure_receipt(
                     hg_err,
                     Some(sandbox_id.to_string()),
@@ -853,8 +858,7 @@ impl SandboxProvider for ModalProvider {
             .send()
             .await
             .map_err(|err| {
-                let hg_err =
-                    map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::FileIo);
+                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::FileIo);
                 self.attach_failure_receipt(
                     hg_err,
                     Some(sandbox_id.to_string()),
@@ -892,8 +896,7 @@ impl SandboxProvider for ModalProvider {
             .bytes()
             .await
             .map_err(|err| {
-                let hg_err =
-                    map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::FileIo);
+                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::FileIo);
                 self.attach_failure_receipt(
                     hg_err,
                     Some(sandbox_id.to_string()),
@@ -968,8 +971,7 @@ impl SandboxProvider for ModalProvider {
             .send()
             .await
             .map_err(|err| {
-                let hg_err =
-                    map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Status);
+                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Status);
                 self.attach_failure_receipt(
                     hg_err,
                     Some(sandbox_id.to_string()),
@@ -1020,6 +1022,8 @@ impl SandboxProvider for ModalProvider {
             exit_code: parsed.exit_code,
             active_duration_ms: Some(parsed.active_duration_ms),
             failure_code: None,
+            resources: Some(resources_spec.clone()),
+            peak_memory_mb: None,
         };
         let timings = ReceiptTimings {
             active_duration_ms: Some(parsed.active_duration_ms),
@@ -1047,15 +1051,17 @@ impl SandboxProvider for ModalProvider {
             .map(|t| t.resources)
             .unwrap_or_default();
 
-        require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Drain).map_err(|err| {
-            self.attach_failure_receipt(
-                err,
-                Some(sandbox_id.to_string()),
-                WorkloadMode::Worker,
-                SandboxOperation::Drain,
-                &resources_spec,
-            )
-        })?;
+        require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Drain).map_err(
+            |err| {
+                self.attach_failure_receipt(
+                    err,
+                    Some(sandbox_id.to_string()),
+                    WorkloadMode::Worker,
+                    SandboxOperation::Drain,
+                    &resources_spec,
+                )
+            },
+        )?;
 
         let (base_url, api_key, _app) = self.resolve_credentials(
             Some(sandbox_id.to_string()),
@@ -1072,8 +1078,7 @@ impl SandboxProvider for ModalProvider {
             .send()
             .await
             .map_err(|err| {
-                let hg_err =
-                    map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Drain);
+                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Drain);
                 self.attach_failure_receipt(
                     hg_err,
                     Some(sandbox_id.to_string()),
@@ -1124,6 +1129,8 @@ impl SandboxProvider for ModalProvider {
             exit_code: None,
             active_duration_ms: None,
             failure_code: None,
+            resources: Some(resources_spec.clone()),
+            peak_memory_mb: None,
         };
         let timings = ReceiptTimings {
             drain_ms: Some(parsed.drain_ms),
@@ -1209,11 +1216,10 @@ impl SandboxProvider for ModalProvider {
             ));
         }
 
-        let parsed: ModalBridgeDestroyResponse = response.json().await.unwrap_or(
-            ModalBridgeDestroyResponse {
-                teardown_ms: 0,
-            },
-        );
+        let parsed: ModalBridgeDestroyResponse = response
+            .json()
+            .await
+            .unwrap_or(ModalBridgeDestroyResponse { teardown_ms: 0 });
         self.sandboxes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1398,7 +1404,11 @@ fn parse_modal_sse_block(
     match ev {
         "stdout" => {
             let chunk: SseChunkPayload = serde_json::from_str(&joined).map_err(|_| {
-                HourglassError::provider(PROVIDER_ID, FailureCode::Provider5xx, DiagnosticStep::Exec)
+                HourglassError::provider(
+                    PROVIDER_ID,
+                    FailureCode::Provider5xx,
+                    DiagnosticStep::Exec,
+                )
             })?;
             let bytes = BASE64_STANDARD
                 .decode(chunk.data_b64.as_bytes())
@@ -1413,7 +1423,11 @@ fn parse_modal_sse_block(
         }
         "stderr" => {
             let chunk: SseChunkPayload = serde_json::from_str(&joined).map_err(|_| {
-                HourglassError::provider(PROVIDER_ID, FailureCode::Provider5xx, DiagnosticStep::Exec)
+                HourglassError::provider(
+                    PROVIDER_ID,
+                    FailureCode::Provider5xx,
+                    DiagnosticStep::Exec,
+                )
             })?;
             let bytes = BASE64_STANDARD
                 .decode(chunk.data_b64.as_bytes())
@@ -1428,7 +1442,11 @@ fn parse_modal_sse_block(
         }
         "exit" => {
             let exit: SseExitPayload = serde_json::from_str(&joined).map_err(|_| {
-                HourglassError::provider(PROVIDER_ID, FailureCode::Provider5xx, DiagnosticStep::Exec)
+                HourglassError::provider(
+                    PROVIDER_ID,
+                    FailureCode::Provider5xx,
+                    DiagnosticStep::Exec,
+                )
             })?;
             Ok(Some(ExecStreamEvent::Exit {
                 exit_code: exit.exit_code,
@@ -1464,8 +1482,8 @@ mod tests {
     use super::*;
     use crate::config::HourglassConfig;
     use crate::conformance::{
-        DEFAULT_CANARY_SECRET, assert_error_no_canary_leak, assert_no_canary_leak,
-        run_command_conformance, run_worker_conformance,
+        assert_error_no_canary_leak, assert_no_canary_leak, run_command_conformance,
+        run_worker_conformance, DEFAULT_CANARY_SECRET,
     };
     use crate::traits::EnvConfigCredentialSource;
     use serde_json::json;
@@ -1619,7 +1637,10 @@ mod tests {
             .await;
 
         let provider = modal_provider_for(&server.uri());
-        assert_eq!(provider.capabilities().isolation_tier, IsolationTier::GVisor);
+        assert_eq!(
+            provider.capabilities().isolation_tier,
+            IsolationTier::GVisor
+        );
 
         let cmd_rcpts = run_command_conformance(&provider, "alpine:3.20")
             .await

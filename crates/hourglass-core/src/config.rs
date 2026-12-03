@@ -575,6 +575,7 @@ allow_byok = true
             vcpu_seconds: 10.0,
             memory_gb_seconds: 10.0,
             disk_gb_seconds: Some(10.0),
+            peak_memory_mb: None,
         };
         let docker_cost = catalog.build_receipt_cost("docker", &res, None).unwrap();
         assert_eq!(docker_cost.catalog_estimated_cost_usd, 0.0);

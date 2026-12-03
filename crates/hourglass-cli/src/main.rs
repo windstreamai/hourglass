@@ -788,6 +788,8 @@ mod tests {
                     exit_code: None,
                     active_duration_ms: Some(100),
                     failure_code: None,
+                    resources: Some(ResourceSpec::default()),
+                    peak_memory_mb: None,
                 };
                 let rcpt = self.make_receipt(
                     Some(sandbox_id.to_string()),
@@ -823,6 +825,8 @@ mod tests {
                     exit_code: None,
                     active_duration_ms: Some(120),
                     failure_code: None,
+                    resources: Some(ResourceSpec::default()),
+                    peak_memory_mb: None,
                 };
                 let rcpt = self.make_receipt(
                     Some(sandbox_id.to_string()),

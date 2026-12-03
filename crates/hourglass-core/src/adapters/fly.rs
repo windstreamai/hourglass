@@ -272,15 +272,32 @@ struct FlyStopPayload {
     timeout: String,
 }
 
-/// Intentionally omits `config` (which in Fly's API echoes `config.env`!) so secrets from
-/// upstream `200 OK` responses are discarded during JSON deserialization.
+/// Intentionally omits `config.env` (which in Fly's API echoes guest secrets!) so secrets from
+/// upstream `200 OK` responses are discarded during JSON deserialization while still parsing
+/// optional `config.guest` hardware allocation.
 #[derive(Deserialize)]
 struct FlyMachineWireResponse {
     id: String,
     #[serde(default)]
     state: String,
     #[serde(default)]
+    config: Option<FlyMachineConfigGuestOnlyWire>,
+    #[serde(default)]
     events: Vec<FlyMachineEventWire>,
+}
+
+#[derive(Deserialize)]
+struct FlyMachineConfigGuestOnlyWire {
+    #[serde(default)]
+    guest: Option<FlyMachineGuestWire>,
+}
+
+#[derive(Deserialize)]
+struct FlyMachineGuestWire {
+    #[serde(default)]
+    cpus: Option<u32>,
+    #[serde(default)]
+    memory_mb: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -1697,6 +1714,19 @@ impl SandboxProvider for FlyProvider {
         let now = Instant::now();
         let active_duration_ms = elapsed_ms_at_least_one(session.created_at, now);
         let metered_ms = self.take_incremental_uptime_ms(sandbox_id, 1);
+        let resolved_resources = machine
+            .config
+            .as_ref()
+            .and_then(|c| c.guest.as_ref())
+            .and_then(|g| match (g.cpus, g.memory_mb) {
+                (Some(cpus), Some(memory_mb)) if cpus > 0 && memory_mb > 0 => Some(ResourceSpec {
+                    vcpu: f64::from(cpus),
+                    memory_mb,
+                    disk_mb: session.resources.disk_mb,
+                }),
+                _ => None,
+            })
+            .unwrap_or_else(|| session.resources.clone());
 
         let status_snapshot = SandboxStatus {
             sandbox_id: sandbox_id.to_string(),
@@ -1706,13 +1736,15 @@ impl SandboxProvider for FlyProvider {
             exit_code,
             active_duration_ms: Some(active_duration_ms),
             failure_code,
+            resources: Some(resolved_resources.clone()),
+            peak_memory_mb: None,
         };
 
         let receipt = self.make_receipt(
             Some(sandbox_id.to_string()),
             session.mode,
             SandboxOperation::Status,
-            &session.resources,
+            &resolved_resources,
             metered_ms,
             ReceiptTimings {
                 active_duration_ms: Some(active_duration_ms),
@@ -1965,6 +1997,8 @@ impl SandboxProvider for FlyProvider {
             exit_code: None,
             active_duration_ms: Some(active_duration_ms),
             failure_code: None,
+            resources: Some(session.resources.clone()),
+            peak_memory_mb: None,
         };
 
         let receipt = self.make_receipt(

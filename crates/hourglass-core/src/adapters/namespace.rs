@@ -16,8 +16,8 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 use crate::adapters::common::{
@@ -39,8 +39,7 @@ use crate::types::{
 /// Canonical provider identifier for Namespace Cloud (Apple Silicon macOS).
 pub const PROVIDER_ID: &str = "namespace";
 
-const CREATE_INSTANCE_PATH: &str =
-    "/namespace.cloud.compute.v1beta.ComputeService/CreateInstance";
+const CREATE_INSTANCE_PATH: &str = "/namespace.cloud.compute.v1beta.ComputeService/CreateInstance";
 const WAIT_INSTANCE_SYNC_PATH: &str =
     "/namespace.cloud.compute.v1beta.ComputeService/WaitInstanceSync";
 const DESCRIBE_INSTANCE_PATH: &str =
@@ -159,7 +158,13 @@ impl NamespaceProvider {
             .credentials
             .resolve(PROVIDER_ID, &RequestAuthContext::default())
             .map_err(|err| {
-                self.attach_failure_receipt(err, sandbox_id.clone(), mode, operation, resources_spec)
+                self.attach_failure_receipt(
+                    err,
+                    sandbox_id.clone(),
+                    mode,
+                    operation,
+                    resources_spec,
+                )
             })?;
 
         match creds {
@@ -708,11 +713,7 @@ fn rewrite_macos_workspace_arg(arg: &str) -> String {
             out.push_str(MACOS_WORKSPACE_ROOT);
             cursor = after_idx;
         } else {
-            let step = arg[idx..]
-                .chars()
-                .next()
-                .map(char::len_utf8)
-                .unwrap_or(1);
+            let step = arg[idx..].chars().next().map(char::len_utf8).unwrap_or(1);
             out.push_str(&arg[cursor..idx + step]);
             cursor = idx + step;
         }
@@ -859,7 +860,8 @@ impl SandboxProvider for NamespaceProvider {
         if !response.status().is_success() {
             let code = response.status().as_u16();
             let _ = response.bytes().await;
-            let hg_err = map_upstream_http_status(PROVIDER_ID, code, None, DiagnosticStep::Provision);
+            let hg_err =
+                map_upstream_http_status(PROVIDER_ID, code, None, DiagnosticStep::Provision);
             return Err(self.attach_failure_receipt(
                 hg_err,
                 None,
@@ -878,10 +880,7 @@ impl SandboxProvider for NamespaceProvider {
             self.attach_failure_receipt(err, None, req.mode, operation, &effective_resources)
         })?;
         effective_resources = extract_resources_from_envelope(&created, &effective_resources);
-        let mut lifecycle = created
-            .metadata
-            .as_ref()
-            .and_then(|m| m.lifecycle.clone());
+        let mut lifecycle = created.metadata.as_ref().and_then(|m| m.lifecycle.clone());
         let mut command_endpoint = normalize_endpoint(
             created
                 .extended_metadata
@@ -909,7 +908,10 @@ impl SandboxProvider for NamespaceProvider {
 
         // Wait synchronously until the Apple Silicon macOS VM reaches RUNNING/READY.
         if !matches!(
-            lifecycle.as_deref().map(|s| s.to_ascii_uppercase()).as_deref(),
+            lifecycle
+                .as_deref()
+                .map(|s| s.to_ascii_uppercase())
+                .as_deref(),
             Some("READY") | Some("RUNNING")
         ) {
             let wait_url = format!("{base_url}{WAIT_INSTANCE_SYNC_PATH}");
@@ -1247,7 +1249,8 @@ impl SandboxProvider for NamespaceProvider {
             ));
         }
 
-        let decoded_stdout = String::from_utf8_lossy(&decode_connect_bytes_field(&parsed.stdout)).into_owned();
+        let decoded_stdout =
+            String::from_utf8_lossy(&decode_connect_bytes_field(&parsed.stdout)).into_owned();
         let trimmed: String = decoded_stdout
             .chars()
             .filter(|c| !c.is_ascii_whitespace())
@@ -1333,8 +1336,7 @@ impl SandboxProvider for NamespaceProvider {
             .send()
             .await
             .map_err(|err| {
-                let hg_err =
-                    map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Status);
+                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Status);
                 self.attach_failure_receipt(
                     hg_err,
                     Some(sandbox_id.to_string()),
@@ -1408,6 +1410,8 @@ impl SandboxProvider for NamespaceProvider {
             exit_code: None,
             active_duration_ms: Some(active_ms),
             failure_code: None,
+            resources: Some(resources_spec.clone()),
+            peak_memory_mb: None,
         };
         let timings = ReceiptTimings {
             active_duration_ms: Some(active_ms),
@@ -1434,15 +1438,17 @@ impl SandboxProvider for NamespaceProvider {
             .session(sandbox_id)
             .map(|s| s.resources)
             .unwrap_or_else(default_namespace_resources);
-        require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Drain).map_err(|err| {
-            self.attach_failure_receipt(
-                err,
-                Some(sandbox_id.to_string()),
-                WorkloadMode::Worker,
-                SandboxOperation::Drain,
-                &resources_spec,
-            )
-        })?;
+        require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Drain).map_err(
+            |err| {
+                self.attach_failure_receipt(
+                    err,
+                    Some(sandbox_id.to_string()),
+                    WorkloadMode::Worker,
+                    SandboxOperation::Drain,
+                    &resources_spec,
+                )
+            },
+        )?;
 
         let (token, base_url, _) = self.resolve_creds(
             Some(sandbox_id.to_string()),
@@ -1463,8 +1469,7 @@ impl SandboxProvider for NamespaceProvider {
             .send()
             .await
             .map_err(|err| {
-                let hg_err =
-                    map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Drain);
+                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Drain);
                 self.attach_failure_receipt(
                     hg_err,
                     Some(sandbox_id.to_string()),
@@ -1501,6 +1506,8 @@ impl SandboxProvider for NamespaceProvider {
             exit_code: None,
             active_duration_ms: None,
             failure_code: None,
+            resources: Some(resources_spec.clone()),
+            peak_memory_mb: None,
         };
         let timings = ReceiptTimings {
             drain_ms: Some(drain_ms),
@@ -1575,7 +1582,8 @@ impl SandboxProvider for NamespaceProvider {
         if !response.status().is_success() {
             let code = response.status().as_u16();
             let body = response.bytes().await.unwrap_or_default();
-            if session.is_some() && (code == 404 || (code < 500 && is_connect_not_found_body(&body)))
+            if session.is_some()
+                && (code == 404 || (code < 500 && is_connect_not_found_body(&body)))
             {
                 confirmed_destroyed = true;
             } else {
@@ -1730,16 +1738,16 @@ mod tests {
     use super::*;
     use crate::config::HourglassConfig;
     use crate::conformance::{
-        DEFAULT_CANARY_SECRET, assert_error_no_canary_leak, assert_no_canary_leak,
-        run_command_conformance, run_worker_conformance,
+        assert_error_no_canary_leak, assert_no_canary_leak, run_command_conformance,
+        run_worker_conformance, DEFAULT_CANARY_SECRET,
     };
     use crate::router::filter_eligible_providers;
     use crate::traits::EnvConfigCredentialSource;
     use crate::types::CapabilityRequirements;
     use serde_json::json;
     use std::collections::HashSet;
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
     use wiremock::matchers::{bearer_token, header, method, path};
     use wiremock::{Mock, MockServer, Request as WireRequest, Respond, ResponseTemplate};
 
@@ -1749,11 +1757,10 @@ mod tests {
         let mut cfg = HourglassConfig::default();
         cfg.providers.namespace.enabled = true;
         cfg.providers.namespace.api_base_url = Some(base_url);
-        let env_map = BTreeMap::from([(
-            "NAMESPACE_API_TOKEN".to_string(),
-            TEST_NS_TOKEN.to_string(),
-        )]);
-        let creds = Arc::new(EnvConfigCredentialSource::with_env_map(cfg.clone(), env_map).unwrap());
+        let env_map =
+            BTreeMap::from([("NAMESPACE_API_TOKEN".to_string(), TEST_NS_TOKEN.to_string())]);
+        let creds =
+            Arc::new(EnvConfigCredentialSource::with_env_map(cfg.clone(), env_map).unwrap());
         NamespaceProvider::with_config(
             creds,
             cfg.providers.namespace,
@@ -1955,7 +1962,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn namespace_create_enforces_egress_policy_worker_applications_and_provisioned_shape_costs() {
+    async fn namespace_create_enforces_egress_policy_worker_applications_and_provisioned_shape_costs(
+    ) {
         let server = MockServer::start().await;
         let captured_creates: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
         let seq = Arc::new(AtomicUsize::new(0));
@@ -1980,7 +1988,10 @@ mod tests {
         Mock::given(method("POST"))
             .and(path(CREATE_INSTANCE_PATH))
             .and(bearer_token(TEST_NS_TOKEN))
-            .respond_with(CaptureCreate(Arc::clone(&captured_creates), Arc::clone(&seq)))
+            .respond_with(CaptureCreate(
+                Arc::clone(&captured_creates),
+                Arc::clone(&seq),
+            ))
             .mount(&server)
             .await;
 
@@ -1992,7 +2003,10 @@ mod tests {
         let default_req = CreateSandboxRequest::command("macos-sequoia-xcode:latest");
         assert_eq!(default_req.resources.vcpu, 1.0);
         assert_eq!(default_req.resources.memory_mb, 512);
-        let created_none = provider.create(&default_req).await.expect("create egress=none");
+        let created_none = provider
+            .create(&default_req)
+            .await
+            .expect("create egress=none");
         assert_eq!(created_none.receipt.resources.vcpu, 6.0);
         assert_eq!(created_none.receipt.resources.memory_mb, 14_336);
         let prov_ms = created_none.receipt.timings.provision_ms.unwrap();
@@ -2015,12 +2029,18 @@ mod tests {
             ],
         );
         worker_req.egress = EgressPolicy::Full;
-        worker_req.env.insert("RUNNER_QUEUE_SECRET", "guest_secret_val_99");
+        worker_req
+            .env
+            .insert("RUNNER_QUEUE_SECRET", "guest_secret_val_99");
         let created_worker = provider
             .spawn_worker(&worker_req)
             .await
             .expect("spawn_worker egress=full");
-        assert_no_canary_leak(&created_worker, "guest_secret_val_99", "worker create envelope");
+        assert_no_canary_leak(
+            &created_worker,
+            "guest_secret_val_99",
+            "worker create envelope",
+        );
         assert_eq!(created_worker.receipt.resources.vcpu, 6.0);
         assert_eq!(created_worker.receipt.resources.memory_mb, 14_336);
 
@@ -2116,9 +2136,8 @@ mod tests {
                             "metadata": { "instanceId": "nsc_teardown_01", "status": st }
                         }))
                     }
-                    DescribeBehavior::Http500 => ResponseTemplate::new(500).set_body_string(
-                        format!("internal upstream error token={TEST_NS_TOKEN}"),
-                    ),
+                    DescribeBehavior::Http500 => ResponseTemplate::new(500)
+                        .set_body_string(format!("internal upstream error token={TEST_NS_TOKEN}")),
                     DescribeBehavior::DestroyingThenDestroyed => {
                         let st = if n == 0 { "DESTROYING" } else { "DESTROYED" };
                         ResponseTemplate::new(200).set_body_json(json!({
@@ -2235,7 +2254,10 @@ mod tests {
                     .cloned()
                     .and_then(|e| serde_json::from_value(e).ok())
                     .unwrap_or_default();
-                self.cmds.lock().unwrap().push((cmd.clone(), env_map.clone()));
+                self.cmds
+                    .lock()
+                    .unwrap()
+                    .push((cmd.clone(), env_map.clone()));
 
                 // 1. write_file command
                 if cmd.contains("printf '%s' ") && cmd.contains("base64") {
@@ -2334,7 +2356,10 @@ mod tests {
         // Exec #1: explicit `cwd = Some("/workspace")` reading relative `input.txt`
         let mut exec_cwd = ExecRequest::new(["cat", "input.txt"]);
         exec_cwd.cwd = Some("/workspace".to_string());
-        let out_cwd = provider.exec(&id, &exec_cwd).await.expect("exec in /workspace");
+        let out_cwd = provider
+            .exec(&id, &exec_cwd)
+            .await
+            .expect("exec in /workspace");
         assert_eq!(out_cwd.data.exit_code, 0);
         assert_eq!(out_cwd.data.stdout, b"hello-unified-workspace");
 
@@ -2357,7 +2382,9 @@ mod tests {
             Some("/private/tmp/hourglass-workspace")
         );
         // Verify standalone `/workspace/input.txt` was rewritten while `/Users/runner/workspace` and `/workspaces/other` stayed intact.
-        assert!(cmds[2].0.contains("/private/tmp/hourglass-workspace/input.txt"));
+        assert!(cmds[2]
+            .0
+            .contains("/private/tmp/hourglass-workspace/input.txt"));
         assert!(cmds[2].0.contains("/Users/runner/workspace"));
         assert!(cmds[2].0.contains("/workspaces/other"));
 

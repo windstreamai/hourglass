@@ -870,6 +870,7 @@ impl GatewayService {
             vcpu_seconds: 0.0,
             memory_gb_seconds: 0.0,
             disk_gb_seconds: None,
+            peak_memory_mb: None,
         };
         let billing_model = self
             .catalog

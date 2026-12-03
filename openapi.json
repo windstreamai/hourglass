@@ -558,6 +558,10 @@
           "file_io_ms": {
             "$ref": "#/components/schemas/LatencyStats"
           },
+          "max_peak_memory_mb": {
+            "minimum": 0,
+            "type": "integer"
+          },
           "measurement_vantage": {
             "$ref": "#/components/schemas/MeasurementVantage"
           },
@@ -840,6 +844,10 @@
           "memory_mb": {
             "type": "integer"
           },
+          "peak_memory_mb": {
+            "minimum": 0,
+            "type": "integer"
+          },
           "vcpu": {
             "type": "number"
           },
@@ -1092,8 +1100,15 @@
           "mode": {
             "$ref": "#/components/schemas/WorkloadMode"
           },
+          "peak_memory_mb": {
+            "minimum": 0,
+            "type": "integer"
+          },
           "provider_id": {
             "type": "string"
+          },
+          "resources": {
+            "$ref": "#/components/schemas/ResourceSpec"
           },
           "sandbox_id": {
             "type": "string"

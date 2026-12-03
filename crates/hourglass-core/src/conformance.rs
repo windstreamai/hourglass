@@ -13,10 +13,9 @@ use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError}
 use crate::traits::SandboxProvider;
 use crate::types::{
     BillingModel, CapabilityDescriptor, CreateSandboxRequest, EgressCapability, ExecOutput,
-    ExecRequest, FileReadResponse, FileWriteRequest, IsolationTier, OsEnvironment,
-    OutcomeEnvelope, Receipt, ReceiptCost, ReceiptOutcome, ReceiptResources, ReceiptTimings,
-    ResourceSpec, SandboxHandle, SandboxOperation, SandboxState, SandboxStatus, SecretEnvMap,
-    WorkloadMode,
+    ExecRequest, FileReadResponse, FileWriteRequest, IsolationTier, OsEnvironment, OutcomeEnvelope,
+    Receipt, ReceiptCost, ReceiptOutcome, ReceiptResources, ReceiptTimings, ResourceSpec,
+    SandboxHandle, SandboxOperation, SandboxState, SandboxStatus, SecretEnvMap, WorkloadMode,
 };
 
 /// Default canary token injected into guest `SecretEnvMap` and simulated upstream failures.
@@ -65,7 +64,11 @@ pub fn assert_error_no_canary_leak(err: &HourglassError, canary: &str, context: 
         "canary leak detected in HourglassError JSON during {context}"
     );
     if let Some(rcpt) = err.receipt() {
-        assert_no_canary_leak(rcpt, canary, &format!("{context} (attached failure Receipt)"));
+        assert_no_canary_leak(
+            rcpt,
+            canary,
+            &format!("{context} (attached failure Receipt)"),
+        );
     }
 }
 
@@ -154,6 +157,10 @@ pub async fn run_command_conformance(
     let status = provider.status(&sandbox_id).await?;
     assert_no_canary_leak(&status, canary, "command status envelope");
     assert_eq!(status.data.state, SandboxState::Running);
+    assert!(
+        status.data.resources.is_some(),
+        "SandboxStatus.resources must be populated in Command status()"
+    );
     assert_eq!(status.receipt.operation, SandboxOperation::Status);
     assert_eq!(
         status.receipt.measurement_vantage,
@@ -224,6 +231,10 @@ pub async fn run_worker_conformance(
     assert_no_canary_leak(&status, canary, "worker status envelope");
     assert_eq!(status.data.mode, WorkloadMode::Worker);
     assert_eq!(status.data.state, SandboxState::Running);
+    assert!(
+        status.data.resources.is_some(),
+        "SandboxStatus.resources must be populated in Worker status()"
+    );
     assert_eq!(
         status.receipt.measurement_vantage,
         WorkloadMode::Worker.measurement_vantage()
@@ -236,6 +247,10 @@ pub async fn run_worker_conformance(
         drained.data.state,
         SandboxState::Draining | SandboxState::Stopped
     ));
+    assert!(
+        drained.data.resources.is_some(),
+        "SandboxStatus.resources must be populated in Worker drain()"
+    );
     assert_eq!(drained.receipt.operation, SandboxOperation::Drain);
     assert_eq!(
         drained.receipt.measurement_vantage,
@@ -348,7 +363,11 @@ pub async fn run_canary_scrubbing_conformance(
         .create(&req)
         .await
         .expect_err("failing_provider must return an error on create");
-    assert_error_no_canary_leak(&upstream_err, canary, "simulated upstream failure on create");
+    assert_error_no_canary_leak(
+        &upstream_err,
+        canary,
+        "simulated upstream failure on create",
+    );
 
     Ok(())
 }
@@ -408,7 +427,10 @@ impl FakeSandboxProvider {
     }
 
     /// Creates a [`FakeSandboxProvider`] with a custom [`CapabilityDescriptor`].
-    pub fn with_capabilities(capabilities: CapabilityDescriptor, billing_model: BillingModel) -> Self {
+    pub fn with_capabilities(
+        capabilities: CapabilityDescriptor,
+        billing_model: BillingModel,
+    ) -> Self {
         Self {
             capabilities,
             billing_model,
@@ -709,6 +731,8 @@ impl SandboxProvider for FakeSandboxProvider {
             exit_code: None,
             active_duration_ms: Some(10),
             failure_code: None,
+            resources: Some(resources.clone()),
+            peak_memory_mb: None,
         };
         let receipt = self.make_receipt(
             Some(sandbox_id.to_string()),
@@ -757,6 +781,8 @@ impl SandboxProvider for FakeSandboxProvider {
             exit_code: None,
             active_duration_ms: Some(15),
             failure_code: None,
+            resources: Some(resources.clone()),
+            peak_memory_mb: None,
         };
         let receipt = self.make_receipt(
             Some(sandbox_id.to_string()),
@@ -803,10 +829,18 @@ fn simulate_shell_argv(argv: &[String]) -> Vec<u8> {
     if argv.len() >= 3 && argv[1] == "-c" {
         let script = argv[2].trim();
         if let Some(rest) = script.strip_prefix("printf ") {
-            return rest.trim_matches('\'').trim_matches('"').as_bytes().to_vec();
+            return rest
+                .trim_matches('\'')
+                .trim_matches('"')
+                .as_bytes()
+                .to_vec();
         }
         if let Some(rest) = script.strip_prefix("echo ") {
-            let mut out = rest.trim_matches('\'').trim_matches('"').as_bytes().to_vec();
+            let mut out = rest
+                .trim_matches('\'')
+                .trim_matches('"')
+                .as_bytes()
+                .to_vec();
             out.push(b'\n');
             return out;
         }

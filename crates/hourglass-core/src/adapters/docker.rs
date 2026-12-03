@@ -30,7 +30,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use uuid::Uuid;
 
-use crate::config::{DEFAULT_PRICING_CATALOG_VERSION, HourglassConfig, PricingCatalog};
+use crate::config::{HourglassConfig, PricingCatalog, DEFAULT_PRICING_CATALOG_VERSION};
 use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError};
 use crate::traits::{
     CredentialSource, EnvConfigCredentialSource, ProviderCredentials, RequestAuthContext,
@@ -216,6 +216,16 @@ pub trait DockerRuntime: Send + Sync {
         container_id: &str,
         timeout: Duration,
     ) -> Result<u64, DockerCommandFailure>;
+
+    /// Reads observed container cgroup peak memory in MiB (`None` when unsupported or unavailable).
+    async fn read_peak_memory_mb(
+        &self,
+        _docker_host: &Option<String>,
+        _container_id: &str,
+        _timeout: Duration,
+    ) -> Option<u64> {
+        None
+    }
 }
 
 /// RAII temporary `0600` environment file for `docker run --env-file` / `docker exec --env-file`.
@@ -246,7 +256,10 @@ impl TempEnvFile {
             encoded.push(b'\n');
         }
 
-        let path = dir.join(format!("hourglass-docker-env-{}.env", Uuid::now_v7().simple()));
+        let path = dir.join(format!(
+            "hourglass-docker-env-{}.env",
+            Uuid::now_v7().simple()
+        ));
 
         #[cfg(unix)]
         let mut file = {
@@ -384,7 +397,11 @@ fn validate_workspace_path(raw_path: &str) -> Result<String, HourglassError> {
 
     let relative = if raw_path.starts_with('/') {
         raw_path.strip_prefix("/workspace/").ok_or_else(|| {
-            HourglassError::provider(PROVIDER_ID, FailureCode::FileIoError, DiagnosticStep::FileIo)
+            HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::FileIoError,
+                DiagnosticStep::FileIo,
+            )
         })?
     } else {
         raw_path
@@ -436,7 +453,9 @@ fn classify_docker_failure(
             DiagnosticStep::Exec => (FailureCode::ExecTimeout, DiagnosticStep::Exec),
             DiagnosticStep::FileIo => (FailureCode::FileIoError, DiagnosticStep::FileIo),
             DiagnosticStep::Drain => (FailureCode::DrainDeadlineExceeded, DiagnosticStep::Drain),
-            DiagnosticStep::WorkerBoot => (FailureCode::WorkerNeverReady, DiagnosticStep::WorkerBoot),
+            DiagnosticStep::WorkerBoot => {
+                (FailureCode::WorkerNeverReady, DiagnosticStep::WorkerBoot)
+            }
             _ => (FailureCode::ProvisionTimeout, DiagnosticStep::Provision),
         };
     }
@@ -627,9 +646,7 @@ impl CliDockerRuntime {
     ) -> Result<(std::process::Output, bool, u64), DockerCommandFailure> {
         let start = Instant::now();
         let mut cmd = self.base_command(docker_host);
-        cmd.args(args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
 
         if stdin_bytes.is_some() {
             cmd.stdin(Stdio::piped());
@@ -655,9 +672,10 @@ impl CliDockerRuntime {
                     stdin_failed = true;
                 }
             }
-            let out = child.wait_with_output().await.map_err(|_| {
-                DockerCommandFailure::new(None, "docker process wait failed")
-            })?;
+            let out = child
+                .wait_with_output()
+                .await
+                .map_err(|_| DockerCommandFailure::new(None, "docker process wait failed"))?;
             Ok::<_, DockerCommandFailure>((out, stdin_failed))
         };
 
@@ -698,7 +716,9 @@ impl DockerRuntime for CliDockerRuntime {
     ) -> Result<(String, u64), DockerCommandFailure> {
         let env_guard = TempEnvFile::create_in(&self.temp_dir, &spec.env)?;
         let args = build_docker_run_args(spec, env_guard.as_ref().map(TempEnvFile::path));
-        let run_res = self.run_raw(&spec.docker_host, &args, None, spec.timeout).await;
+        let run_res = self
+            .run_raw(&spec.docker_host, &args, None, spec.timeout)
+            .await;
         // Delete temporary 0600 env-file immediately after `docker run` completes or fails.
         if let Some(guard) = env_guard {
             guard.cleanup();
@@ -902,11 +922,7 @@ impl DockerRuntime for CliDockerRuntime {
         timeout: Duration,
     ) -> Result<u64, DockerCommandFailure> {
         validate_container_id(container_id)?;
-        let args = vec![
-            "rm".to_string(),
-            "-f".to_string(),
-            container_id.to_string(),
-        ];
+        let args = vec!["rm".to_string(), "-f".to_string(), container_id.to_string()];
         let (output, _, elapsed_ms) = self.run_raw(docker_host, &args, None, timeout).await?;
         if !output.status.success() {
             let stderr_lower = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
@@ -919,6 +935,34 @@ impl DockerRuntime for CliDockerRuntime {
         }
         Ok(elapsed_ms)
     }
+
+    async fn read_peak_memory_mb(
+        &self,
+        docker_host: &Option<String>,
+        container_id: &str,
+        timeout: Duration,
+    ) -> Option<u64> {
+        validate_container_id(container_id).ok()?;
+        let args = vec![
+            "exec".to_string(),
+            container_id.to_string(),
+            "sh".to_string(),
+            "-c".to_string(),
+            "cat /sys/fs/cgroup/memory.peak /sys/fs/cgroup/memory/memory.max_usage_in_bytes 2>/dev/null | head -n 1"
+                .to_string(),
+        ];
+        let (output, _, _) = self.run_raw(docker_host, &args, None, timeout).await.ok()?;
+        if !output.status.success() || is_docker_daemon_stderr(&output.stderr) {
+            return None;
+        }
+        parse_cgroup_peak_bytes_to_mb(&String::from_utf8_lossy(&output.stdout))
+    }
+}
+
+fn parse_cgroup_peak_bytes_to_mb(raw: &str) -> Option<u64> {
+    let first_line = raw.lines().find(|l| !l.trim().is_empty())?.trim();
+    let bytes: u64 = first_line.parse().ok()?;
+    (bytes > 0).then(|| bytes.div_ceil(1024 * 1024))
 }
 
 #[derive(Debug, Clone)]
@@ -930,6 +974,7 @@ struct DockerSandboxRecord {
     _ttl_secs: u64,
     drain_grace_secs: u64,
     draining: bool,
+    peak_memory_mb: Option<u64>,
 }
 
 /// Local Docker Engine [`SandboxProvider`] supporting `Command` and `Worker` modes.
@@ -1041,6 +1086,37 @@ impl DockerProvider {
         }
     }
 
+    async fn sample_and_record_peak_memory_mb(
+        &self,
+        sandbox_id: &str,
+        docker_host: &Option<String>,
+        container_id: &str,
+        prior: Option<u64>,
+    ) -> Option<u64> {
+        let sampled = self
+            .runtime
+            .read_peak_memory_mb(docker_host, container_id, self.inspect_timeout)
+            .await;
+        let merged = match (prior, sampled) {
+            (Some(prev), Some(curr)) => Some(prev.max(curr)),
+            (Some(prev), None) => Some(prev),
+            (None, Some(curr)) => Some(curr),
+            (None, None) => None,
+        };
+        let mut guard = self.sandboxes.lock().expect("docker sandbox map lock");
+        if let Some(entry) = guard.get_mut(sandbox_id) {
+            entry.peak_memory_mb = match (entry.peak_memory_mb, merged) {
+                (Some(prev), Some(curr)) => Some(prev.max(curr)),
+                (Some(prev), None) => Some(prev),
+                (None, Some(curr)) => Some(curr),
+                (None, None) => None,
+            };
+            entry.peak_memory_mb
+        } else {
+            merged
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn make_receipt(
         &self,
@@ -1050,11 +1126,13 @@ impl DockerProvider {
         cold_start: bool,
         resources_spec: &ResourceSpec,
         metered_duration_ms: u64,
+        peak_memory_mb: Option<u64>,
         timings: ReceiptTimings,
         outcome: ReceiptOutcome,
     ) -> Receipt {
         let resources =
-            ReceiptResources::from_spec_and_duration_ms(resources_spec, metered_duration_ms);
+            ReceiptResources::from_spec_and_duration_ms(resources_spec, metered_duration_ms)
+                .with_peak_memory_mb(peak_memory_mb);
         let cost = self.build_cost(&resources);
         Receipt::new(
             sandbox_id,
@@ -1081,6 +1159,12 @@ impl DockerProvider {
         metered_duration_ms: u64,
         timings: ReceiptTimings,
     ) -> HourglassError {
+        let peak_memory_mb = sandbox_id.as_deref().and_then(|id| {
+            self.sandboxes
+                .try_lock()
+                .ok()
+                .and_then(|g| g.get(id).and_then(|r| r.peak_memory_mb))
+        });
         let outcome = err.to_receipt_outcome();
         let receipt = self.make_receipt(
             sandbox_id,
@@ -1089,6 +1173,7 @@ impl DockerProvider {
             cold_start,
             resources_spec,
             metered_duration_ms,
+            peak_memory_mb,
             timings,
             outcome,
         );
@@ -1125,8 +1210,11 @@ impl DockerProvider {
             ProviderCredentials::Docker { docker_host } => Ok(docker_host),
             ProviderCredentials::Custom { endpoint_url, .. } => Ok(endpoint_url),
             _ => {
-                let err =
-                    HourglassError::provider(PROVIDER_ID, FailureCode::AuthFailed, DiagnosticStep::Auth);
+                let err = HourglassError::provider(
+                    PROVIDER_ID,
+                    FailureCode::AuthFailed,
+                    DiagnosticStep::Auth,
+                );
                 Err(self.attach_failure_receipt(
                     err,
                     sandbox_id,
@@ -1150,8 +1238,13 @@ impl DockerProvider {
         fallback_mode: WorkloadMode,
         operation: SandboxOperation,
     ) -> Result<DockerSandboxRecord, HourglassError> {
-        let guard = self.sandboxes.lock().expect("docker sandbox map lock");
-        guard.get(sandbox_id).cloned().ok_or_else(|| {
+        let found = self
+            .sandboxes
+            .lock()
+            .expect("docker sandbox map lock")
+            .get(sandbox_id)
+            .cloned();
+        found.ok_or_else(|| {
             let err = HourglassError::config(ConfigErrorKind::SandboxNotFound {
                 provider_id: PROVIDER_ID.to_string(),
                 sandbox_id: sandbox_id.to_string(),
@@ -1351,7 +1444,8 @@ impl SandboxProvider for DockerProvider {
                     } else {
                         FailureCode::WorkerEntrypointFailed
                     };
-                    let err = HourglassError::provider(PROVIDER_ID, code, DiagnosticStep::WorkerBoot);
+                    let err =
+                        HourglassError::provider(PROVIDER_ID, code, DiagnosticStep::WorkerBoot);
                     return Err(self.attach_failure_receipt(
                         err,
                         None,
@@ -1403,6 +1497,7 @@ impl SandboxProvider for DockerProvider {
             _ttl_secs: req.ttl_secs,
             drain_grace_secs: req.drain_grace_secs.unwrap_or(DEFAULT_DRAIN_GRACE_SECS),
             draining: false,
+            peak_memory_mb: None,
         };
         self.sandboxes
             .lock()
@@ -1423,6 +1518,7 @@ impl SandboxProvider for DockerProvider {
             true,
             &req.resources,
             provision_ms.max(1),
+            None,
             ReceiptTimings {
                 provision_ms: Some(provision_ms),
                 ..ReceiptTimings::default()
@@ -1437,7 +1533,8 @@ impl SandboxProvider for DockerProvider {
         sandbox_id: &str,
         req: &ExecRequest,
     ) -> Result<OutcomeEnvelope<ExecOutput>, HourglassError> {
-        let record = self.lookup_sandbox(sandbox_id, WorkloadMode::Command, SandboxOperation::Exec)?;
+        let record =
+            self.lookup_sandbox(sandbox_id, WorkloadMode::Command, SandboxOperation::Exec)?;
         if record.mode != WorkloadMode::Command {
             let err = HourglassError::config(ConfigErrorKind::UnsupportedWorkloadMode {
                 provider_id: PROVIDER_ID.to_string(),
@@ -1459,8 +1556,11 @@ impl SandboxProvider for DockerProvider {
             || req.argv[0].is_empty()
             || req.cwd.as_deref().is_some_and(|c| c.contains('\0'))
         {
-            let err =
-                HourglassError::provider(PROVIDER_ID, FailureCode::InternalError, DiagnosticStep::Exec);
+            let err = HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::InternalError,
+                DiagnosticStep::Exec,
+            );
             return Err(self.attach_failure_receipt(
                 err,
                 Some(sandbox_id.to_string()),
@@ -1507,8 +1607,8 @@ impl SandboxProvider for DockerProvider {
 
         let start = Instant::now();
         let exec_spec = DockerExecSpec {
-            docker_host,
-            container_id: record.container_id,
+            docker_host: docker_host.clone(),
+            container_id: record.container_id.clone(),
             argv: req.argv.clone(),
             cwd: req.cwd.clone(),
             env: req.env.clone(),
@@ -1519,6 +1619,14 @@ impl SandboxProvider for DockerProvider {
         match self.runtime.exec_container(&exec_spec).await {
             Ok(res) => {
                 let exec_ms = (start.elapsed().as_millis() as u64).max(res.elapsed_ms);
+                let peak_memory_mb = self
+                    .sample_and_record_peak_memory_mb(
+                        sandbox_id,
+                        &docker_host,
+                        &record.container_id,
+                        record.peak_memory_mb,
+                    )
+                    .await;
                 let receipt = self.make_receipt(
                     Some(sandbox_id.to_string()),
                     WorkloadMode::Command,
@@ -1526,6 +1634,7 @@ impl SandboxProvider for DockerProvider {
                     false,
                     &record.resources,
                     exec_ms.max(1),
+                    peak_memory_mb,
                     ReceiptTimings {
                         exec_ms: Some(exec_ms),
                         ..ReceiptTimings::default()
@@ -1536,6 +1645,16 @@ impl SandboxProvider for DockerProvider {
             }
             Err(failure) => {
                 let exec_ms = (start.elapsed().as_millis() as u64).max(1);
+                if !failure.timed_out {
+                    let _ = self
+                        .sample_and_record_peak_memory_mb(
+                            sandbox_id,
+                            &docker_host,
+                            &record.container_id,
+                            record.peak_memory_mb,
+                        )
+                        .await;
+                }
                 let (code, step) =
                     classify_docker_failure(&failure, WorkloadMode::Command, DiagnosticStep::Exec);
                 let err = HourglassError::provider(PROVIDER_ID, code, step);
@@ -1561,8 +1680,11 @@ impl SandboxProvider for DockerProvider {
         sandbox_id: &str,
         req: &FileWriteRequest,
     ) -> Result<OutcomeEnvelope<()>, HourglassError> {
-        let record =
-            self.lookup_sandbox(sandbox_id, WorkloadMode::Command, SandboxOperation::WriteFile)?;
+        let record = self.lookup_sandbox(
+            sandbox_id,
+            WorkloadMode::Command,
+            SandboxOperation::WriteFile,
+        )?;
         if record.mode != WorkloadMode::Command {
             let err = HourglassError::config(ConfigErrorKind::UnsupportedWorkloadMode {
                 provider_id: PROVIDER_ID.to_string(),
@@ -1624,6 +1746,7 @@ impl SandboxProvider for DockerProvider {
                     false,
                     &record.resources,
                     file_io_ms.max(1),
+                    record.peak_memory_mb,
                     ReceiptTimings {
                         file_io_ms: Some(file_io_ms),
                         ..ReceiptTimings::default()
@@ -1662,8 +1785,11 @@ impl SandboxProvider for DockerProvider {
         sandbox_id: &str,
         path: &str,
     ) -> Result<OutcomeEnvelope<FileReadResponse>, HourglassError> {
-        let record =
-            self.lookup_sandbox(sandbox_id, WorkloadMode::Command, SandboxOperation::ReadFile)?;
+        let record = self.lookup_sandbox(
+            sandbox_id,
+            WorkloadMode::Command,
+            SandboxOperation::ReadFile,
+        )?;
         if record.mode != WorkloadMode::Command {
             let err = HourglassError::config(ConfigErrorKind::UnsupportedWorkloadMode {
                 provider_id: PROVIDER_ID.to_string(),
@@ -1728,6 +1854,7 @@ impl SandboxProvider for DockerProvider {
                     false,
                     &record.resources,
                     file_io_ms.max(1),
+                    record.peak_memory_mb,
                     ReceiptTimings {
                         file_io_ms: Some(file_io_ms),
                         ..ReceiptTimings::default()
@@ -1827,11 +1954,7 @@ impl SandboxProvider for DockerProvider {
                 WorkloadMode::Worker => FailureCode::WorkerEntrypointFailed,
                 WorkloadMode::Command => FailureCode::Aborted,
             };
-            (
-                SandboxState::Failed,
-                Some(inspected.exit_code),
-                Some(fc),
-            )
+            (SandboxState::Failed, Some(inspected.exit_code), Some(fc))
         } else {
             (SandboxState::Stopped, Some(inspected.exit_code), None)
         };
@@ -1841,6 +1964,15 @@ impl SandboxProvider for DockerProvider {
             None => ReceiptOutcome::success(),
         };
 
+        let peak_memory_mb = self
+            .sample_and_record_peak_memory_mb(
+                sandbox_id,
+                &docker_host,
+                &record.container_id,
+                record.peak_memory_mb,
+            )
+            .await;
+
         let status = SandboxStatus {
             sandbox_id: sandbox_id.to_string(),
             provider_id: PROVIDER_ID.to_string(),
@@ -1849,6 +1981,8 @@ impl SandboxProvider for DockerProvider {
             exit_code,
             active_duration_ms: Some(active_duration_ms),
             failure_code,
+            resources: Some(record.resources.clone()),
+            peak_memory_mb,
         };
         let receipt = self.make_receipt(
             Some(sandbox_id.to_string()),
@@ -1857,6 +1991,7 @@ impl SandboxProvider for DockerProvider {
             false,
             &record.resources,
             active_duration_ms.max(1),
+            peak_memory_mb,
             ReceiptTimings {
                 active_duration_ms: Some(active_duration_ms),
                 ..ReceiptTimings::default()
@@ -1903,6 +2038,15 @@ impl SandboxProvider for DockerProvider {
             }
         }
 
+        let peak_memory_mb = self
+            .sample_and_record_peak_memory_mb(
+                sandbox_id,
+                &docker_host,
+                &record.container_id,
+                record.peak_memory_mb,
+            )
+            .await;
+
         let drain_timeout = Duration::from_secs(record.drain_grace_secs.saturating_add(15));
         let start = Instant::now();
         match self
@@ -1927,6 +2071,8 @@ impl SandboxProvider for DockerProvider {
                     exit_code: None,
                     active_duration_ms: Some(active_duration_ms),
                     failure_code: None,
+                    resources: Some(record.resources.clone()),
+                    peak_memory_mb,
                 };
                 let receipt = self.make_receipt(
                     Some(sandbox_id.to_string()),
@@ -1935,6 +2081,7 @@ impl SandboxProvider for DockerProvider {
                     false,
                     &record.resources,
                     active_duration_ms.max(1),
+                    peak_memory_mb,
                     ReceiptTimings {
                         drain_ms: Some(drain_ms),
                         active_duration_ms: Some(active_duration_ms),
@@ -1976,6 +2123,15 @@ impl SandboxProvider for DockerProvider {
             &record.resources,
         )?;
 
+        let peak_memory_mb = self
+            .sample_and_record_peak_memory_mb(
+                sandbox_id,
+                &docker_host,
+                &record.container_id,
+                record.peak_memory_mb,
+            )
+            .await;
+
         let start = Instant::now();
         match self
             .runtime
@@ -1997,6 +2153,7 @@ impl SandboxProvider for DockerProvider {
                     false,
                     &record.resources,
                     teardown_ms.max(1),
+                    peak_memory_mb,
                     ReceiptTimings {
                         teardown_ms: Some(teardown_ms),
                         active_duration_ms: Some(active_duration_ms),
@@ -2033,8 +2190,8 @@ impl SandboxProvider for DockerProvider {
 mod tests {
     use super::*;
     use crate::conformance::{
-        DEFAULT_CANARY_SECRET, assert_error_no_canary_leak, assert_no_canary_leak,
-        run_canary_scrubbing_conformance, run_mode_aware_conformance,
+        assert_error_no_canary_leak, assert_no_canary_leak, run_canary_scrubbing_conformance,
+        run_mode_aware_conformance, DEFAULT_CANARY_SECRET,
     };
     use crate::types::{CapabilityRequirements, MeasurementVantage};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -2046,6 +2203,7 @@ mod tests {
         oom_killed: bool,
         dead: bool,
         exit_code: i32,
+        peak_memory_mb: Option<u64>,
         files: BTreeMap<String, Vec<u8>>,
         _guest_env: BTreeMap<String, String>,
     }
@@ -2098,6 +2256,13 @@ mod tests {
             }
         }
 
+        fn set_peak_memory_mb(&self, container_id: &str, peak_memory_mb: Option<u64>) {
+            let mut guard = self.containers.lock().expect("mock containers lock");
+            if let Some(c) = guard.get_mut(container_id) {
+                c.peak_memory_mb = peak_memory_mb;
+            }
+        }
+
         fn set_faults(&self, faults: MockFaultConfig) {
             *self.faults.lock().expect("mock faults lock") = faults;
         }
@@ -2129,7 +2294,11 @@ mod tests {
                 };
             }
             if let Some(rest) = script.strip_prefix("echo ") {
-                let mut out = rest.trim_matches('\'').trim_matches('"').as_bytes().to_vec();
+                let mut out = rest
+                    .trim_matches('\'')
+                    .trim_matches('"')
+                    .as_bytes()
+                    .to_vec();
                 out.push(b'\n');
                 return ExecOutput {
                     exit_code: 0,
@@ -2173,7 +2342,10 @@ mod tests {
 
             let (run_fault, worker_init) = {
                 let faults = self.faults.lock().expect("mock faults lock");
-                (faults.run_failure.clone(), faults.worker_initial_state.clone())
+                (
+                    faults.run_failure.clone(),
+                    faults.worker_initial_state.clone(),
+                )
             };
             if let Some(err) = run_fault {
                 return Err(err);
@@ -2181,8 +2353,8 @@ mod tests {
 
             let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
             let container_id = format!("mockctr{seq:016x}");
-            let (running, status, oom_killed, exit_code) = worker_init
-                .unwrap_or_else(|| (true, "running".to_string(), false, 0));
+            let (running, status, oom_killed, exit_code) =
+                worker_init.unwrap_or_else(|| (true, "running".to_string(), false, 0));
 
             let state = MockContainerState {
                 running,
@@ -2190,6 +2362,7 @@ mod tests {
                 oom_killed,
                 dead: false,
                 exit_code,
+                peak_memory_mb: None,
                 files: BTreeMap::new(),
                 _guest_env: spec.env.expose_for_guest_injection().clone(),
             };
@@ -2205,13 +2378,22 @@ mod tests {
             &self,
             spec: &DockerExecSpec,
         ) -> Result<DockerExecResult, DockerCommandFailure> {
-            if let Some(err) = self.faults.lock().expect("mock faults lock").exec_failure.clone() {
+            if let Some(err) = self
+                .faults
+                .lock()
+                .expect("mock faults lock")
+                .exec_failure
+                .clone()
+            {
                 return Err(err);
             }
             {
                 let guard = self.containers.lock().expect("mock containers lock");
                 let c = guard.get(&spec.container_id).ok_or_else(|| {
-                    DockerCommandFailure::new(Some(125), "Error response from daemon: No such container")
+                    DockerCommandFailure::new(
+                        Some(125),
+                        "Error response from daemon: No such container",
+                    )
                 })?;
                 if c.oom_killed {
                     return Err(DockerCommandFailure::oom_killed(Some(137)));
@@ -2239,12 +2421,21 @@ mod tests {
             contents: &[u8],
             _timeout: Duration,
         ) -> Result<u64, DockerCommandFailure> {
-            if let Some(err) = self.faults.lock().expect("mock faults lock").write_failure.clone() {
+            if let Some(err) = self
+                .faults
+                .lock()
+                .expect("mock faults lock")
+                .write_failure
+                .clone()
+            {
                 return Err(err);
             }
             let mut guard = self.containers.lock().expect("mock containers lock");
             let c = guard.get_mut(container_id).ok_or_else(|| {
-                DockerCommandFailure::new(Some(125), "Error response from daemon: No such container")
+                DockerCommandFailure::new(
+                    Some(125),
+                    "Error response from daemon: No such container",
+                )
             })?;
             c.files
                 .insert(validated_workspace_path.to_string(), contents.to_vec());
@@ -2258,18 +2449,29 @@ mod tests {
             validated_workspace_path: &str,
             _timeout: Duration,
         ) -> Result<(Vec<u8>, u64), DockerCommandFailure> {
-            if let Some(err) = self.faults.lock().expect("mock faults lock").read_failure.clone() {
+            if let Some(err) = self
+                .faults
+                .lock()
+                .expect("mock faults lock")
+                .read_failure
+                .clone()
+            {
                 return Err(err);
             }
             let guard = self.containers.lock().expect("mock containers lock");
             let c = guard.get(container_id).ok_or_else(|| {
-                DockerCommandFailure::new(Some(125), "Error response from daemon: No such container")
+                DockerCommandFailure::new(
+                    Some(125),
+                    "Error response from daemon: No such container",
+                )
             })?;
             let bytes = c
                 .files
                 .get(validated_workspace_path)
                 .cloned()
-                .ok_or_else(|| DockerCommandFailure::new(Some(1), "cat: No such file or directory"))?;
+                .ok_or_else(|| {
+                    DockerCommandFailure::new(Some(1), "cat: No such file or directory")
+                })?;
             Ok((bytes, 1))
         }
 
@@ -2289,9 +2491,9 @@ mod tests {
                 return Err(err);
             }
             let guard = self.containers.lock().expect("mock containers lock");
-            let c = guard.get(container_id).ok_or_else(|| {
-                DockerCommandFailure::new(Some(1), "Error: No such object")
-            })?;
+            let c = guard
+                .get(container_id)
+                .ok_or_else(|| DockerCommandFailure::new(Some(1), "Error: No such object"))?;
             Ok(DockerInspectResult {
                 running: c.running,
                 status: c.status.clone(),
@@ -2309,7 +2511,13 @@ mod tests {
             drain_grace_secs: u64,
             _timeout: Duration,
         ) -> Result<(SandboxState, u64), DockerCommandFailure> {
-            if let Some(err) = self.faults.lock().expect("mock faults lock").stop_failure.clone() {
+            if let Some(err) = self
+                .faults
+                .lock()
+                .expect("mock faults lock")
+                .stop_failure
+                .clone()
+            {
                 return Err(err);
             }
             let mut guard = self.containers.lock().expect("mock containers lock");
@@ -2347,6 +2555,18 @@ mod tests {
                 .expect("mock containers lock")
                 .remove(container_id);
             Ok(2)
+        }
+
+        async fn read_peak_memory_mb(
+            &self,
+            _docker_host: &Option<String>,
+            container_id: &str,
+            _timeout: Duration,
+        ) -> Option<u64> {
+            let guard = self.containers.lock().expect("mock containers lock");
+            let c = guard.get(container_id)?;
+            // Real `docker exec` only succeeds while the container is running.
+            c.running.then_some(c.peak_memory_mb).flatten()
         }
     }
 
@@ -2523,7 +2743,10 @@ mod tests {
             .expect("create temp env file")
             .expect("non-empty env yields Some(TempEnvFile)");
         let env_path = guard.path().to_path_buf();
-        assert!(env_path.exists(), "temp env file must exist while guard is alive");
+        assert!(
+            env_path.exists(),
+            "temp env file must exist while guard is alive"
+        );
 
         #[cfg(unix)]
         {
@@ -2562,15 +2785,21 @@ mod tests {
                 "docker run argv leaked secret value: {arg}"
             );
         }
-        assert!(run_argv.windows(2).any(|w| w[0] == "--network" && w[1] == "none"));
-        assert!(run_argv.windows(2).any(|w| w[0] == "--cpus" && w[1] == "1.5"));
-        assert!(run_argv.windows(2).any(|w| w[0] == "--memory" && w[1] == "512m"));
-        assert!(run_argv.windows(2).any(|w| w[0] == "--workdir" && w[1] == "/workspace"));
-        assert!(
-            run_argv
-                .windows(2)
-                .any(|w| w[0] == "--env-file" && Path::new(&w[1]) == env_path)
-        );
+        assert!(run_argv
+            .windows(2)
+            .any(|w| w[0] == "--network" && w[1] == "none"));
+        assert!(run_argv
+            .windows(2)
+            .any(|w| w[0] == "--cpus" && w[1] == "1.5"));
+        assert!(run_argv
+            .windows(2)
+            .any(|w| w[0] == "--memory" && w[1] == "512m"));
+        assert!(run_argv
+            .windows(2)
+            .any(|w| w[0] == "--workdir" && w[1] == "/workspace"));
+        assert!(run_argv
+            .windows(2)
+            .any(|w| w[0] == "--env-file" && Path::new(&w[1]) == env_path));
 
         let exec_spec = DockerExecSpec {
             docker_host: None,
@@ -2651,9 +2880,7 @@ fi
                 .expect("CliDockerRuntime run_container via shim");
             assert_eq!(cid, "deadbeefcafebabe0123456789abcdef");
 
-            let remaining: Vec<_> = std::fs::read_dir(&env_dir)
-                .expect("read env_dir")
-                .collect();
+            let remaining: Vec<_> = std::fs::read_dir(&env_dir).expect("read env_dir").collect();
             assert!(
                 remaining.is_empty(),
                 "zero temp env files may remain after CliDockerRuntime::run_container"
@@ -2766,7 +2993,10 @@ fi
 
         // Calling Worker `drain` on a Command sandbox must fail cleanly with CapabilityUnsatisfied.
         let wrong_drain = provider.drain(&cmd_id).await.unwrap_err();
-        assert_eq!(wrong_drain.failure_code(), FailureCode::CapabilityUnsatisfied);
+        assert_eq!(
+            wrong_drain.failure_code(),
+            FailureCode::CapabilityUnsatisfied
+        );
 
         // Exec timeout -> FailureCode::ExecTimeout
         rt.set_faults(MockFaultConfig {
@@ -2787,7 +3017,10 @@ fi
 
         // OOMKilled container -> `status` reports Failed + FailureCode::OomKilled, `exec` reports OomKilled
         rt.mark_oom_killed(&ctr_id);
-        let oom_status = provider.status(&cmd_id).await.expect("status on OOM container");
+        let oom_status = provider
+            .status(&cmd_id)
+            .await
+            .expect("status on OOM container");
         assert_no_canary_leak(&oom_status, canary, "OOM status check");
         assert_eq!(oom_status.data.state, SandboxState::Failed);
         assert_eq!(oom_status.data.failure_code, Some(FailureCode::OomKilled));
@@ -2835,7 +3068,11 @@ fi
         let worker_created = provider
             .spawn_worker(&CreateSandboxRequest::worker(
                 "alpine:3.20",
-                vec!["/bin/sh".to_string(), "-c".to_string(), "sleep 30".to_string()],
+                vec![
+                    "/bin/sh".to_string(),
+                    "-c".to_string(),
+                    "sleep 30".to_string(),
+                ],
             ))
             .await
             .expect("spawn healthy worker");
@@ -2879,10 +3116,7 @@ fi
             ..MockFaultConfig::default()
         });
         let drain_err = provider.drain(&worker_id).await.unwrap_err();
-        assert_eq!(
-            drain_err.failure_code(),
-            FailureCode::DrainDeadlineExceeded
-        );
+        assert_eq!(drain_err.failure_code(), FailureCode::DrainDeadlineExceeded);
         assert_eq!(drain_err.diagnostic_step(), DiagnosticStep::Drain);
         assert_eq!(
             drain_err.receipt().unwrap().measurement_vantage,
@@ -2919,5 +3153,112 @@ fi
             assert_eq!(receipts.len(), 10);
         }
     }
-}
 
+    #[tokio::test]
+    async fn docker_provider_propagates_resources_and_high_water_peak_memory_mb() {
+        assert_eq!(parse_cgroup_peak_bytes_to_mb(""), None);
+        assert_eq!(parse_cgroup_peak_bytes_to_mb("0\n"), None);
+        assert_eq!(parse_cgroup_peak_bytes_to_mb("max\n"), None);
+        assert_eq!(parse_cgroup_peak_bytes_to_mb("1\n"), Some(1));
+        assert_eq!(parse_cgroup_peak_bytes_to_mb("134217728\n"), Some(128));
+        assert_eq!(parse_cgroup_peak_bytes_to_mb("134217729\n"), Some(129));
+
+        #[cfg(unix)]
+        {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let shim = tmp.path().join("fake-docker-peak.sh");
+            let script = r#"#!/bin/sh
+set -eu
+if [ "$1" = "exec" ] && [ "$2" = "ctr_cgroup_v2" ]; then
+  echo "268435457"
+else
+  echo "Error response from daemon: container is not running" >&2
+  exit 1
+fi
+"#;
+            std::fs::write(&shim, script).unwrap();
+            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let cli_rt = CliDockerRuntime::with_binary_and_temp_dir(&shim, tmp.path());
+            assert_eq!(
+                cli_rt
+                    .read_peak_memory_mb(&None, "ctr_cgroup_v2", Duration::from_secs(2))
+                    .await,
+                Some(257)
+            );
+            assert_eq!(
+                cli_rt
+                    .read_peak_memory_mb(&None, "ctr_stopped", Duration::from_secs(2))
+                    .await,
+                None
+            );
+        }
+
+        let rt = MockDockerRuntime::new();
+        let provider = make_mock_provider(rt.clone());
+
+        // 1. Command mode: high-water mark across exec -> status -> OOM -> destroy.
+        let mut cmd_req = CreateSandboxRequest::command("alpine:3.20");
+        cmd_req.resources = ResourceSpec {
+            vcpu: 2.0,
+            memory_mb: 1024,
+            disk_mb: Some(4096),
+        };
+        let created = provider.create(&cmd_req).await.expect("create command");
+        let cmd_id = created.data.sandbox_id;
+        let cmd_ctr = created.data.provider_instance_id.unwrap();
+        assert_eq!(created.receipt.resources.peak_memory_mb, None);
+
+        rt.set_peak_memory_mb(&cmd_ctr, Some(180));
+        let exec1 = provider
+            .exec(&cmd_id, &ExecRequest::new(["echo", "warmup"]))
+            .await
+            .unwrap();
+        assert_eq!(exec1.receipt.resources.peak_memory_mb, Some(180));
+
+        rt.set_peak_memory_mb(&cmd_ctr, Some(340));
+        let st_running = provider.status(&cmd_id).await.unwrap();
+        assert_eq!(st_running.data.resources, Some(cmd_req.resources.clone()));
+        assert_eq!(st_running.data.peak_memory_mb, Some(340));
+        assert_eq!(st_running.receipt.resources.peak_memory_mb, Some(340));
+
+        // Lower subsequent sample must NOT reduce the recorded high-water mark.
+        rt.set_peak_memory_mb(&cmd_ctr, Some(220));
+        let exec2 = provider
+            .exec(&cmd_id, &ExecRequest::new(["echo", "cooldown"]))
+            .await
+            .unwrap();
+        assert_eq!(exec2.receipt.resources.peak_memory_mb, Some(340));
+
+        // OOM kill stops the container (`read_peak_memory_mb` returns None), yet `status` and
+        // `destroy` retain the allocated tier (`resources`) and high-water `peak_memory_mb`.
+        rt.mark_oom_killed(&cmd_ctr);
+        let st_oom = provider.status(&cmd_id).await.unwrap();
+        assert_eq!(st_oom.data.state, SandboxState::Failed);
+        assert_eq!(st_oom.data.failure_code, Some(FailureCode::OomKilled));
+        assert_eq!(st_oom.data.resources, Some(cmd_req.resources));
+        assert_eq!(st_oom.data.peak_memory_mb, Some(340));
+        assert_eq!(st_oom.receipt.resources.peak_memory_mb, Some(340));
+
+        let destroyed_cmd = provider.destroy(&cmd_id).await.unwrap();
+        assert_eq!(destroyed_cmd.receipt.resources.peak_memory_mb, Some(340));
+
+        // 2. Worker mode: `drain` samples BEFORE `stop_container` and `destroy` preserves high-water mark!
+        let mut worker_req = CreateSandboxRequest::worker(
+            "alpine:3.20",
+            vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
+        );
+        worker_req.resources = ResourceSpec::new(4.0, 2048);
+        let spawned = provider.spawn_worker(&worker_req).await.unwrap();
+        let worker_id = spawned.data.sandbox_id;
+        let worker_ctr = spawned.data.provider_instance_id.unwrap();
+
+        rt.set_peak_memory_mb(&worker_ctr, Some(612));
+        let drained = provider.drain(&worker_id).await.unwrap();
+        assert_eq!(drained.data.resources, Some(worker_req.resources));
+        assert_eq!(drained.data.peak_memory_mb, Some(612));
+        assert_eq!(drained.receipt.resources.peak_memory_mb, Some(612));
+
+        let destroyed_worker = provider.destroy(&worker_id).await.unwrap();
+        assert_eq!(destroyed_worker.receipt.resources.peak_memory_mb, Some(612));
+    }
+}

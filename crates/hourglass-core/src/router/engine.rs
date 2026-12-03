@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, RwLock};
 
-use crate::config::{DEFAULT_PRICING_CATALOG_VERSION, PricingCatalog};
+use crate::config::{PricingCatalog, DEFAULT_PRICING_CATALOG_VERSION};
 use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError};
 use crate::router::filter_eligible_providers;
 use crate::router::strategies::strategy_from_spec;
@@ -104,9 +104,7 @@ impl SandboxRouterBuilder {
 
     /// Finalizes and builds the [`SandboxRouter`].
     pub fn build(self) -> SandboxRouter {
-        let sink = self
-            .sink
-            .unwrap_or_else(|| Arc::new(NoopReceiptSink));
+        let sink = self.sink.unwrap_or_else(|| Arc::new(NoopReceiptSink));
         let catalog = if let Some(explicit) = self.pricing_catalog {
             Some(explicit)
         } else if self.use_builtin_catalog {
@@ -982,7 +980,10 @@ impl SandboxRouter {
             .remove(sandbox_id);
     }
 
-    fn lookup_active_sandbox(&self, sandbox_id: &str) -> Result<ActiveSandboxEntry, HourglassError> {
+    fn lookup_active_sandbox(
+        &self,
+        sandbox_id: &str,
+    ) -> Result<ActiveSandboxEntry, HourglassError> {
         if let Some(entry) = self
             .sandbox_metadata
             .read()
@@ -1031,7 +1032,10 @@ impl SandboxRouter {
             })
     }
 
-    fn require_provider(&self, provider_id: &str) -> Result<Arc<dyn SandboxProvider>, HourglassError> {
+    fn require_provider(
+        &self,
+        provider_id: &str,
+    ) -> Result<Arc<dyn SandboxProvider>, HourglassError> {
         self.providers_by_id
             .get(provider_id)
             .cloned()
@@ -1145,6 +1149,7 @@ impl SandboxRouter {
             vcpu_seconds: 0.0,
             memory_gb_seconds: 0.0,
             disk_gb_seconds: None,
+            peak_memory_mb: None,
         };
 
         Receipt::new(

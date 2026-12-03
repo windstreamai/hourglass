@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS receipts (
     teardown_ms INTEGER,
     vcpu_seconds REAL NOT NULL,
     memory_gb_seconds REAL NOT NULL,
+    peak_memory_mb INTEGER,
     catalog_estimated_cost_usd REAL NOT NULL,
     provider_reported_cost_usd REAL,
     timestamp_rfc3339 TEXT NOT NULL,
@@ -212,6 +213,9 @@ pub struct ProviderBenchmarkSummary {
     pub teardown_ms: LatencyStats,
     pub total_vcpu_seconds: f64,
     pub total_memory_gb_seconds: f64,
+    /// Maximum observed `receipt.resources.peak_memory_mb` across receipts in this cohort (`None` if none reported).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_peak_memory_mb: Option<u64>,
     pub total_catalog_estimated_cost_usd: f64,
     /// Sum of `provider_reported_cost_usd` across receipts that populated provider billing (`None` if none did).
     pub total_provider_reported_cost_usd: Option<f64>,
@@ -246,14 +250,17 @@ pub fn summarize_receipts(receipts: &[Receipt]) -> Vec<ProviderBenchmarkSummary>
         teardown: Vec<u64>,
         total_vcpu_seconds: f64,
         total_memory_gb_seconds: f64,
+        max_peak_memory_mb: Option<u64>,
         total_catalog_cost: f64,
         total_reported_cost: f64,
         reported_cost_count: usize,
         paired_drift_sum: f64,
     }
 
-    let mut groups: BTreeMap<(String, u8, u8), (WorkloadMode, MeasurementVantage, CohortAccumulator)> =
-        BTreeMap::new();
+    let mut groups: BTreeMap<
+        (String, u8, u8),
+        (WorkloadMode, MeasurementVantage, CohortAccumulator),
+    > = BTreeMap::new();
 
     for rcpt in receipts {
         let key = (
@@ -261,9 +268,13 @@ pub fn summarize_receipts(receipts: &[Receipt]) -> Vec<ProviderBenchmarkSummary>
             mode_sort_rank(rcpt.mode),
             vantage_sort_rank(rcpt.measurement_vantage),
         );
-        let (_, _, acc) = groups
-            .entry(key)
-            .or_insert_with(|| (rcpt.mode, rcpt.measurement_vantage, CohortAccumulator::default()));
+        let (_, _, acc) = groups.entry(key).or_insert_with(|| {
+            (
+                rcpt.mode,
+                rcpt.measurement_vantage,
+                CohortAccumulator::default(),
+            )
+        });
 
         acc.total_ops += 1;
         if rcpt.outcome.ok {
@@ -297,6 +308,12 @@ pub fn summarize_receipts(receipts: &[Receipt]) -> Vec<ProviderBenchmarkSummary>
 
         acc.total_vcpu_seconds += rcpt.resources.vcpu_seconds;
         acc.total_memory_gb_seconds += rcpt.resources.memory_gb_seconds;
+        if let Some(peak_mb) = rcpt.resources.peak_memory_mb {
+            acc.max_peak_memory_mb = Some(
+                acc.max_peak_memory_mb
+                    .map_or(peak_mb, |cur| cur.max(peak_mb)),
+            );
+        }
         acc.total_catalog_cost += rcpt.cost.catalog_estimated_cost_usd;
 
         if let Some(drift) = compute_cost_drift(&rcpt.cost) {
@@ -338,6 +355,7 @@ pub fn summarize_receipts(receipts: &[Receipt]) -> Vec<ProviderBenchmarkSummary>
                 teardown_ms: LatencyStats::from_samples(acc.teardown),
                 total_vcpu_seconds: acc.total_vcpu_seconds,
                 total_memory_gb_seconds: acc.total_memory_gb_seconds,
+                max_peak_memory_mb: acc.max_peak_memory_mb,
                 total_catalog_estimated_cost_usd: acc.total_catalog_cost,
                 total_provider_reported_cost_usd,
                 reported_cost_receipt_count: acc.reported_cost_count,
@@ -516,6 +534,33 @@ impl LocalLedgerSink {
         }
         conn.execute_batch(LEDGER_SCHEMA_SQL)
             .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+        Self::ensure_peak_memory_column(conn)?;
+        Ok(())
+    }
+
+    fn ensure_peak_memory_column(conn: &Connection) -> Result<(), HourglassError> {
+        let has_peak_memory_mb = {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(receipts)")
+                .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+            let cols = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+            let mut found = false;
+            for col in cols {
+                let name =
+                    col.map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+                if name == "peak_memory_mb" {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !has_peak_memory_mb {
+            conn.execute_batch("ALTER TABLE receipts ADD COLUMN peak_memory_mb INTEGER;")
+                .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+        }
         Ok(())
     }
 
@@ -538,7 +583,10 @@ impl LocalLedgerSink {
         let mode_str = mode_as_str(scrubbed.mode);
         let op_str = operation_as_str(scrubbed.operation);
         let vantage_str = vantage_as_str(scrubbed.measurement_vantage);
-        let failure_code = scrubbed.outcome.failure_code.map(|c| c.as_str().to_string());
+        let failure_code = scrubbed
+            .outcome
+            .failure_code
+            .map(|c| c.as_str().to_string());
         let diagnostic_step = scrubbed
             .outcome
             .diagnostic_step
@@ -571,6 +619,7 @@ impl LocalLedgerSink {
                     teardown_ms,
                     vcpu_seconds,
                     memory_gb_seconds,
+                    peak_memory_mb,
                     catalog_estimated_cost_usd,
                     provider_reported_cost_usd,
                     timestamp_rfc3339,
@@ -578,7 +627,7 @@ impl LocalLedgerSink {
                 ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
                     ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20,
-                    ?21, ?22
+                    ?21, ?22, ?23
                 )
                 "#,
                 params![
@@ -600,6 +649,10 @@ impl LocalLedgerSink {
                     scrubbed.timings.teardown_ms.map(|v| v as i64),
                     scrubbed.resources.vcpu_seconds,
                     scrubbed.resources.memory_gb_seconds,
+                    scrubbed
+                        .resources
+                        .peak_memory_mb
+                        .map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
                     scrubbed.cost.catalog_estimated_cost_usd,
                     scrubbed.cost.provider_reported_cost_usd,
                     ts,
@@ -658,14 +711,15 @@ impl LocalLedgerSink {
                 .prepare(&sql)
                 .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
             let mapped = stmt
-                .query_map(params_from_iter(values.iter()), |row| row.get::<_, String>(0))
+                .query_map(params_from_iter(values.iter()), |row| {
+                    row.get::<_, String>(0)
+                })
                 .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
 
             let mut collected = Vec::new();
             for item in mapped {
-                collected.push(
-                    item.map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?,
-                );
+                collected
+                    .push(item.map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?);
             }
             collected
         };
