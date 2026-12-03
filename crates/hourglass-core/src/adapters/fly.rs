@@ -124,6 +124,10 @@ enum FlyDrainState {
     None,
     Ambiguous,
     Confirmed,
+    /// A `Confirmed` drain already reached `Stopped`/`Failed`; repeated status polls while stopped
+    /// continue treating exit `143`/`137` (non-OOM) as clean drain termination, while a subsequent
+    /// `Running`/`Pending` restart clears drain state back to `None`.
+    CompletedStop,
 }
 
 #[derive(Debug, Clone)]
@@ -137,6 +141,8 @@ struct FlySandboxSession {
     draining: FlyDrainState,
     pre_drain_state: FlyDrainState,
     in_flight_drains: usize,
+    observed_exit_count: usize,
+    drain_exit_baseline: usize,
     created_at: Instant,
     last_billed_at: Instant,
 }
@@ -1010,6 +1016,7 @@ impl SandboxProvider for FlyProvider {
 
         let ready_at = Instant::now();
         let provision_ms = elapsed_ms_at_least_one(started_at, ready_at);
+        let initial_exit_count = count_exit_events(&created_machine.events);
         let machine_id = created_machine.id;
 
         let session = FlySandboxSession {
@@ -1022,6 +1029,8 @@ impl SandboxProvider for FlyProvider {
             draining: FlyDrainState::None,
             pre_drain_state: FlyDrainState::None,
             in_flight_drains: 0,
+            observed_exit_count: initial_exit_count,
+            drain_exit_baseline: initial_exit_count,
             created_at: ready_at,
             last_billed_at: ready_at,
         };
@@ -1493,26 +1502,51 @@ impl SandboxProvider for FlyProvider {
         })?;
 
         let base_state = map_fly_machine_state(&machine.state);
-        if base_state == SandboxState::Running
-            && session.draining == FlyDrainState::Ambiguous
-            && session.in_flight_drains == 0
-        {
-            if let Ok(mut guard) = self.sessions.write() {
-                if let Some(entry) = guard.get_mut(sandbox_id) {
-                    if entry.draining == FlyDrainState::Ambiguous && entry.in_flight_drains == 0 {
-                        entry.draining = FlyDrainState::None;
-                        entry.pre_drain_state = FlyDrainState::None;
+        let current_exit_count = count_exit_events(&machine.events);
+        let effective_draining = if let Ok(mut guard) = self.sessions.write() {
+            if let Some(entry) = guard.get_mut(sandbox_id) {
+                entry.observed_exit_count = current_exit_count;
+                if entry.in_flight_drains == 0 {
+                    let subsequent_run_exited =
+                        current_exit_count > entry.drain_exit_baseline.saturating_add(1);
+                    let drained_run_already_exited = current_exit_count > entry.drain_exit_baseline;
+                    match (entry.draining, base_state) {
+                        (FlyDrainState::None, _) => {}
+                        (_, _) if subsequent_run_exited => {
+                            entry.draining = FlyDrainState::None;
+                            entry.pre_drain_state = FlyDrainState::None;
+                        }
+                        (
+                            FlyDrainState::Ambiguous | FlyDrainState::CompletedStop,
+                            SandboxState::Running | SandboxState::Pending,
+                        ) => {
+                            entry.draining = FlyDrainState::None;
+                            entry.pre_drain_state = FlyDrainState::None;
+                        }
+                        (
+                            FlyDrainState::Confirmed,
+                            SandboxState::Running | SandboxState::Pending,
+                        ) if drained_run_already_exited => {
+                            entry.draining = FlyDrainState::None;
+                            entry.pre_drain_state = FlyDrainState::None;
+                        }
+                        (
+                            FlyDrainState::Confirmed | FlyDrainState::Ambiguous,
+                            SandboxState::Stopped | SandboxState::Failed,
+                        ) => {
+                            entry.draining = FlyDrainState::CompletedStop;
+                            entry.pre_drain_state = FlyDrainState::CompletedStop;
+                        }
+                        _ => {}
                     }
                 }
+                entry.draining
+            } else {
+                session.draining
             }
-        }
-
-        let effective_draining = self
-            .sessions
-            .read()
-            .ok()
-            .and_then(|guard| guard.get(sandbox_id).map(|entry| entry.draining))
-            .unwrap_or(session.draining);
+        } else {
+            session.draining
+        };
 
         let (raw_exit_code, oom_killed) = extract_latest_exit_metadata(&machine.events);
         let exit_code = if base_state == SandboxState::Running {
@@ -1535,7 +1569,9 @@ impl SandboxProvider for FlyProvider {
                 Some(code) if code != 0 => {
                     if matches!(
                         effective_draining,
-                        FlyDrainState::Confirmed | FlyDrainState::Ambiguous
+                        FlyDrainState::Confirmed
+                            | FlyDrainState::CompletedStop
+                            | FlyDrainState::Ambiguous
                     ) && (code == 143 || code == 137)
                     {
                         (SandboxState::Stopped, None)
@@ -1636,6 +1672,9 @@ impl SandboxProvider for FlyProvider {
             if let Some(entry) = guard.get_mut(sandbox_id) {
                 if entry.in_flight_drains == 0 {
                     entry.pre_drain_state = entry.draining;
+                    if entry.draining != FlyDrainState::Confirmed {
+                        entry.drain_exit_baseline = entry.observed_exit_count;
+                    }
                 }
                 entry.in_flight_drains = entry.in_flight_drains.saturating_add(1);
                 entry.draining = if entry.draining == FlyDrainState::Confirmed
@@ -1996,6 +2035,13 @@ fn map_fly_machine_state(raw_state: &str) -> SandboxState {
     }
 }
 
+fn count_exit_events(events: &[FlyMachineEventWire]) -> usize {
+    events
+        .iter()
+        .filter(|ev| ev.event_type.eq_ignore_ascii_case("exit"))
+        .count()
+}
+
 fn extract_latest_exit_metadata(events: &[FlyMachineEventWire]) -> (Option<i32>, bool) {
     for ev in events.iter().rev() {
         if ev.event_type.eq_ignore_ascii_case("exit") {
@@ -2204,6 +2250,19 @@ mod tests {
                 "request": {
                     "exit_event": Value::Object(exit_event)
                 }
+            }));
+        }
+
+        fn set_machine_restarted(&self, app_name: &str, machine_id: &str) {
+            let mut guard = self.state.lock().expect("mock state lock");
+            let record = guard
+                .machines
+                .get_mut(&(app_name.to_string(), machine_id.to_string()))
+                .expect("mock machine exists");
+            record.state = "started".to_string();
+            record.events.push(json!({
+                "type": "start",
+                "status": "started"
             }));
         }
     }
@@ -3406,5 +3465,149 @@ mod tests {
             later_oom_status.receipt.outcome.failure_code,
             Some(FailureCode::OomKilled)
         );
+
+        // -------------------------------------------------------------------------
+        // 4. Confirmed drain -> brief `Running` (still pending stop) keeps Confirmed ->
+        //    `Stopped` (exit 143) -> restarted `Running` clears drain -> later unrelated
+        //    exit 143 / 137 (without oom_killed) reports `Failed`!
+        // -------------------------------------------------------------------------
+        let restarted_worker = provider
+            .spawn_worker(&make_worker_req())
+            .await
+            .expect("spawn restarted worker");
+        let restarted_id = restarted_worker.data.sandbox_id;
+        let restarted_mid = restarted_worker
+            .data
+            .provider_instance_id
+            .expect("machine id");
+
+        // Configure POST /stop to return 200 OK while leaving the machine briefly "started"
+        // (simulating async SIGTERM propagation).
+        fly_api.set_stop_delay(Some((Duration::from_millis(1), false)));
+        let confirmed_drain = provider
+            .drain(&restarted_id)
+            .await
+            .expect("POST /stop succeeds");
+        assert_eq!(confirmed_drain.data.state, SandboxState::Draining);
+        fly_api.set_stop_delay(None);
+
+        // Brief `Running` before the stop completes must NOT clear `Confirmed` drain!
+        let still_stopping_running = provider
+            .status(&restarted_id)
+            .await
+            .expect("status while SIGTERM still pending");
+        assert_eq!(still_stopping_running.data.state, SandboxState::Running);
+
+        // Machine now completes stop with SIGTERM exit 143 -> must report clean `Stopped`.
+        fly_api.set_machine_exit(
+            "hg-drain-recovery",
+            &restarted_mid,
+            "stopped",
+            Some(143),
+            Some(false),
+        );
+        let first_stop_status = provider
+            .status(&restarted_id)
+            .await
+            .expect("status after first drained stop");
+        assert_eq!(first_stop_status.data.state, SandboxState::Stopped);
+        assert_eq!(first_stop_status.data.failure_code, None);
+        assert!(first_stop_status.receipt.outcome.ok);
+
+        // Repeated poll while still stopped continues to report clean `Stopped`.
+        let second_stop_status = provider
+            .status(&restarted_id)
+            .await
+            .expect("repeated status while stopped");
+        assert_eq!(second_stop_status.data.state, SandboxState::Stopped);
+        assert_eq!(second_stop_status.data.failure_code, None);
+
+        // Machine is restarted (`"started"` -> `Running`) -> clears `CompletedStop` back to `None`.
+        fly_api.set_machine_restarted("hg-drain-recovery", &restarted_mid);
+        let restarted_running = provider
+            .status(&restarted_id)
+            .await
+            .expect("status after machine restart");
+        assert_eq!(restarted_running.data.state, SandboxState::Running);
+        assert_eq!(restarted_running.data.failure_code, None);
+
+        // Subsequent unrelated non-zero exit 143 (and 137 without OOM flag) on the new run MUST fail!
+        fly_api.set_machine_exit(
+            "hg-drain-recovery",
+            &restarted_mid,
+            "stopped",
+            Some(143),
+            Some(false),
+        );
+        let post_restart_143 = provider
+            .status(&restarted_id)
+            .await
+            .expect("status after unrelated exit 143 on restarted run");
+        assert_eq!(post_restart_143.data.state, SandboxState::Failed);
+        assert_eq!(
+            post_restart_143.data.failure_code,
+            Some(FailureCode::WorkerEntrypointFailed)
+        );
+        assert!(!post_restart_143.receipt.outcome.ok);
+
+        fly_api.set_machine_restarted("hg-drain-recovery", &restarted_mid);
+        fly_api.set_machine_exit(
+            "hg-drain-recovery",
+            &restarted_mid,
+            "stopped",
+            Some(137),
+            Some(false),
+        );
+        let post_restart_137 = provider
+            .status(&restarted_id)
+            .await
+            .expect("status after unrelated exit 137 on restarted run");
+        assert_eq!(post_restart_137.data.state, SandboxState::Failed);
+        assert_eq!(
+            post_restart_137.data.failure_code,
+            Some(FailureCode::OomKilled)
+        );
+        assert!(!post_restart_137.receipt.outcome.ok);
+
+        // 4b. Unpolled stop + restart + crash after Confirmed drain must ALSO report `Failed`!
+        let unpolled_worker = provider
+            .spawn_worker(&make_worker_req())
+            .await
+            .expect("spawn unpolled restarted worker");
+        let unpolled_id = unpolled_worker.data.sandbox_id;
+        let unpolled_mid = unpolled_worker
+            .data
+            .provider_instance_id
+            .expect("machine id");
+        provider
+            .drain(&unpolled_id)
+            .await
+            .expect("confirmed drain on unpolled worker");
+        // Drained stop happens, machine restarts, and second run exits 143 — all before any status() poll!
+        fly_api.set_machine_exit(
+            "hg-drain-recovery",
+            &unpolled_mid,
+            "stopped",
+            Some(143),
+            Some(false),
+        );
+        fly_api.set_machine_restarted("hg-drain-recovery", &unpolled_mid);
+        fly_api.set_machine_exit(
+            "hg-drain-recovery",
+            &unpolled_mid,
+            "stopped",
+            Some(143),
+            Some(false),
+        );
+        let unpolled_crash = provider
+            .status(&unpolled_id)
+            .await
+            .expect("status after unpolled stop+restart+crash");
+        assert_eq!(unpolled_crash.data.state, SandboxState::Failed);
+        assert_eq!(
+            unpolled_crash.data.failure_code,
+            Some(FailureCode::WorkerEntrypointFailed)
+        );
+        assert!(!unpolled_crash.receipt.outcome.ok);
     }
 }
