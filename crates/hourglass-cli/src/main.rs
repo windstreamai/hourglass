@@ -147,34 +147,33 @@ mod tests {
         DockerRuntime,
     };
     use hourglass_core::conformance::{
-        DEFAULT_CANARY_SECRET, assert_error_no_canary_leak, assert_no_canary_leak,
+        assert_error_no_canary_leak, assert_no_canary_leak, DEFAULT_CANARY_SECRET,
     };
     use hourglass_core::router::SandboxRouter;
     use hourglass_core::telemetry::{LocalLedgerSink, ReceiptFilter};
     use hourglass_core::{
-        BillingModel, CapabilityDescriptor, CreateSandboxRequest, CredentialSource,
-        DEFAULT_PRICING_CATALOG_VERSION, DiagnosticStep, EgressCapability,
-        EnvConfigCredentialSource, ExecOutput, ExecRequest, FailureCode, FileReadResponse,
-        FileWriteRequest, HourglassConfig, HourglassError, IsolationTier, MeasurementVantage,
-        OsEnvironment, OutcomeEnvelope, PricingCatalog, Receipt, ReceiptCost, ReceiptOutcome,
-        ReceiptResources, ReceiptSink, ReceiptTimings, ResourceSpec, SandboxHandle,
+        BillingModel, CapabilityDescriptor, CreateSandboxRequest, CredentialSource, DiagnosticStep,
+        EgressCapability, EnvConfigCredentialSource, ExecOutput, ExecRequest, FailureCode,
+        FileReadResponse, FileWriteRequest, HourglassConfig, HourglassError, IsolationTier,
+        MeasurementVantage, OsEnvironment, OutcomeEnvelope, PricingCatalog, Receipt, ReceiptCost,
+        ReceiptOutcome, ReceiptResources, ReceiptSink, ReceiptTimings, ResourceSpec, SandboxHandle,
         SandboxOperation, SandboxProvider, SandboxState, SandboxStatus, TelemetrySinkKind,
-        WorkloadMode,
+        WorkloadMode, DEFAULT_PRICING_CATALOG_VERSION,
     };
     use tempfile::TempDir;
 
     use super::{Cli, Commands};
-    use crate::bench::{BenchCommandArgs, run_bench_with_providers};
+    use crate::bench::{run_bench_with_providers, BenchCommandArgs};
     use crate::commands::{
-        CliDestroyAck, CliExecOutputData, CliFileReadData, CliFileWriteAck, CliIsolationTier,
-        CliSandboxStateStore, SandboxCommandArgs, SandboxSubcommand, StatelessCliDockerProvider,
-        build_providers_report, run_sandbox_with_router,
+        build_providers_report, run_sandbox_with_router, CliDestroyAck, CliExecOutputData,
+        CliFileReadData, CliFileWriteAck, CliIsolationTier, CliSandboxStateStore,
+        SandboxCommandArgs, SandboxSubcommand, StatelessCliDockerProvider,
     };
     use crate::format::{
-        BenchmarkReportJson, CliWorkloadMode, EnvelopeOutputFormat, TableOutputFormat,
-        format_benchmark_summaries, format_providers_report,
+        format_benchmark_summaries, format_providers_report, BenchmarkReportJson, CliWorkloadMode,
+        EnvelopeOutputFormat, TableOutputFormat,
     };
-    use crate::stats::{StatsCommandArgs, run_stats_from_ledger};
+    use crate::stats::{run_stats_from_ledger, StatsCommandArgs};
 
     #[test]
     fn cli_clap_parses_all_subcommands_and_global_flags_cleanly() {
@@ -204,9 +203,8 @@ mod tests {
         }
 
         // 3. `providers`
-        let parsed_providers =
-            Cli::try_parse_from(["hourglass", "providers", "--format", "json"])
-                .expect("parse `hourglass providers`");
+        let parsed_providers = Cli::try_parse_from(["hourglass", "providers", "--format", "json"])
+            .expect("parse `hourglass providers`");
         match parsed_providers.command {
             Some(Commands::Providers(args)) => assert_eq!(args.format, TableOutputFormat::Json),
             other => panic!("expected Providers, got {other:?}"),
@@ -444,7 +442,13 @@ mod tests {
         ]);
 
         let report = build_providers_report(&cfg, &catalog, Some(env_map)).unwrap();
-        assert_eq!(report.providers.len(), 10);
+        assert_eq!(report.providers.len(), 11);
+        assert_eq!(report.providers[10].provider_id, "smolmachines");
+        assert!(!report.providers[10].enabled);
+        assert!(!report.providers[10].configured);
+        assert!(report.providers[10].capabilities.secret_proxy_supported);
+        assert!(report.providers[10].capabilities.snapshot_pause_supported);
+        assert_eq!(report.providers[10].billing_model, BillingModel::ActiveCpu);
         assert_eq!(report.providers[0].provider_id, "docker");
         assert!(report.providers[0].enabled);
         assert!(report.providers[0].configured);
@@ -698,10 +702,10 @@ mod tests {
             Self: 'async_trait,
         {
             Box::pin(async move {
-                self.files
-                    .lock()
-                    .unwrap()
-                    .insert((sandbox_id.to_string(), req.path.clone()), req.contents.clone());
+                self.files.lock().unwrap().insert(
+                    (sandbox_id.to_string(), req.path.clone()),
+                    req.contents.clone(),
+                );
                 let rcpt = self.make_receipt(
                     Some(sandbox_id.to_string()),
                     WorkloadMode::Command,
@@ -870,8 +874,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bench_and_stats_render_identically_from_provider_benchmark_summary_with_strict_vantage_separation()
-    {
+    async fn bench_and_stats_render_identically_from_provider_benchmark_summary_with_strict_vantage_separation(
+    ) {
         let tmp = TempDir::new().expect("tempdir");
         let ledger_path = tmp.path().join("bench.db");
         let md_out_path = tmp.path().join("reports/bench.md");
@@ -959,11 +963,7 @@ mod tests {
         // 1. Run `bench` in `Command` (`InPath`) mode across all 3 providers (3 iterations each)
         let cmd_bench_md = run_bench_with_providers(
             &BenchCommandArgs {
-                providers: Some(vec![
-                    "docker".into(),
-                    "cloudflare".into(),
-                    "fly".into(),
-                ]),
+                providers: Some(vec!["docker".into(), "cloudflare".into(), "fly".into()]),
                 iterations: 3,
                 mode: CliWorkloadMode::Command,
                 image: "alpine:3.20".into(),
@@ -1074,7 +1074,7 @@ mod tests {
 
         let parsed_report: BenchmarkReportJson =
             serde_json::from_str(&all_json).expect("parse BenchmarkReportJson");
-        assert_eq!(parsed_report.pricing_catalog_version, "2026.11.2");
+        assert_eq!(parsed_report.pricing_catalog_version, "2026.12.1");
         assert_eq!(parsed_report.summaries.len(), 5);
 
         // Verify strict `(provider, mode, measurement_vantage)` separation on `cloudflare`:
@@ -1119,15 +1119,17 @@ mod tests {
         // Zero canary secret leakage across Markdown, JSON, and every persisted ledger receipt!
         assert!(!all_md.contains(canary));
         assert!(!all_json.contains(canary));
-        println!("\n--- SAMPLE BENCHMARK MARKDOWN ---\n{all_md}\n---------------------------------");
+        println!(
+            "\n--- SAMPLE BENCHMARK MARKDOWN ---\n{all_md}\n---------------------------------"
+        );
         for rcpt in reopened.list_receipts(&ReceiptFilter::new()).unwrap() {
             assert_no_canary_leak(&rcpt, canary, "persisted benchmark receipt");
         }
     }
 
     #[tokio::test]
-    async fn empty_ledger_stats_byok_config_rejection_and_unknown_provider_bench_errors_behave_cleanly()
-    {
+    async fn empty_ledger_stats_byok_config_rejection_and_unknown_provider_bench_errors_behave_cleanly(
+    ) {
         let tmp = TempDir::new().expect("tempdir");
         let catalog = PricingCatalog::builtin().unwrap();
 
@@ -1205,10 +1207,7 @@ mod tests {
             Self: 'async_trait,
         {
             Box::pin(async move {
-                let id = format!(
-                    "cid_{:04}",
-                    self.next_id.fetch_add(1, Ordering::SeqCst) + 1
-                );
+                let id = format!("cid_{:04}", self.next_id.fetch_add(1, Ordering::SeqCst) + 1);
                 self.containers
                     .lock()
                     .unwrap()
@@ -1227,7 +1226,12 @@ mod tests {
             Self: 'async_trait,
         {
             Box::pin(async move {
-                if !self.containers.lock().unwrap().contains_key(&spec.container_id) {
+                if !self
+                    .containers
+                    .lock()
+                    .unwrap()
+                    .contains_key(&spec.container_id)
+                {
                     return Err(DockerCommandFailure::new(Some(1), "No such container"));
                 }
                 Ok(DockerExecResult {
@@ -1363,8 +1367,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stateless_sandbox_cli_subcommands_work_across_separate_router_invocations_without_leaking_secrets()
-    {
+    async fn stateless_sandbox_cli_subcommands_work_across_separate_router_invocations_without_leaking_secrets(
+    ) {
         let tmp = TempDir::new().expect("tempdir");
         let ledger_path = tmp.path().join("cli.db");
         let state_store =
@@ -1374,8 +1378,9 @@ mod tests {
         let canary = DEFAULT_CANARY_SECRET;
 
         let build_fresh_cli_router = || {
-            let creds: Arc<dyn CredentialSource> =
-                Arc::new(EnvConfigCredentialSource::from_config(HourglassConfig::default()).unwrap());
+            let creds: Arc<dyn CredentialSource> = Arc::new(
+                EnvConfigCredentialSource::from_config(HourglassConfig::default()).unwrap(),
+            );
             let provider: Arc<dyn SandboxProvider> =
                 Arc::new(StatelessCliDockerProvider::with_runtime(
                     creds,

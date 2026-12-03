@@ -82,12 +82,16 @@ pub trait SandboxProvider: Send + Sync {
     ) -> Result<OutcomeEnvelope<FileReadResponse>, HourglassError>;
 
     /// Queries current lifecycle status (`in_path` for `Command`, `out_of_band` for `Worker`).
-    async fn status(&self, sandbox_id: &str)
-        -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError>;
+    async fn status(
+        &self,
+        sandbox_id: &str,
+    ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError>;
 
     /// Initiates graceful worker drain on a `Worker`-mode sandbox.
-    async fn drain(&self, sandbox_id: &str)
-        -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError>;
+    async fn drain(
+        &self,
+        sandbox_id: &str,
+    ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError>;
 
     /// Tears down and destroys a sandbox instance.
     async fn destroy(&self, sandbox_id: &str) -> Result<OutcomeEnvelope<()>, HourglassError>;
@@ -165,6 +169,10 @@ pub enum ProviderCredentials {
         region: Option<String>,
         macos_arch: String,
     },
+    SmolMachines {
+        api_key: String,
+        api_base_url: String,
+    },
     Custom {
         provider_id: String,
         endpoint_url: Option<String>,
@@ -190,6 +198,7 @@ impl ProviderCredentials {
             Self::Tensorlake { api_key, .. } => Some(api_key.as_str()),
             Self::Boat { api_key, .. } => Some(api_key.as_str()),
             Self::Namespace { api_token, .. } => Some(api_token.as_str()),
+            Self::SmolMachines { api_key, .. } => Some(api_key.as_str()),
             Self::Custom { bearer_token, .. } => bearer_token.as_deref(),
         }
     }
@@ -290,6 +299,11 @@ impl fmt::Debug for ProviderCredentials {
                 .field("region", region)
                 .field("macos_arch", macos_arch)
                 .finish(),
+            Self::SmolMachines { api_base_url, .. } => f
+                .debug_struct("SmolMachines")
+                .field("api_key", &REDACTED_CREDENTIAL)
+                .field("api_base_url", api_base_url)
+                .finish(),
             Self::Custom {
                 provider_id,
                 endpoint_url,
@@ -319,8 +333,9 @@ pub trait CredentialSource: Send + Sync {
 
 /// Default v0.1.0 [`CredentialSource`] backed by `hourglass.toml` and server environment variables.
 ///
-/// Resolves `DOCKER_HOST`, `FLY_API_TOKEN`, `E2B_API_KEY`, `CLOUDFLARE_SANDBOX_URL`, and
-/// `CLOUDFLARE_SANDBOX_API_KEY`, while strictly rejecting `allow_byok = true` and per-request BYOK overrides.
+/// Resolves `DOCKER_HOST`, `FLY_API_TOKEN`, `E2B_API_KEY`, `CLOUDFLARE_SANDBOX_URL`,
+/// `CLOUDFLARE_SANDBOX_API_KEY`, `SMOL_CLOUD_TOKEN` (with `SMOL_CLOUD_URL`), and other built-in
+/// provider credentials while strictly rejecting `allow_byok = true` and per-request BYOK overrides.
 #[derive(Clone)]
 pub struct EnvConfigCredentialSource {
     config: HourglassConfig,
@@ -480,14 +495,12 @@ impl CredentialSource for EnvConfigCredentialSource {
             "blaxel" => {
                 let api_key = match self.read_var("BLAXEL_API_KEY") {
                     Some(k) => k,
-                    None => self
-                        .read_var("BL_API_KEY")
-                        .ok_or_else(|| {
-                            HourglassError::config(ConfigErrorKind::MissingEnvVar {
-                                provider_id: "blaxel".to_string(),
-                                var_name: "BLAXEL_API_KEY",
-                            })
-                        })?,
+                    None => self.read_var("BL_API_KEY").ok_or_else(|| {
+                        HourglassError::config(ConfigErrorKind::MissingEnvVar {
+                            provider_id: "blaxel".to_string(),
+                            var_name: "BLAXEL_API_KEY",
+                        })
+                    })?,
                 };
                 let cfg = &self.config.providers.blaxel;
                 let workspace = self
@@ -565,6 +578,34 @@ impl CredentialSource for EnvConfigCredentialSource {
                         .unwrap_or_else(|| "arm64".to_string()),
                 })
             }
+            "smolmachines" => {
+                let api_key = self
+                    .read_var("SMOL_CLOUD_TOKEN")
+                    .or_else(|| self.read_var("SMOLMACHINES_API_KEY"))
+                    .or_else(|| self.read_var("SMOL_API_KEY"))
+                    .ok_or_else(|| {
+                        HourglassError::config(ConfigErrorKind::MissingEnvVar {
+                            provider_id: "smolmachines".to_string(),
+                            var_name: "SMOL_CLOUD_TOKEN",
+                        })
+                    })?;
+                let cfg = &self.config.providers.smolmachines;
+                let api_base_url = self
+                    .read_var("SMOL_CLOUD_URL")
+                    .or_else(|| self.read_var("SMOLMACHINES_SANDBOX_URL"))
+                    .or_else(|| {
+                        cfg.api_base_url
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_else(|| "https://api.smolmachines.com".to_string());
+                Ok(ProviderCredentials::SmolMachines {
+                    api_key,
+                    api_base_url,
+                })
+            }
             other => {
                 let extra = self.config.providers.extra.get(other).ok_or_else(|| {
                     HourglassError::config(ConfigErrorKind::UnknownProvider {
@@ -630,7 +671,10 @@ mod tests {
 
         let canary = "hg_ctrl_secret_12345";
         let env_map = BTreeMap::from([
-            ("DOCKER_HOST".to_string(), "unix:///var/run/docker.sock".to_string()),
+            (
+                "DOCKER_HOST".to_string(),
+                "unix:///var/run/docker.sock".to_string(),
+            ),
             ("FLY_API_TOKEN".to_string(), canary.to_string()),
             ("E2B_API_KEY".to_string(), canary.to_string()),
             (
@@ -644,7 +688,12 @@ mod tests {
         let ctx = RequestAuthContext::default();
 
         let docker = source.resolve("docker", &ctx).unwrap();
-        assert!(matches!(docker, ProviderCredentials::Docker { docker_host: Some(_) }));
+        assert!(matches!(
+            docker,
+            ProviderCredentials::Docker {
+                docker_host: Some(_)
+            }
+        ));
 
         let fly = source.resolve("fly", &ctx).unwrap();
         assert_eq!(fly.expose_control_plane_token(), Some(canary));
@@ -676,6 +725,7 @@ mod tests {
         cfg.providers.tensorlake.enabled = true;
         cfg.providers.boat.enabled = true;
         cfg.providers.namespace.enabled = true;
+        cfg.providers.smolmachines.enabled = true;
 
         let canary = "hg_v02_ctrl_secret_98765";
         let env_map = BTreeMap::from([
@@ -690,18 +740,112 @@ mod tests {
             ("TENSORLAKE_API_KEY".to_string(), canary.to_string()),
             ("BOAT_API_KEY".to_string(), canary.to_string()),
             ("NAMESPACE_API_TOKEN".to_string(), canary.to_string()),
+            ("SMOL_CLOUD_TOKEN".to_string(), canary.to_string()),
         ]);
 
         let source = EnvConfigCredentialSource::with_env_map(cfg, env_map).unwrap();
         let ctx = RequestAuthContext::default();
 
-        for id in ["modal", "daytona", "blaxel", "tensorlake", "boat", "namespace"] {
-            let creds = source.resolve(id, &ctx).unwrap_or_else(|e| panic!("resolve {id}: {e}"));
+        for id in [
+            "modal",
+            "daytona",
+            "blaxel",
+            "tensorlake",
+            "boat",
+            "namespace",
+            "smolmachines",
+        ] {
+            let creds = source
+                .resolve(id, &ctx)
+                .unwrap_or_else(|e| panic!("resolve {id}: {e}"));
             assert_eq!(creds.expose_control_plane_token(), Some(canary));
             let dbg = format!("{creds:?}");
             assert!(!dbg.contains(canary), "{id} leaked canary in Debug: {dbg}");
             assert!(dbg.contains("[REDACTED]"));
         }
+
+        // Verify Smol Machines credential & URL fallback chain (`SMOL_CLOUD_TOKEN` primary):
+        let mut smol_cfg = HourglassConfig::default();
+        smol_cfg.providers.smolmachines.enabled = true;
+        smol_cfg.providers.smolmachines.api_base_url =
+            Some("https://cfg.smolmachines.example".to_string());
+
+        let missing_src =
+            EnvConfigCredentialSource::with_env_map(smol_cfg.clone(), BTreeMap::new()).unwrap();
+        let missing_err = missing_src.resolve("smolmachines", &ctx).unwrap_err();
+        assert_eq!(
+            missing_err.config_error,
+            Some(ConfigErrorKind::MissingEnvVar {
+                provider_id: "smolmachines".to_string(),
+                var_name: "SMOL_CLOUD_TOKEN",
+            })
+        );
+
+        let fb_smol_api = EnvConfigCredentialSource::with_env_map(
+            smol_cfg.clone(),
+            BTreeMap::from([("SMOL_API_KEY".to_string(), "k_smol_api".to_string())]),
+        )
+        .unwrap();
+        assert_eq!(
+            fb_smol_api.resolve("smolmachines", &ctx).unwrap(),
+            ProviderCredentials::SmolMachines {
+                api_key: "k_smol_api".to_string(),
+                api_base_url: "https://cfg.smolmachines.example".to_string(),
+            }
+        );
+
+        let fb_smolmachines = EnvConfigCredentialSource::with_env_map(
+            smol_cfg.clone(),
+            BTreeMap::from([
+                (
+                    "SMOLMACHINES_API_KEY".to_string(),
+                    "k_smolmachines".to_string(),
+                ),
+                ("SMOL_API_KEY".to_string(), "k_smol_api".to_string()),
+                (
+                    "SMOLMACHINES_SANDBOX_URL".to_string(),
+                    "https://sbx.smolmachines.example".to_string(),
+                ),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            fb_smolmachines.resolve("smolmachines", &ctx).unwrap(),
+            ProviderCredentials::SmolMachines {
+                api_key: "k_smolmachines".to_string(),
+                api_base_url: "https://sbx.smolmachines.example".to_string(),
+            }
+        );
+
+        let primary_cloud = EnvConfigCredentialSource::with_env_map(
+            smol_cfg,
+            BTreeMap::from([
+                (
+                    "SMOL_CLOUD_TOKEN".to_string(),
+                    "k_cloud_primary".to_string(),
+                ),
+                (
+                    "SMOLMACHINES_API_KEY".to_string(),
+                    "k_smolmachines".to_string(),
+                ),
+                (
+                    "SMOL_CLOUD_URL".to_string(),
+                    "https://cloud.smolmachines.example".to_string(),
+                ),
+                (
+                    "SMOLMACHINES_SANDBOX_URL".to_string(),
+                    "https://sbx.smolmachines.example".to_string(),
+                ),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            primary_cloud.resolve("smolmachines", &ctx).unwrap(),
+            ProviderCredentials::SmolMachines {
+                api_key: "k_cloud_primary".to_string(),
+                api_base_url: "https://cloud.smolmachines.example".to_string(),
+            }
+        );
     }
 
     #[test]

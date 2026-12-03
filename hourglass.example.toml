@@ -110,3 +110,9 @@ enabled = false
 region = "us"
 # macos_arch = "arm64"
 # api_base_url = "https://us.compute.namespaceapis.com"
+
+[providers.smolmachines]
+# Smol Machines (`Command` + `Worker` modes, `linux` OS, `micro_vm` isolation, `active_cpu` billing).
+# Set `enabled = true` and export `SMOL_CLOUD_TOKEN` (plus optional `SMOL_CLOUD_URL` override).
+enabled = false
+# api_base_url = "https://api.smolmachines.com"

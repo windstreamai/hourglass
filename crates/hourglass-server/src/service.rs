@@ -6,8 +6,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
 
-use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
 use futures::future::BoxFuture;
 use futures::stream::{self, Stream, StreamExt};
 use hourglass_core::adapters::blaxel::BlaxelProvider;
@@ -19,10 +19,11 @@ use hourglass_core::adapters::e2b::E2bProvider;
 use hourglass_core::adapters::fly::FlyProvider;
 use hourglass_core::adapters::modal::ModalProvider;
 use hourglass_core::adapters::namespace::NamespaceProvider;
+use hourglass_core::adapters::smolmachines::SmolMachinesProvider;
 use hourglass_core::adapters::tensorlake::TensorlakeProvider;
 use hourglass_core::router::SandboxRouter;
 use hourglass_core::telemetry::{
-    LocalLedgerSink, ProviderBenchmarkSummary, ReceiptFilter, sink_from_config,
+    sink_from_config, LocalLedgerSink, ProviderBenchmarkSummary, ReceiptFilter,
 };
 use hourglass_core::{
     BillingModel, CapabilityDescriptor, CapabilityRequirements, ConfigErrorKind,
@@ -311,23 +312,18 @@ impl GatewayService {
             };
 
         let mut providers: Vec<Arc<dyn SandboxProvider>> = Vec::new();
-        let mut streaming_backends: HashMap<String, Arc<dyn StreamingExecBackend>> =
-            HashMap::new();
+        let mut streaming_backends: HashMap<String, Arc<dyn StreamingExecBackend>> = HashMap::new();
 
         if config.providers.docker.enabled {
-            let docker = DockerProvider::with_catalog(
-                Arc::clone(&credential_source),
-                catalog.clone(),
-            );
+            let docker =
+                DockerProvider::with_catalog(Arc::clone(&credential_source), catalog.clone());
             providers.push(Arc::new(docker));
         }
 
         if config.providers.fly.enabled {
-            let fly = FlyProvider::new(
-                Arc::clone(&credential_source),
-                config.providers.fly.clone(),
-            )
-            .with_pricing_catalog(catalog.clone());
+            let fly =
+                FlyProvider::new(Arc::clone(&credential_source), config.providers.fly.clone())
+                    .with_pricing_catalog(catalog.clone());
             providers.push(Arc::new(fly));
         }
 
@@ -398,6 +394,14 @@ impl GatewayService {
             providers.push(Arc::new(NamespaceProvider::with_config(
                 Arc::clone(&credential_source),
                 config.providers.namespace.clone(),
+                Some(catalog.clone()),
+            )));
+        }
+
+        if config.providers.smolmachines.enabled {
+            providers.push(Arc::new(SmolMachinesProvider::with_config(
+                Arc::clone(&credential_source),
+                config.providers.smolmachines.clone(),
                 Some(catalog.clone()),
             )));
         }
@@ -911,7 +915,8 @@ fn build_gateway_exec_receipt(
         });
     let safe_sandbox_id = hourglass_core::telemetry::is_safe_receipt_identifier(sandbox_id, false)
         .then(|| sandbox_id.to_string());
-    let safe_provider = if hourglass_core::telemetry::is_safe_receipt_identifier(provider_id, false) {
+    let safe_provider = if hourglass_core::telemetry::is_safe_receipt_identifier(provider_id, false)
+    {
         provider_id
     } else {
         GATEWAY_PROVIDER_ID

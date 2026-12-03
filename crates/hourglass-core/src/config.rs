@@ -9,7 +9,7 @@ use crate::error::{ConfigErrorKind, HourglassError};
 use crate::types::{BillingModel, ReceiptCost, ReceiptResources, RoutingStrategySpec};
 
 /// Default bundled provider pricing catalog version.
-pub const DEFAULT_PRICING_CATALOG_VERSION: &str = "2026.11.2";
+pub const DEFAULT_PRICING_CATALOG_VERSION: &str = "2026.12.1";
 
 const BUILTIN_PROVIDERS_TOML: &str = include_str!("../../../providers.toml");
 
@@ -111,6 +111,7 @@ impl HourglassConfig {
             "tensorlake" => self.providers.tensorlake.enabled,
             "boat" => self.providers.boat.enabled,
             "namespace" => self.providers.namespace.enabled,
+            "smolmachines" => self.providers.smolmachines.enabled,
             other => self
                 .providers
                 .extra
@@ -194,6 +195,8 @@ pub struct ProvidersConfig {
     pub boat: BoatProviderConfig,
     #[serde(default)]
     pub namespace: NamespaceProviderConfig,
+    #[serde(default)]
+    pub smolmachines: SmolMachinesProviderConfig,
     #[serde(flatten)]
     pub extra: BTreeMap<String, GenericProviderConfig>,
 }
@@ -316,6 +319,15 @@ pub struct NamespaceProviderConfig {
     pub macos_arch: Option<String>,
 }
 
+/// `[providers.smolmachines]` settings (token resolved via `SMOL_CLOUD_TOKEN`, optional URL override via `SMOL_CLOUD_URL` or `api_base_url`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SmolMachinesProviderConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_base_url: Option<String>,
+}
+
 /// Extensible provider entry for custom/future adapters.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct GenericProviderConfig {
@@ -386,7 +398,7 @@ pub struct PricingCatalog {
 }
 
 impl PricingCatalog {
-    /// Loads the embedded workspace `providers.toml` catalog (`2026.11.1`).
+    /// Loads the embedded workspace `providers.toml` catalog (`2026.12.1`).
     pub fn builtin() -> Result<Self, HourglassError> {
         Self::from_toml_str(BUILTIN_PROVIDERS_TOML)
     }
@@ -517,7 +529,7 @@ allow_byok = true
     #[test]
     fn loads_builtin_providers_toml_catalog_and_estimates_costs() {
         let catalog = PricingCatalog::builtin().expect("valid builtin providers.toml");
-        assert_eq!(catalog.pricing_catalog_version, "2026.11.2");
+        assert_eq!(catalog.pricing_catalog_version, "2026.12.1");
         assert_eq!(
             catalog.providers["docker"].billing_model,
             BillingModel::Local
@@ -551,6 +563,10 @@ allow_byok = true
         assert_eq!(
             catalog.providers["namespace"].billing_model,
             BillingModel::Uptime
+        );
+        assert_eq!(
+            catalog.providers["smolmachines"].billing_model,
+            BillingModel::ActiveCpu
         );
 
         let res = ReceiptResources {

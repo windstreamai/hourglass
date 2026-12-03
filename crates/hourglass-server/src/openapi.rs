@@ -3,7 +3,7 @@
 //! Serves `GET /openapi.json` and generates the tracked root `/openapi.json` document with
 //! byte-for-byte parity and exact `OutcomeEnvelope` + `Receipt` schemas matching `hourglass-core`.
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 use crate::server_version;
 
@@ -90,7 +90,7 @@ pub fn build_openapi_document() -> Value {
         "info": {
             "title": "Hourglass Sandbox Router API",
             "version": server_version(),
-            "description": "Capability-gated HTTP/SSE gateway for AI agent sandboxes across Docker, Fly Machines, E2B, Cloudflare Containers, Modal, Daytona, Blaxel, Tensorlake, Boat.dev, and Namespace Cloud (macOS) with scrubbed cost, latency, and reliability receipts.",
+            "description": "Capability-gated HTTP/SSE gateway for AI agent sandboxes across Docker, Fly Machines, E2B, Cloudflare Containers, Modal, Daytona, Blaxel, Tensorlake, Boat.dev, Namespace Cloud (macOS), and Smol Machines with scrubbed cost, latency, and reliability receipts.",
             "license": {
                 "name": "Apache-2.0",
                 "identifier": "Apache-2.0"
