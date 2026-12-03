@@ -328,27 +328,31 @@ impl DaytonaWindowsProvider {
         sandbox_id: &str,
         drain_ms: u64,
         observed: Option<ResourceSpec>,
-    ) -> u64 {
+    ) -> (Option<u64>, u64) {
         let now = Instant::now();
         let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = guard.get_mut(sandbox_id) {
+            if observed.is_some() {
+                existing.observed_resources = observed;
+            }
             if let Some(since) = existing.active_since.take() {
                 existing.accumulated_active_ms = existing
                     .accumulated_active_ms
                     .saturating_add(duration_ms_between(since, now))
                     .max(1);
                 existing.paused_at = Some(now);
-                existing
+                let billed = existing
                     .last_billed_at
                     .take()
                     .map(|t| duration_ms_between(t, now))
-                    .unwrap_or(drain_ms)
+                    .unwrap_or(drain_ms);
+                (Some(existing.accumulated_active_ms), billed)
             } else {
                 existing.last_billed_at = None;
                 if existing.paused_at.is_none() {
                     existing.paused_at = Some(now);
                 }
-                0
+                (Some(existing.accumulated_active_ms.max(1)), 0)
             }
         } else {
             guard.insert(
@@ -364,7 +368,56 @@ impl DaytonaWindowsProvider {
                     paused_at: Some(now),
                 },
             );
-            drain_ms
+            (Some(drain_ms.max(1)), drain_ms)
+        }
+    }
+
+    fn record_draining_session_ms(
+        &self,
+        sandbox_id: &str,
+        drain_ms: u64,
+        observed: Option<ResourceSpec>,
+    ) -> (Option<u64>, u64) {
+        let now = Instant::now();
+        let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.get_mut(sandbox_id) {
+            if observed.is_some() {
+                existing.observed_resources = observed;
+            }
+            if let Some(since) = existing.active_since {
+                let active = existing
+                    .accumulated_active_ms
+                    .saturating_add(duration_ms_between(since, now))
+                    .max(1);
+                let billed = existing
+                    .last_billed_at
+                    .map(|t| duration_ms_between(t, now))
+                    .unwrap_or(drain_ms);
+                if existing.last_billed_at.is_none_or(|t| now > t) {
+                    existing.last_billed_at = Some(now);
+                }
+                (Some(active), billed)
+            } else {
+                existing.paused_at = None;
+                existing.active_since = Some(now);
+                existing.last_billed_at = Some(now);
+                (Some(existing.accumulated_active_ms.max(1)), 0)
+            }
+        } else {
+            guard.insert(
+                sandbox_id.to_string(),
+                DaytonaWindowsSession {
+                    mode: WorkloadMode::Worker,
+                    toolbox_base_url: None,
+                    observed_resources: observed,
+                    guest_env: BTreeMap::new(),
+                    accumulated_active_ms: 0,
+                    active_since: Some(now),
+                    last_billed_at: Some(now),
+                    paused_at: None,
+                },
+            );
+            (Some(drain_ms.max(1)), drain_ms)
         }
     }
 
@@ -567,6 +620,7 @@ impl DaytonaWindowsProvider {
             parsed.disk_mb,
             parsed.disk,
             parsed.snapshot.as_deref(),
+            None,
             None,
         );
         let state = map_daytona_state(parsed.state.as_deref());
@@ -811,15 +865,34 @@ fn known_windows_snapshot_resources(snapshot: &str) -> Option<ResourceSpec> {
         .map(|(_, spec)| spec.clone())
 }
 
-fn resolve_observed_daytona_resources(
+#[derive(Debug, Default, Clone, Copy)]
+struct PartialDaytonaResources {
+    vcpu: Option<f64>,
+    memory_mb: Option<u64>,
+    disk_mb: Option<u64>,
+}
+
+impl PartialDaytonaResources {
+    fn merge_from(&mut self, newer: Self) {
+        if newer.vcpu.is_some() {
+            self.vcpu = newer.vcpu;
+        }
+        if newer.memory_mb.is_some() {
+            self.memory_mb = newer.memory_mb;
+        }
+        if newer.disk_mb.is_some() {
+            self.disk_mb = newer.disk_mb;
+        }
+    }
+}
+
+fn parse_partial_daytona_resources(
     cpu: Option<f64>,
     memory_mb: Option<u64>,
     memory_gib: Option<f64>,
     disk_mb: Option<u64>,
     disk_gib: Option<f64>,
-    upstream_snapshot: Option<&str>,
-    fallback_snapshot: Option<&str>,
-) -> Option<ResourceSpec> {
+) -> PartialDaytonaResources {
     let parsed_cpu = cpu.filter(|&c| c.is_finite() && c > 0.0);
     let parsed_mem_mb = memory_mb.filter(|&m| m > 0).or_else(|| {
         memory_gib
@@ -833,25 +906,42 @@ fn resolve_observed_daytona_resources(
             .map(|g| (g * 1024.0).round() as u64)
             .filter(|&d| d > 0)
     });
-
-    if let (Some(vcpu), Some(mem_mb)) = (parsed_cpu, parsed_mem_mb) {
-        let disk_mb = parsed_disk_mb.or_else(|| {
-            upstream_snapshot
-                .and_then(known_windows_snapshot_resources)
-                .or_else(|| fallback_snapshot.and_then(known_windows_snapshot_resources))
-                .filter(|tier| (tier.vcpu - vcpu).abs() < f64::EPSILON && tier.memory_mb == mem_mb)
-                .and_then(|tier| tier.disk_mb)
-        });
-        return Some(ResourceSpec {
-            vcpu,
-            memory_mb: mem_mb,
-            disk_mb,
-        });
+    PartialDaytonaResources {
+        vcpu: parsed_cpu,
+        memory_mb: parsed_mem_mb,
+        disk_mb: parsed_disk_mb,
     }
+}
 
-    upstream_snapshot
-        .and_then(known_windows_snapshot_resources)
-        .or_else(|| fallback_snapshot.and_then(known_windows_snapshot_resources))
+#[allow(clippy::too_many_arguments)]
+fn resolve_observed_daytona_resources(
+    cpu: Option<f64>,
+    memory_mb: Option<u64>,
+    memory_gib: Option<f64>,
+    disk_mb: Option<u64>,
+    disk_gib: Option<f64>,
+    upstream_snapshot: Option<&str>,
+    fallback_snapshot: Option<&str>,
+    previous: Option<&ResourceSpec>,
+) -> Option<ResourceSpec> {
+    let partial = parse_partial_daytona_resources(cpu, memory_mb, memory_gib, disk_mb, disk_gib);
+    let base = previous.cloned().or_else(|| {
+        upstream_snapshot
+            .and_then(known_windows_snapshot_resources)
+            .or_else(|| fallback_snapshot.and_then(known_windows_snapshot_resources))
+    });
+    let vcpu = partial.vcpu.or_else(|| base.as_ref().map(|b| b.vcpu))?;
+    let memory_mb = partial
+        .memory_mb
+        .or_else(|| base.as_ref().map(|b| b.memory_mb))?;
+    let disk_mb = partial
+        .disk_mb
+        .or_else(|| base.as_ref().and_then(|b| b.disk_mb));
+    Some(ResourceSpec {
+        vcpu,
+        memory_mb,
+        disk_mb,
+    })
 }
 
 fn map_daytona_state(raw: Option<&str>) -> SandboxState {
@@ -873,6 +963,28 @@ fn is_daytona_terminal_error_state(raw: Option<&str>) -> bool {
     )
 }
 
+fn partial_observation_satisfies_spec(
+    requested: &ResourceSpec,
+    partial: &PartialDaytonaResources,
+) -> bool {
+    if let Some(obs_cpu) = partial.vcpu {
+        if !requested.vcpu.is_finite() || requested.vcpu > obs_cpu {
+            return false;
+        }
+    }
+    if let Some(obs_mem) = partial.memory_mb {
+        if requested.memory_mb > obs_mem {
+            return false;
+        }
+    }
+    if let (Some(req_disk), Some(obs_disk)) = (requested.disk_mb, partial.disk_mb) {
+        if req_disk > obs_disk {
+            return false;
+        }
+    }
+    true
+}
+
 fn spec_satisfied_by_observed(requested: &ResourceSpec, observed: &ResourceSpec) -> bool {
     if !requested.fits_within(observed) {
         return false;
@@ -886,7 +998,17 @@ fn spec_satisfied_by_observed(requested: &ResourceSpec, observed: &ResourceSpec)
 fn post_create_resources_satisfied(
     req: &CreateSandboxRequest,
     observed_resources: Option<&ResourceSpec>,
+    partial: &PartialDaytonaResources,
 ) -> bool {
+    if !partial_observation_satisfies_spec(&req.resources, partial)
+        || req
+            .capabilities
+            .min_resources
+            .as_ref()
+            .is_some_and(|min| !partial_observation_satisfies_spec(min, partial))
+    {
+        return false;
+    }
     match observed_resources {
         Some(obs) => {
             spec_satisfied_by_observed(&req.resources, obs)
@@ -899,8 +1021,10 @@ fn post_create_resources_satisfied(
         None => {
             let baseline_default = ResourceSpec::default();
             req.capabilities.min_resources.is_none()
-                && req.resources.fits_within(&baseline_default)
-                && req.resources.disk_mb.is_none()
+                && (req.resources.vcpu <= baseline_default.vcpu || partial.vcpu.is_some())
+                && (req.resources.memory_mb <= baseline_default.memory_mb
+                    || partial.memory_mb.is_some())
+                && (req.resources.disk_mb.is_none() || partial.disk_mb.is_some())
         }
     }
 }
@@ -1049,6 +1173,13 @@ impl SandboxProvider for DaytonaWindowsProvider {
             ));
         }
 
+        let mut observed_partial = parse_partial_daytona_resources(
+            created.cpu,
+            created.memory_mb,
+            created.memory,
+            created.disk_mb,
+            created.disk,
+        );
         observed_resources = resolve_observed_daytona_resources(
             created.cpu,
             created.memory_mb,
@@ -1057,29 +1188,37 @@ impl SandboxProvider for DaytonaWindowsProvider {
             created.disk,
             created.snapshot.as_deref(),
             Some(snapshot),
+            observed_resources.as_ref(),
         )
         .or(observed_resources);
         let mut metered_resources = observed_resources
             .clone()
             .unwrap_or_else(default_daytona_windows_resources);
 
-        if let Some(ref obs) = observed_resources {
-            if !post_create_resources_satisfied(req, Some(obs)) {
-                self.best_effort_cleanup_sandbox(&api_base, &api_key, &created.id)
-                    .await;
-                let err = HourglassError::provider(
-                    PROVIDER_ID,
-                    FailureCode::CapabilityUnsatisfied,
-                    DiagnosticStep::CapabilityGate,
-                );
-                return Err(self.attach_failure_receipt(
-                    err,
-                    Some(created.id),
-                    req.mode,
-                    operation,
-                    &metered_resources,
-                ));
-            }
+        if !partial_observation_satisfies_spec(&req.resources, &observed_partial)
+            || req
+                .capabilities
+                .min_resources
+                .as_ref()
+                .is_some_and(|min| !partial_observation_satisfies_spec(min, &observed_partial))
+            || observed_resources.as_ref().is_some_and(|obs| {
+                !post_create_resources_satisfied(req, Some(obs), &observed_partial)
+            })
+        {
+            self.best_effort_cleanup_sandbox(&api_base, &api_key, &created.id)
+                .await;
+            let err = HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::CapabilityUnsatisfied,
+                DiagnosticStep::CapabilityGate,
+            );
+            return Err(self.attach_failure_receipt(
+                err,
+                Some(created.id),
+                req.mode,
+                operation,
+                &metered_resources,
+            ));
         }
 
         let mut current_state = created.state;
@@ -1173,6 +1312,13 @@ impl SandboxProvider for DaytonaWindowsProvider {
                     }
                 };
 
+                observed_partial.merge_from(parse_partial_daytona_resources(
+                    info.cpu,
+                    info.memory_mb,
+                    info.memory,
+                    info.disk_mb,
+                    info.disk,
+                ));
                 if let Some(obs) = resolve_observed_daytona_resources(
                     info.cpu,
                     info.memory_mb,
@@ -1181,6 +1327,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
                     info.disk,
                     info.snapshot.as_deref(),
                     Some(snapshot),
+                    observed_resources.as_ref(),
                 ) {
                     metered_resources = obs.clone();
                     observed_resources = Some(obs);
@@ -1236,7 +1383,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
             }
         }
 
-        if !post_create_resources_satisfied(req, observed_resources.as_ref()) {
+        if !post_create_resources_satisfied(req, observed_resources.as_ref(), &observed_partial) {
             self.best_effort_cleanup_sandbox(&api_base, &api_key, &created.id)
                 .await;
             let err = HourglassError::provider(
@@ -1911,6 +2058,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
                 &prelim_metered,
             )
         })?;
+        let prev_observed = session.as_ref().and_then(|s| s.observed_resources.clone());
         let mut observed = resolve_observed_daytona_resources(
             parsed.cpu,
             parsed.memory_mb,
@@ -1919,8 +2067,9 @@ impl SandboxProvider for DaytonaWindowsProvider {
             parsed.disk,
             parsed.snapshot.as_deref(),
             None,
+            prev_observed.as_ref(),
         )
-        .or_else(|| session.as_ref().and_then(|s| s.observed_resources.clone()));
+        .or(prev_observed);
         let recovered_toolbox = parsed
             .toolbox_proxy_url
             .as_deref()
@@ -1971,13 +2120,13 @@ impl SandboxProvider for DaytonaWindowsProvider {
                         existing.paused_at = Some(now);
                         (closed_active, billed)
                     }
-                    (None, false) if state == SandboxState::Running => {
+                    (None, false) => {
                         existing.paused_at = None;
                         existing.active_since = Some(now);
                         existing.last_billed_at = Some(now);
                         (existing.accumulated_active_ms.max(1), 0)
                     }
-                    (None, _) => (existing.accumulated_active_ms.max(1), 0),
+                    (None, true) => (existing.accumulated_active_ms.max(1), 0),
                 }
             } else {
                 guard.insert(
@@ -2092,16 +2241,97 @@ impl SandboxProvider for DaytonaWindowsProvider {
                 &metered_spec,
             ));
         }
-        let _ = response.bytes().await;
+        let stop_bytes = response.bytes().await.unwrap_or_default();
+        let mut observed = observed;
+        let mut confirmed_inactive = None;
+        if !stop_bytes.is_empty() {
+            if let Ok(info) = serde_json::from_slice::<DaytonaGetResponse>(&stop_bytes) {
+                observed = resolve_observed_daytona_resources(
+                    info.cpu,
+                    info.memory_mb,
+                    info.memory,
+                    info.disk_mb,
+                    info.disk,
+                    info.snapshot.as_deref(),
+                    None,
+                    observed.as_ref(),
+                )
+                .or(observed);
+                if info.state.is_some() {
+                    let st = map_daytona_state(info.state.as_deref());
+                    if matches!(st, SandboxState::Stopped | SandboxState::Failed) {
+                        confirmed_inactive = Some(st);
+                    }
+                }
+            }
+        }
+
+        if confirmed_inactive.is_none() {
+            let get_url = format!("{api_base}/sandbox/{sandbox_id}");
+            let poll_cap = self.teardown_poll_attempts.clamp(1, 5);
+            for attempt in 0..poll_cap {
+                let Ok(check) = self.http.get(&get_url).bearer_auth(&api_key).send().await else {
+                    break;
+                };
+                if check.status() == reqwest::StatusCode::NOT_FOUND {
+                    let _ = check.bytes().await;
+                    confirmed_inactive = Some(SandboxState::Stopped);
+                    break;
+                }
+                if !check.status().is_success() {
+                    let _ = check.bytes().await;
+                    break;
+                }
+                let Ok(info) = check.json::<DaytonaGetResponse>().await else {
+                    break;
+                };
+                observed = resolve_observed_daytona_resources(
+                    info.cpu,
+                    info.memory_mb,
+                    info.memory,
+                    info.disk_mb,
+                    info.disk,
+                    info.snapshot.as_deref(),
+                    None,
+                    observed.as_ref(),
+                )
+                .or(observed);
+                if info.state.is_some() {
+                    let st = map_daytona_state(info.state.as_deref());
+                    if matches!(st, SandboxState::Stopped | SandboxState::Failed) {
+                        confirmed_inactive = Some(st);
+                        break;
+                    }
+                }
+                if attempt + 1 < poll_cap {
+                    tokio::time::sleep(self.teardown_poll_interval).await;
+                }
+            }
+        }
+
+        let metered_spec = observed
+            .clone()
+            .unwrap_or_else(default_daytona_windows_resources);
         let drain_ms = elapsed_ms(started).max(1);
-        let metered_ms = self.pause_session_on_drain(sandbox_id, drain_ms, observed.clone());
+        let (state, active_duration_ms, metered_ms) = match confirmed_inactive {
+            Some(inactive_state) => {
+                let (active_ms, billed_ms) =
+                    self.pause_session_on_drain(sandbox_id, drain_ms, observed.clone());
+                (inactive_state, active_ms, billed_ms)
+            }
+            None => {
+                let (active_ms, billed_ms) =
+                    self.record_draining_session_ms(sandbox_id, drain_ms, observed.clone());
+                (SandboxState::Draining, active_ms, billed_ms)
+            }
+        };
         let status_out = SandboxStatus {
             sandbox_id: sandbox_id.to_string(),
             provider_id: PROVIDER_ID.to_string(),
             mode: WorkloadMode::Worker,
-            state: SandboxState::Stopped,
+            state,
             exit_code: None,
-            active_duration_ms: None,
+            active_duration_ms,
             failure_code: None,
             resources: observed,
             peak_memory_mb: None,
@@ -2278,6 +2508,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
                 info.disk,
                 info.snapshot.as_deref(),
                 None,
+                Some(&resources_spec),
             ) {
                 resources_spec = obs;
             }
@@ -3798,5 +4029,297 @@ mod tests {
             ]
         );
         assert_eq!(provider.active_session_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn daytona_windows_preserves_partial_resource_observations_and_gates_undersized_fields() {
+        let server = MockServer::start().await;
+        let create_seq = Arc::new(AtomicUsize::new(0));
+        let deleted_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        struct PartialCreateResponder(Arc<AtomicUsize>);
+        impl Respond for PartialCreateResponder {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                let idx = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+                let id = format!("dtn_partial_{idx}");
+                let body = match idx {
+                    // 1. CPU-only partial observation (`cpu: 1.0` on `windows-medium`, omitting memory/disk):
+                    //    must preserve `1.0` vCPU instead of overwriting with `windows-medium`'s `2.0`.
+                    1 => json!({
+                        "id": id,
+                        "state": "started",
+                        "snapshot": "windows-medium",
+                        "cpu": 1.0
+                    }),
+                    // 2. Memory-only partial observation (`memoryMb: 2048` on `windows-medium`, omitting cpu/disk):
+                    //    must preserve `2048` MiB instead of overwriting with `windows-medium`'s `4096`.
+                    2 => json!({
+                        "id": id,
+                        "state": "started",
+                        "snapshot": "windows-medium",
+                        "memoryMb": 2_048
+                    }),
+                    // 3. Disk-only partial observation (`diskMb: 10240` on `windows-medium`, omitting cpu/memory):
+                    //    must preserve `10240` MiB instead of overwriting with `windows-medium`'s `61440`.
+                    3 => json!({
+                        "id": id,
+                        "state": "started",
+                        "snapshot": "windows-medium",
+                        "diskMb": 10_240
+                    }),
+                    // 4. Custom snapshot with undersized CPU-only observation (`cpu: 0.5`).
+                    4 => json!({
+                        "id": id,
+                        "state": "started",
+                        "snapshot": "org-custom-partial",
+                        "cpu": 0.5
+                    }),
+                    // 5. Known `windows-medium` with partial `cpu: 2.0` satisfying `1.0` vCPU / `4096` MiB request.
+                    _ => json!({
+                        "id": id,
+                        "state": "started",
+                        "snapshot": "windows-medium",
+                        "cpu": 1.5
+                    }),
+                };
+                ResponseTemplate::new(201).set_body_json(body)
+            }
+        }
+
+        struct PartialDeleteResponder(Arc<Mutex<Vec<String>>>);
+        impl Respond for PartialDeleteResponder {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let id = req.url.path().rsplit('/').next().unwrap().to_string();
+                self.0.lock().unwrap().push(id);
+                ResponseTemplate::new(200)
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path("/api/sandbox"))
+            .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+            .respond_with(PartialCreateResponder(Arc::clone(&create_seq)))
+            .mount(&server)
+            .await;
+
+        for idx in 1..=5 {
+            Mock::given(method("DELETE"))
+                .and(path(format!("/api/sandbox/dtn_partial_{idx}")))
+                .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+                .respond_with(PartialDeleteResponder(Arc::clone(&deleted_ids)))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path(format!("/api/sandbox/dtn_partial_{idx}")))
+                .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+                .respond_with(ResponseTemplate::new(404))
+                .mount(&server)
+                .await;
+        }
+
+        let provider = daytona_windows_for(&server.uri());
+
+        // 1. CPU-only (`cpu: 1.0` on `windows-medium`) rejected when caller requested `2.0` vCPU;
+        //    failure receipt records `1.0` vCPU, not `2.0`.
+        let mut cpu_req = CreateSandboxRequest::command("windows-medium");
+        cpu_req.resources = ResourceSpec::new(2.0, 2_048);
+        let err_cpu = provider.create(&cpu_req).await.unwrap_err();
+        assert_eq!(err_cpu.failure_code(), FailureCode::CapabilityUnsatisfied);
+        assert_eq!(err_cpu.diagnostic_step(), DiagnosticStep::CapabilityGate);
+        assert_eq!(err_cpu.receipt().unwrap().resources.vcpu, 1.0);
+
+        // 2. Memory-only (`memoryMb: 2048` on `windows-medium`) rejected when caller requested `4096` MiB;
+        //    failure receipt records `2048` MiB, not `4096`/`8192`.
+        let mut mem_req = CreateSandboxRequest::command("windows-medium");
+        mem_req.resources = ResourceSpec::new(1.0, 4_096);
+        let err_mem = provider.create(&mem_req).await.unwrap_err();
+        assert_eq!(err_mem.failure_code(), FailureCode::CapabilityUnsatisfied);
+        assert_eq!(err_mem.diagnostic_step(), DiagnosticStep::CapabilityGate);
+        assert_eq!(err_mem.receipt().unwrap().resources.memory_mb, 2_048);
+
+        // 3. Disk-only (`diskMb: 10240` on `windows-medium`) rejected when caller requested `20480` MiB disk.
+        let mut disk_req = CreateSandboxRequest::command("windows-medium");
+        disk_req.resources = ResourceSpec {
+            vcpu: 1.0,
+            memory_mb: 2_048,
+            disk_mb: Some(20_480),
+        };
+        let err_disk = provider.create(&disk_req).await.unwrap_err();
+        assert_eq!(err_disk.failure_code(), FailureCode::CapabilityUnsatisfied);
+        assert_eq!(err_disk.diagnostic_step(), DiagnosticStep::CapabilityGate);
+
+        // 4. Custom snapshot with undersized CPU-only (`cpu: 0.5`) rejected against default `1.0` vCPU request.
+        let err_custom_cpu = provider
+            .create(&CreateSandboxRequest::command("org-custom-partial"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err_custom_cpu.failure_code(),
+            FailureCode::CapabilityUnsatisfied
+        );
+        assert_eq!(
+            err_custom_cpu.diagnostic_step(),
+            DiagnosticStep::CapabilityGate
+        );
+
+        assert_eq!(
+            deleted_ids.lock().unwrap().as_slice(),
+            &[
+                "dtn_partial_1",
+                "dtn_partial_2",
+                "dtn_partial_3",
+                "dtn_partial_4"
+            ]
+        );
+
+        // 5. Valid partial merge (`cpu: 1.5` on `windows-medium` -> `1.5 vCPU / 8192 MiB / 61440 MiB`) succeeds.
+        let mut ok_req = CreateSandboxRequest::command("windows-medium");
+        ok_req.resources = ResourceSpec::new(1.0, 8_192);
+        let created = provider.create(&ok_req).await.expect("valid partial merge");
+        assert_eq!(created.receipt.resources.vcpu, 1.5);
+        assert_eq!(created.receipt.resources.memory_mb, 8_192);
+    }
+
+    #[tokio::test]
+    async fn daytona_windows_transitional_stop_returns_draining_and_meters_until_confirmed_stopped()
+    {
+        let server = MockServer::start().await;
+        let state = Arc::new(Mutex::new("started".to_string()));
+
+        Mock::given(method("POST"))
+            .and(path("/api/sandbox"))
+            .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "id": "dtn_win_draining_01",
+                "state": "started"
+            })))
+            .mount(&server)
+            .await;
+
+        struct TransitionalStop(Arc<Mutex<String>>);
+        impl Respond for TransitionalStop {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                // Stop is acknowledged (200 OK), while VM enters transitional "stopping" state.
+                *self.0.lock().unwrap() = "stopping".to_string();
+                ResponseTemplate::new(200)
+            }
+        }
+
+        struct TransitionalGet(Arc<Mutex<String>>);
+        impl Respond for TransitionalGet {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                let st = self.0.lock().unwrap().clone();
+                if st == "deleted_404" {
+                    ResponseTemplate::new(404)
+                } else {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "id": "dtn_win_draining_01",
+                        "state": st
+                    }))
+                }
+            }
+        }
+
+        struct TransitionalDelete(Arc<Mutex<String>>);
+        impl Respond for TransitionalDelete {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                *self.0.lock().unwrap() = "deleted_404".to_string();
+                ResponseTemplate::new(200)
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path("/api/sandbox/dtn_win_draining_01/stop"))
+            .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+            .respond_with(TransitionalStop(Arc::clone(&state)))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/api/sandbox/dtn_win_draining_01"))
+            .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+            .respond_with(TransitionalGet(Arc::clone(&state)))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("DELETE"))
+            .and(path("/api/sandbox/dtn_win_draining_01"))
+            .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+            .respond_with(TransitionalDelete(Arc::clone(&state)))
+            .mount(&server)
+            .await;
+
+        let provider = Arc::new(daytona_windows_for(&server.uri()));
+        let ledger = Arc::new(LocalLedgerSink::in_memory().expect("in-memory ledger"));
+        let router = SandboxRouter::builder()
+            .provider(provider as Arc<dyn SandboxProvider>)
+            .receipt_sink(Arc::clone(&ledger) as Arc<dyn ReceiptSink>)
+            .default_strategy(RoutingStrategySpec::Explicit {
+                provider: PROVIDER_ID.to_string(),
+            })
+            .build();
+
+        let spawned = router
+            .spawn_worker(
+                &CreateSandboxRequest::worker(
+                    "windows-small",
+                    vec![
+                        "powershell.exe".into(),
+                        "-NoProfile".into(),
+                        "-Command".into(),
+                        "Start-Sleep -Seconds 30".into(),
+                    ],
+                ),
+                None,
+            )
+            .await
+            .expect("spawn worker");
+        let sbx_id = spawned.data.sandbox_id;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // 1. Stop acknowledged while still "stopping" -> returns Draining and keeps metering active.
+        let drained = router.drain(&sbx_id).await.expect("drain transitional");
+        assert_eq!(drained.data.state, SandboxState::Draining);
+        let drain_active = drained.data.active_duration_ms.expect("draining active_ms");
+        assert!(drained.receipt.resources.vcpu_seconds > 0.0);
+
+        // 2. Subsequent poll while still "stopping" continues metering transitional uptime.
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        let poll_stopping = router.status(&sbx_id).await.expect("status while stopping");
+        assert_eq!(poll_stopping.data.state, SandboxState::Draining);
+        let stopping_active = poll_stopping
+            .data
+            .active_duration_ms
+            .expect("stopping active_ms");
+        assert!(stopping_active > drain_active);
+        assert!(poll_stopping.receipt.resources.vcpu_seconds > 0.0);
+        assert!(poll_stopping.receipt.cost.catalog_estimated_cost_usd > 0.0);
+
+        // 3. VM finishes stopping -> poll bills final transitional tail and freezes uptime.
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        *state.lock().unwrap() = "stopped".to_string();
+        let poll_stopped_1 = router
+            .status(&sbx_id)
+            .await
+            .expect("first confirmed stopped status");
+        assert_eq!(poll_stopped_1.data.state, SandboxState::Stopped);
+        let frozen_active = poll_stopped_1
+            .data
+            .active_duration_ms
+            .expect("frozen active_ms");
+        assert!(frozen_active > stopping_active);
+        assert!(poll_stopped_1.receipt.resources.vcpu_seconds > 0.0);
+
+        // 4. Subsequent stopped poll + destroy bill 0.0 delta.
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        let poll_stopped_2 = router.status(&sbx_id).await.expect("second stopped status");
+        assert_eq!(poll_stopped_2.data.state, SandboxState::Stopped);
+        assert_eq!(poll_stopped_2.data.active_duration_ms, Some(frozen_active));
+        assert_eq!(poll_stopped_2.receipt.resources.vcpu_seconds, 0.0);
+        assert_eq!(poll_stopped_2.receipt.cost.catalog_estimated_cost_usd, 0.0);
+
+        let destroyed = router.destroy(&sbx_id).await.expect("destroy stopped");
+        assert_eq!(destroyed.receipt.resources.vcpu_seconds, 0.0);
+        assert_eq!(destroyed.receipt.cost.catalog_estimated_cost_usd, 0.0);
     }
 }

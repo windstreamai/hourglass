@@ -611,27 +611,29 @@ impl NamespaceWindowsProvider {
         sandbox_id: &str,
         drain_ms: u64,
         resources: ResourceSpec,
-    ) -> u64 {
+    ) -> (Option<u64>, u64) {
         let now = Instant::now();
         let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = guard.get_mut(sandbox_id) {
+            existing.resources = resources;
             if let Some(since) = existing.active_since.take() {
                 existing.accumulated_active_ms = existing
                     .accumulated_active_ms
                     .saturating_add(duration_ms_between(since, now))
                     .max(1);
                 existing.paused_at = Some(now);
-                existing
+                let billed = existing
                     .last_billed_at
                     .take()
                     .map(|t| duration_ms_between(t, now))
-                    .unwrap_or(drain_ms)
+                    .unwrap_or(drain_ms);
+                (Some(existing.accumulated_active_ms), billed)
             } else {
                 existing.last_billed_at = None;
                 if existing.paused_at.is_none() {
                     existing.paused_at = Some(now);
                 }
-                0
+                (Some(existing.accumulated_active_ms.max(1)), 0)
             }
         } else {
             guard.insert(
@@ -647,7 +649,54 @@ impl NamespaceWindowsProvider {
                     paused_at: Some(now),
                 },
             );
-            drain_ms
+            (Some(drain_ms.max(1)), drain_ms)
+        }
+    }
+
+    fn record_draining_session_ms(
+        &self,
+        sandbox_id: &str,
+        drain_ms: u64,
+        resources: ResourceSpec,
+    ) -> (Option<u64>, u64) {
+        let now = Instant::now();
+        let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.get_mut(sandbox_id) {
+            existing.resources = resources;
+            if let Some(since) = existing.active_since {
+                let active = existing
+                    .accumulated_active_ms
+                    .saturating_add(duration_ms_between(since, now))
+                    .max(1);
+                let billed = existing
+                    .last_billed_at
+                    .map(|t| duration_ms_between(t, now))
+                    .unwrap_or(drain_ms);
+                if existing.last_billed_at.is_none_or(|t| now > t) {
+                    existing.last_billed_at = Some(now);
+                }
+                (Some(active), billed)
+            } else {
+                existing.paused_at = None;
+                existing.active_since = Some(now);
+                existing.last_billed_at = Some(now);
+                (Some(existing.accumulated_active_ms.max(1)), 0)
+            }
+        } else {
+            guard.insert(
+                sandbox_id.to_string(),
+                NamespaceWindowsSession {
+                    mode: WorkloadMode::Worker,
+                    command_endpoint: None,
+                    resources,
+                    guest_env: BTreeMap::new(),
+                    accumulated_active_ms: 0,
+                    active_since: Some(now),
+                    last_billed_at: Some(now),
+                    paused_at: None,
+                },
+            );
+            (Some(drain_ms.max(1)), drain_ms)
         }
     }
 
@@ -989,7 +1038,9 @@ fn map_namespace_state(raw: Option<&str>) -> SandboxState {
     match raw.map(|s| s.trim().to_ascii_uppercase()).as_deref() {
         Some("READY") | Some("RUNNING") | None => SandboxState::Running,
         Some("ACCEPTED") | Some("CREATE_PENDING") | Some("STARTING") => SandboxState::Pending,
-        Some("SUSPENDING") | Some("DESTROYING") => SandboxState::Draining,
+        Some("SUSPENDING") | Some("STOPPING") | Some("DRAINING") | Some("DESTROYING") => {
+            SandboxState::Draining
+        }
         Some("SUSPENDED") | Some("DESTROYED") | Some("STOPPED") | Some("TERMINATED") => {
             SandboxState::Stopped
         }
@@ -1926,13 +1977,13 @@ impl SandboxProvider for NamespaceWindowsProvider {
                         existing.paused_at = Some(now);
                         (closed_active, billed)
                     }
-                    (None, false) if state == SandboxState::Running => {
+                    (None, false) => {
                         existing.paused_at = None;
                         existing.active_since = Some(now);
                         existing.last_billed_at = Some(now);
                         (existing.accumulated_active_ms.max(1), 0)
                     }
-                    (None, _) => (existing.accumulated_active_ms.max(1), 0),
+                    (None, true) => (existing.accumulated_active_ms.max(1), 0),
                 }
             } else {
                 guard.insert(
@@ -2045,16 +2096,89 @@ impl SandboxProvider for NamespaceWindowsProvider {
                 &resources_spec,
             ));
         }
-        let _ = response.bytes().await;
+        let suspend_bytes = response.bytes().await.unwrap_or_default();
+        let mut resources_spec = resources_spec;
+        let mut confirmed_inactive = None;
+        if !suspend_bytes.is_empty() {
+            if let Ok(env) = serde_json::from_slice::<NamespaceInstanceEnvelope>(&suspend_bytes) {
+                resources_spec = extract_resources_from_envelope(&env, &resources_spec);
+                let lc = env.metadata.as_ref().and_then(|m| m.lifecycle.as_deref());
+                if lc.is_some() {
+                    let st = map_namespace_state(lc);
+                    if matches!(st, SandboxState::Stopped | SandboxState::Failed) {
+                        confirmed_inactive = Some(st);
+                    }
+                }
+            }
+        }
+
+        if confirmed_inactive.is_none() {
+            let desc_url = format!("{base_url}{DESCRIBE_INSTANCE_PATH}");
+            let poll_cap = self.teardown_max_polls.clamp(1, 5);
+            for attempt in 0..poll_cap {
+                let Ok(desc_resp) = self
+                    .http
+                    .post(&desc_url)
+                    .bearer_auth(&token)
+                    .header("Connect-Protocol-Version", "1")
+                    .json(&NamespaceInstanceIdRequest {
+                        instance_id: sandbox_id,
+                    })
+                    .send()
+                    .await
+                else {
+                    break;
+                };
+                if desc_resp.status() == reqwest::StatusCode::NOT_FOUND {
+                    let _ = desc_resp.bytes().await;
+                    confirmed_inactive = Some(SandboxState::Stopped);
+                    break;
+                }
+                if !desc_resp.status().is_success() {
+                    let body = desc_resp.bytes().await.unwrap_or_default();
+                    if is_connect_not_found_body(&body) {
+                        confirmed_inactive = Some(SandboxState::Stopped);
+                    }
+                    break;
+                }
+                let Ok(env) = desc_resp.json::<NamespaceInstanceEnvelope>().await else {
+                    break;
+                };
+                resources_spec = extract_resources_from_envelope(&env, &resources_spec);
+                let lc = env.metadata.as_ref().and_then(|m| m.lifecycle.as_deref());
+                if lc.is_some() {
+                    let st = map_namespace_state(lc);
+                    if matches!(st, SandboxState::Stopped | SandboxState::Failed) {
+                        confirmed_inactive = Some(st);
+                        break;
+                    }
+                }
+                if attempt + 1 < poll_cap {
+                    tokio::time::sleep(self.teardown_poll_interval).await;
+                }
+            }
+        }
+
         let drain_ms = elapsed_ms(started).max(1);
-        let metered_ms = self.pause_session_on_drain(sandbox_id, drain_ms, resources_spec.clone());
+        let (state, active_duration_ms, metered_ms) = match confirmed_inactive {
+            Some(inactive_state) => {
+                let (active_ms, billed_ms) =
+                    self.pause_session_on_drain(sandbox_id, drain_ms, resources_spec.clone());
+                (inactive_state, active_ms, billed_ms)
+            }
+            None => {
+                let (active_ms, billed_ms) =
+                    self.record_draining_session_ms(sandbox_id, drain_ms, resources_spec.clone());
+                (SandboxState::Draining, active_ms, billed_ms)
+            }
+        };
         let status_out = SandboxStatus {
             sandbox_id: sandbox_id.to_string(),
             provider_id: PROVIDER_ID.to_string(),
             mode: WorkloadMode::Worker,
-            state: SandboxState::Stopped,
+            state,
             exit_code: None,
-            active_duration_ms: None,
+            active_duration_ms,
             failure_code: None,
             resources: Some(resources_spec.clone()),
             peak_memory_mb: None,
@@ -3787,5 +3911,158 @@ mod tests {
             })
         );
         assert_eq!(st.receipt.resources.memory_mb, 1_024);
+    }
+
+    #[tokio::test]
+    async fn namespace_windows_transitional_suspend_returns_draining_and_meters_until_suspended() {
+        let server = MockServer::start().await;
+        let state = Arc::new(Mutex::new("READY".to_string()));
+
+        Mock::given(method("POST"))
+            .and(path(CREATE_INSTANCE_PATH))
+            .and(bearer_token(TEST_NS_WIN_TOKEN))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "metadata": {
+                    "instanceId": "nsc_win_draining_01",
+                    "status": "READY"
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        struct TransitionalSuspend(Arc<Mutex<String>>);
+        impl Respond for TransitionalSuspend {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                *self.0.lock().unwrap() = "SUSPENDING".to_string();
+                ResponseTemplate::new(200).set_body_json(json!({}))
+            }
+        }
+
+        struct TransitionalDescribe(Arc<Mutex<String>>);
+        impl Respond for TransitionalDescribe {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                let st = self.0.lock().unwrap().clone();
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "metadata": {
+                        "instanceId": "nsc_win_draining_01",
+                        "status": st
+                    }
+                }))
+            }
+        }
+
+        struct TransitionalDestroy(Arc<Mutex<String>>);
+        impl Respond for TransitionalDestroy {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                *self.0.lock().unwrap() = "DESTROYED".to_string();
+                ResponseTemplate::new(200).set_body_json(json!({}))
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path(SUSPEND_INSTANCE_PATH))
+            .and(bearer_token(TEST_NS_WIN_TOKEN))
+            .respond_with(TransitionalSuspend(Arc::clone(&state)))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path(DESCRIBE_INSTANCE_PATH))
+            .and(bearer_token(TEST_NS_WIN_TOKEN))
+            .respond_with(TransitionalDescribe(Arc::clone(&state)))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path(DESTROY_INSTANCE_PATH))
+            .and(bearer_token(TEST_NS_WIN_TOKEN))
+            .respond_with(TransitionalDestroy(Arc::clone(&state)))
+            .mount(&server)
+            .await;
+
+        let provider = Arc::new(build_test_provider(server.uri()));
+        let ledger = Arc::new(LocalLedgerSink::in_memory().expect("in-memory ledger"));
+        let router = SandboxRouter::builder()
+            .provider(provider as Arc<dyn SandboxProvider>)
+            .receipt_sink(Arc::clone(&ledger) as Arc<dyn ReceiptSink>)
+            .default_strategy(RoutingStrategySpec::Explicit {
+                provider: PROVIDER_ID.to_string(),
+            })
+            .build();
+
+        let spawned = router
+            .spawn_worker(
+                &CreateSandboxRequest::worker(
+                    "windows-server-2022",
+                    vec![
+                        "powershell.exe".into(),
+                        "-NoProfile".into(),
+                        "-Command".into(),
+                        "Start-Sleep -Seconds 30".into(),
+                    ],
+                ),
+                None,
+            )
+            .await
+            .expect("spawn worker");
+        let sbx_id = spawned.data.sandbox_id;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // 1. Suspend acknowledged while still "SUSPENDING" -> returns Draining and keeps metering.
+        let drained = router.drain(&sbx_id).await.expect("drain transitional");
+        assert_eq!(drained.data.state, SandboxState::Draining);
+        let drain_active = drained.data.active_duration_ms.expect("draining active_ms");
+        assert!(drained.receipt.resources.vcpu_seconds > 0.0);
+
+        // 2. Poll while still "SUSPENDING" bills transitional uptime.
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        let poll_suspending = router
+            .status(&sbx_id)
+            .await
+            .expect("status while suspending");
+        assert_eq!(poll_suspending.data.state, SandboxState::Draining);
+        let suspending_active = poll_suspending
+            .data
+            .active_duration_ms
+            .expect("suspending active_ms");
+        assert!(suspending_active > drain_active);
+        assert!(poll_suspending.receipt.resources.vcpu_seconds > 0.0);
+        assert!(poll_suspending.receipt.cost.catalog_estimated_cost_usd > 0.0);
+
+        // 3. Transition to "SUSPENDED" -> bills final transitional tail and freezes uptime.
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        *state.lock().unwrap() = "SUSPENDED".to_string();
+        let poll_suspended_1 = router
+            .status(&sbx_id)
+            .await
+            .expect("first confirmed suspended status");
+        assert_eq!(poll_suspended_1.data.state, SandboxState::Stopped);
+        let frozen_active = poll_suspended_1
+            .data
+            .active_duration_ms
+            .expect("frozen active_ms");
+        assert!(frozen_active > suspending_active);
+        assert!(poll_suspended_1.receipt.resources.vcpu_seconds > 0.0);
+
+        // 4. Subsequent suspended poll + destroy bill 0.0 delta.
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        let poll_suspended_2 = router
+            .status(&sbx_id)
+            .await
+            .expect("second suspended status");
+        assert_eq!(poll_suspended_2.data.state, SandboxState::Stopped);
+        assert_eq!(
+            poll_suspended_2.data.active_duration_ms,
+            Some(frozen_active)
+        );
+        assert_eq!(poll_suspended_2.receipt.resources.vcpu_seconds, 0.0);
+        assert_eq!(
+            poll_suspended_2.receipt.cost.catalog_estimated_cost_usd,
+            0.0
+        );
+
+        let destroyed = router.destroy(&sbx_id).await.expect("destroy suspended");
+        assert_eq!(destroyed.receipt.resources.vcpu_seconds, 0.0);
+        assert_eq!(destroyed.receipt.cost.catalog_estimated_cost_usd, 0.0);
     }
 }
