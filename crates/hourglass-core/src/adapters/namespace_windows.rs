@@ -21,12 +21,14 @@ use async_trait::async_trait;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::adapters::common::{
     build_powershell_encoded_argv, build_provider_receipt, elapsed_ms, is_valid_sandbox_id,
     map_reqwest_transport_error, map_upstream_http_status, normalize_windows_workspace_path,
-    populate_windows_exec_env, require_valid_sandbox_id, validate_exec_argv,
-    PS_EXEC_BOOTSTRAP_SCRIPT, PS_READ_FILE_SCRIPT, PS_WRITE_FILE_SCRIPT,
+    populate_windows_exec_env, require_valid_sandbox_id, validate_exec_argv, WindowsStdinSource,
+    PS_DELETE_FILE_SCRIPT, PS_EXEC_BOOTSTRAP_SCRIPT, PS_READ_FILE_SCRIPT, PS_WRITE_FILE_SCRIPT,
+    WINDOWS_MAX_INLINE_PAYLOAD_BYTES, WINDOWS_WORKSPACE_ROOT,
 };
 use crate::config::{NamespaceWindowsProviderConfig, PricingCatalog};
 use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError};
@@ -301,6 +303,88 @@ impl NamespaceWindowsProvider {
             )
         })?;
         Ok((parsed, elapsed_ms(started).max(1)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn write_guest_bytes_chunked(
+        &self,
+        sandbox_id: &str,
+        command_endpoint: Option<&str>,
+        guest_path: &str,
+        contents: &[u8],
+        timeout_ms: Option<u64>,
+        step: DiagnosticStep,
+        operation: SandboxOperation,
+        resources_spec: &ResourceSpec,
+    ) -> Result<u64, HourglassError> {
+        let argv = build_powershell_encoded_argv(PS_WRITE_FILE_SCRIPT);
+        let chunks: Vec<&[u8]> = if contents.is_empty() {
+            vec![&[]]
+        } else {
+            contents.chunks(WINDOWS_MAX_INLINE_PAYLOAD_BYTES).collect()
+        };
+        let mut total_io_ms = 0u64;
+        for (idx, chunk) in chunks.into_iter().enumerate() {
+            let mode = if idx == 0 { "truncate" } else { "append" };
+            let mut io_env = BTreeMap::new();
+            io_env.insert("HG_IO_PATH".to_string(), guest_path.to_string());
+            io_env.insert("HG_IO_MODE".to_string(), mode.to_string());
+            io_env.insert("HG_IO_B64".to_string(), BASE64_STANDARD.encode(chunk));
+
+            let (parsed, chunk_ms) = self
+                .run_command_rpc(
+                    sandbox_id,
+                    command_endpoint,
+                    &argv,
+                    &io_env,
+                    timeout_ms,
+                    step,
+                    operation,
+                    resources_spec,
+                )
+                .await?;
+            total_io_ms = total_io_ms.saturating_add(chunk_ms);
+            let write_exit = parsed
+                .exit_status
+                .map(|es| es.code)
+                .or(parsed.exit_code)
+                .unwrap_or(0);
+            if write_exit != 0 {
+                let err = HourglassError::provider(PROVIDER_ID, FailureCode::FileIoError, step);
+                return Err(self.attach_failure_receipt(
+                    err,
+                    Some(sandbox_id.to_string()),
+                    WorkloadMode::Command,
+                    operation,
+                    resources_spec,
+                ));
+            }
+        }
+        Ok(total_io_ms.max(1))
+    }
+
+    async fn best_effort_delete_guest_file(
+        &self,
+        sandbox_id: &str,
+        command_endpoint: Option<&str>,
+        guest_path: &str,
+        resources_spec: &ResourceSpec,
+    ) {
+        let mut io_env = BTreeMap::new();
+        io_env.insert("HG_IO_PATH".to_string(), guest_path.to_string());
+        let argv = build_powershell_encoded_argv(PS_DELETE_FILE_SCRIPT);
+        let _ = self
+            .run_command_rpc(
+                sandbox_id,
+                command_endpoint,
+                &argv,
+                &io_env,
+                Some(5_000),
+                DiagnosticStep::Exec,
+                SandboxOperation::Exec,
+                resources_spec,
+            )
+            .await;
     }
 
     async fn ensure_session(
@@ -1093,17 +1177,62 @@ impl SandboxProvider for NamespaceWindowsProvider {
             &session.resources,
         )?;
 
+        let mut staged_stdin_path: Option<String> = None;
+        let mut staging_ms = 0u64;
+        if let Some(bytes) = req.stdin.as_deref() {
+            if bytes.len() > WINDOWS_MAX_INLINE_PAYLOAD_BYTES {
+                let temp_path = format!(
+                    r"{WINDOWS_WORKSPACE_ROOT}\.hourglass_stdin_{}.tmp",
+                    Uuid::new_v4()
+                );
+                match self
+                    .write_guest_bytes_chunked(
+                        sandbox_id,
+                        session.command_endpoint.as_deref(),
+                        &temp_path,
+                        bytes,
+                        req.timeout_ms.or(Some(30_000)),
+                        DiagnosticStep::Exec,
+                        SandboxOperation::Exec,
+                        &session.resources,
+                    )
+                    .await
+                {
+                    Ok(ms) => {
+                        staging_ms = ms;
+                        staged_stdin_path = Some(temp_path);
+                    }
+                    Err(err) => {
+                        self.best_effort_delete_guest_file(
+                            sandbox_id,
+                            session.command_endpoint.as_deref(),
+                            &temp_path,
+                            &session.resources,
+                        )
+                        .await;
+                        return Err(err);
+                    }
+                }
+            }
+        }
+
+        let stdin_source = match (staged_stdin_path.as_deref(), req.stdin.as_deref()) {
+            (Some(guest_path), _) => WindowsStdinSource::GuestFile(guest_path),
+            (None, Some(bytes)) => WindowsStdinSource::Inline(bytes),
+            (None, None) => WindowsStdinSource::None,
+        };
+
         let mut merged_env = session.guest_env.clone();
         let _mapped_cwd = populate_windows_exec_env(
             &mut merged_env,
             req.env.expose_for_guest_injection(),
             &req.argv,
             req.cwd.as_deref(),
-            req.stdin.as_deref(),
+            stdin_source,
         );
         let argv = build_powershell_encoded_argv(PS_EXEC_BOOTSTRAP_SCRIPT);
 
-        let (parsed, exec_ms) = self
+        let (parsed, rpc_exec_ms) = match self
             .run_command_rpc(
                 sandbox_id,
                 session.command_endpoint.as_deref(),
@@ -1114,7 +1243,23 @@ impl SandboxProvider for NamespaceWindowsProvider {
                 SandboxOperation::Exec,
                 &session.resources,
             )
-            .await?;
+            .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                if let Some(ref temp_path) = staged_stdin_path {
+                    self.best_effort_delete_guest_file(
+                        sandbox_id,
+                        session.command_endpoint.as_deref(),
+                        temp_path,
+                        &session.resources,
+                    )
+                    .await;
+                }
+                return Err(err);
+            }
+        };
+        let exec_ms = staging_ms.saturating_add(rpc_exec_ms).max(1);
 
         let metered_ms = if had_session {
             self.take_incremental_uptime_ms(sandbox_id)
@@ -1212,45 +1357,18 @@ impl SandboxProvider for NamespaceWindowsProvider {
             &session.resources,
         )?;
 
-        let mut io_env = BTreeMap::new();
-        io_env.insert("HG_IO_PATH".to_string(), guest_path);
-        io_env.insert(
-            "HG_IO_B64".to_string(),
-            BASE64_STANDARD.encode(&req.contents),
-        );
-        let argv = build_powershell_encoded_argv(PS_WRITE_FILE_SCRIPT);
-
-        let (parsed, file_io_ms) = self
-            .run_command_rpc(
+        let file_io_ms = self
+            .write_guest_bytes_chunked(
                 sandbox_id,
                 session.command_endpoint.as_deref(),
-                &argv,
-                &io_env,
+                &guest_path,
+                &req.contents,
                 Some(30_000),
                 DiagnosticStep::FileIo,
                 SandboxOperation::WriteFile,
                 &session.resources,
             )
             .await?;
-        let write_exit = parsed
-            .exit_status
-            .map(|es| es.code)
-            .or(parsed.exit_code)
-            .unwrap_or(0);
-        if write_exit != 0 {
-            let err = HourglassError::provider(
-                PROVIDER_ID,
-                FailureCode::FileIoError,
-                DiagnosticStep::FileIo,
-            );
-            return Err(self.attach_failure_receipt(
-                err,
-                Some(sandbox_id.to_string()),
-                WorkloadMode::Command,
-                SandboxOperation::WriteFile,
-                &session.resources,
-            ));
-        }
 
         let metered_ms = if had_session {
             self.take_incremental_uptime_ms(sandbox_id)
@@ -2500,5 +2618,253 @@ mod tests {
             "total_vcpu_seconds ({:.4}s) must match ~1x wall-clock ({wall_secs:.4}s) without cumulative status overbilling",
             summary.total_vcpu_seconds
         );
+    }
+
+    #[tokio::test]
+    async fn namespace_windows_64kib_chunked_write_read_and_staged_stdin_bound_env_vars_under_win32_limit(
+    ) {
+        const WIN32_MAX_ENV_UTF16_UNITS: usize = 32_767;
+        const PAYLOAD_LEN: usize = 64 * 1024;
+
+        let server = MockServer::start().await;
+        let fs_store: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::new()));
+        let write_events: Arc<Mutex<Vec<(String, String, usize)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let delete_events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let fail_next_exec = Arc::new(Mutex::new(false));
+
+        Mock::given(method("POST"))
+            .and(path(CREATE_INSTANCE_PATH))
+            .and(bearer_token(TEST_NS_WIN_TOKEN))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "metadata": { "instanceId": "nsc_win_64k_01", "status": "READY" }
+            })))
+            .mount(&server)
+            .await;
+
+        struct BoundedEnvRpcResponder {
+            fs_store: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+            write_events: Arc<Mutex<Vec<(String, String, usize)>>>,
+            delete_events: Arc<Mutex<Vec<String>>>,
+            fail_next_exec: Arc<Mutex<bool>>,
+        }
+
+        impl Respond for BoundedEnvRpcResponder {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let cmd_arr = v["command"]["command"].as_array().expect("command argv");
+                let decoded_ps = decode_powershell_utf16le_b64(cmd_arr[4].as_str().unwrap())
+                    .expect("valid UTF-16LE PowerShell script");
+                let env_obj = v["command"]["env"].as_object().expect("command env map");
+
+                assert!(
+                    env_obj.values().all(|val| {
+                        val.as_str()
+                            .expect("string env val")
+                            .encode_utf16()
+                            .count()
+                            < WIN32_MAX_ENV_UTF16_UNITS
+                    }),
+                    "every outbound RunCommandSync env var must stay strictly < 32,767 UTF-16 code units"
+                );
+
+                if decoded_ps == PS_WRITE_FILE_SCRIPT {
+                    let guest_path = env_obj["HG_IO_PATH"].as_str().unwrap().to_string();
+                    let mode = env_obj
+                        .get("HG_IO_MODE")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("truncate")
+                        .to_string();
+                    let raw_chunk = BASE64_STANDARD
+                        .decode(env_obj["HG_IO_B64"].as_str().unwrap().as_bytes())
+                        .unwrap();
+                    self.write_events.lock().unwrap().push((
+                        guest_path.clone(),
+                        mode.clone(),
+                        raw_chunk.len(),
+                    ));
+                    let mut store = self.fs_store.lock().unwrap();
+                    match mode.as_str() {
+                        "truncate" => {
+                            store.insert(guest_path, raw_chunk);
+                        }
+                        "append" => {
+                            store
+                                .entry(guest_path)
+                                .or_default()
+                                .extend_from_slice(&raw_chunk);
+                        }
+                        other => panic!("unexpected HG_IO_MODE: {other}"),
+                    }
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "exitStatus": { "code": 0 },
+                        "stdout": ""
+                    }))
+                } else if decoded_ps == PS_READ_FILE_SCRIPT {
+                    let guest_path = env_obj["HG_IO_PATH"].as_str().unwrap();
+                    let store = self.fs_store.lock().unwrap();
+                    let bytes = store.get(guest_path).expect("stored guest file");
+                    let inner_b64 = BASE64_STANDARD.encode(bytes);
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "exitStatus": { "code": 0 },
+                        "stdout": BASE64_STANDARD.encode(inner_b64.as_bytes())
+                    }))
+                } else if decoded_ps == PS_DELETE_FILE_SCRIPT {
+                    let guest_path = env_obj["HG_IO_PATH"].as_str().unwrap().to_string();
+                    self.fs_store.lock().unwrap().remove(&guest_path);
+                    self.delete_events.lock().unwrap().push(guest_path);
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "exitStatus": { "code": 0 },
+                        "stdout": ""
+                    }))
+                } else {
+                    assert_eq!(decoded_ps, PS_EXEC_BOOTSTRAP_SCRIPT);
+                    assert!(
+                        !env_obj.contains_key("HG_EXEC_STDIN_B64"),
+                        "64 KiB stdin must not inline HG_EXEC_STDIN_B64"
+                    );
+                    let stdin_path = env_obj["HG_EXEC_STDIN_PATH"]
+                        .as_str()
+                        .expect("HG_EXEC_STDIN_PATH set")
+                        .to_string();
+                    assert!(stdin_path.starts_with(r"C:\workspace\.hourglass_stdin_"));
+                    assert!(stdin_path.ends_with(".tmp"));
+
+                    let mut fail_guard = self.fail_next_exec.lock().unwrap();
+                    if *fail_guard {
+                        *fail_guard = false;
+                        return ResponseTemplate::new(502)
+                            .set_body_string("upstream gateway error");
+                    }
+                    drop(fail_guard);
+
+                    let staged = self
+                        .fs_store
+                        .lock()
+                        .unwrap()
+                        .remove(&stdin_path)
+                        .expect("staged 64 KiB stdin file must exist");
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "exitStatus": { "code": 0 },
+                        "stdout": BASE64_STANDARD.encode(&staged)
+                    }))
+                }
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path(RUN_COMMAND_PATH))
+            .and(bearer_token(TEST_NS_WIN_TOKEN))
+            .respond_with(BoundedEnvRpcResponder {
+                fs_store: Arc::clone(&fs_store),
+                write_events: Arc::clone(&write_events),
+                delete_events: Arc::clone(&delete_events),
+                fail_next_exec: Arc::clone(&fail_next_exec),
+            })
+            .mount(&server)
+            .await;
+
+        let provider = build_test_provider(server.uri());
+        let created = provider
+            .create(&CreateSandboxRequest::command("windows-server-2022"))
+            .await
+            .expect("create");
+        let sbx_id = &created.data.sandbox_id;
+
+        let payload_64k: Vec<u8> = (0..PAYLOAD_LEN)
+            .map(|i| ((i.wrapping_mul(37).wrapping_add(i >> 8)) & 0xFF) as u8)
+            .collect();
+        assert_eq!(payload_64k.len(), 65_536);
+        assert!(payload_64k.contains(&0x00));
+        assert!(payload_64k.contains(&0xFF));
+
+        // 1. 64 KiB write_file + read_file roundtrip across 4x 16 KiB chunks (truncate + 3 append).
+        let write_env = provider
+            .write_file(
+                sbx_id,
+                &FileWriteRequest {
+                    path: "/workspace/sub/large_64k.bin".to_string(),
+                    contents: payload_64k.clone(),
+                },
+            )
+            .await
+            .expect("64 KiB chunked write_file");
+        assert!(write_env.receipt.timings.file_io_ms.unwrap_or(0) >= 4);
+
+        let recorded_writes = write_events.lock().unwrap().clone();
+        assert_eq!(
+            recorded_writes,
+            vec![
+                (
+                    r"C:\workspace\sub\large_64k.bin".to_string(),
+                    "truncate".to_string(),
+                    16_384
+                ),
+                (
+                    r"C:\workspace\sub\large_64k.bin".to_string(),
+                    "append".to_string(),
+                    16_384
+                ),
+                (
+                    r"C:\workspace\sub\large_64k.bin".to_string(),
+                    "append".to_string(),
+                    16_384
+                ),
+                (
+                    r"C:\workspace\sub\large_64k.bin".to_string(),
+                    "append".to_string(),
+                    16_384
+                ),
+            ]
+        );
+
+        let read_back = provider
+            .read_file(sbx_id, "/workspace/sub/large_64k.bin")
+            .await
+            .expect("64 KiB read_file");
+        assert_eq!(read_back.data.path, "/workspace/sub/large_64k.bin");
+        assert_eq!(read_back.data.contents, payload_64k);
+
+        // 2. 64 KiB exec stdin stages 4x 16 KiB chunks to C:\workspace\.hourglass_stdin_<uuid>.tmp
+        //    and passes HG_EXEC_STDIN_PATH without HG_EXEC_STDIN_B64.
+        write_events.lock().unwrap().clear();
+        let mut exec_req = ExecRequest::new(["powershell.exe", "-Command", "cat-stdin"]);
+        exec_req.stdin = Some(payload_64k.clone());
+        let exec_out = provider
+            .exec(sbx_id, &exec_req)
+            .await
+            .expect("64 KiB staged stdin exec");
+        assert_eq!(exec_out.data.exit_code, 0);
+        assert_eq!(exec_out.data.stdout, payload_64k);
+
+        let stdin_writes = write_events.lock().unwrap().clone();
+        assert_eq!(stdin_writes.len(), 4);
+        let staged_path = stdin_writes[0].0.clone();
+        assert!(staged_path.starts_with(r"C:\workspace\.hourglass_stdin_"));
+        assert!(staged_path.ends_with(".tmp"));
+        assert_eq!(
+            stdin_writes
+                .iter()
+                .map(|(p, m, sz)| {
+                    assert_eq!(p, &staged_path);
+                    (m.as_str(), *sz)
+                })
+                .collect::<Vec<_>>(),
+            vec![
+                ("truncate", 16_384),
+                ("append", 16_384),
+                ("append", 16_384),
+                ("append", 16_384),
+            ]
+        );
+        assert!(!fs_store.lock().unwrap().contains_key(&staged_path));
+
+        // 3. Transport/HTTP failure on exec after staging cleans up temp file via PS_DELETE_FILE_SCRIPT.
+        *fail_next_exec.lock().unwrap() = true;
+        let failed_exec = provider.exec(sbx_id, &exec_req).await.unwrap_err();
+        assert_eq!(failed_exec.failure_code(), FailureCode::Provider5xx);
+        assert_eq!(delete_events.lock().unwrap().len(), 1);
+        let cleaned_path = delete_events.lock().unwrap()[0].clone();
+        assert!(!fs_store.lock().unwrap().contains_key(&cleaned_path));
     }
 }

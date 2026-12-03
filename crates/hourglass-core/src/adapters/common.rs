@@ -205,18 +205,37 @@ pub(crate) fn build_base64_read_command(canonical_workspace_path: &str) -> Strin
 /// Canonical Windows guest workspace root mapped from `/workspace`.
 pub(crate) const WINDOWS_WORKSPACE_ROOT: &str = r"C:\workspace";
 
-/// Constant zero-interpolation PowerShell script writing `HG_IO_B64` bytes to `HG_IO_PATH`.
+/// Maximum raw byte payload encoded inline into a single Windows guest environment variable
+/// (`16,384` raw bytes -> `21,848` base64 UTF-16 code units, comfortably below Win32's
+/// `32,767`-UTF-16-code-unit `SetEnvironmentVariableW` limit).
+pub(crate) const WINDOWS_MAX_INLINE_PAYLOAD_BYTES: usize = 16 * 1024;
+
+/// Constant zero-interpolation PowerShell script writing or appending `HG_IO_B64` bytes to `HG_IO_PATH`
+/// according to optional `HG_IO_MODE` (`"truncate"` default vs `"append"`).
 pub(crate) const PS_WRITE_FILE_SCRIPT: &str = "\
 $ErrorActionPreference = 'Stop'\n\
 $p = [Environment]::GetEnvironmentVariable('HG_IO_PATH')\n\
 $b64 = [Environment]::GetEnvironmentVariable('HG_IO_B64')\n\
+$mode = [Environment]::GetEnvironmentVariable('HG_IO_MODE')\n\
 if ([string]::IsNullOrEmpty($p)) { exit 2 }\n\
 $dir = [System.IO.Path]::GetDirectoryName($p)\n\
 if (-not [string]::IsNullOrEmpty($dir)) {\n\
     [void][System.IO.Directory]::CreateDirectory($dir)\n\
 }\n\
 $bytes = if ([string]::IsNullOrEmpty($b64)) { [byte[]]@() } else { [Convert]::FromBase64String($b64) }\n\
-[System.IO.File]::WriteAllBytes($p, $bytes)\n\
+if ($mode -eq 'append') {\n\
+    $fs = New-Object System.IO.FileStream($p, [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)\n\
+    try {\n\
+        $fs.Write($bytes, 0, $bytes.Length)\n\
+        $fs.Flush()\n\
+    } finally {\n\
+        $fs.Dispose()\n\
+    }\n\
+} elseif ([string]::IsNullOrEmpty($mode) -or $mode -eq 'truncate') {\n\
+    [System.IO.File]::WriteAllBytes($p, $bytes)\n\
+} else {\n\
+    exit 3\n\
+}\n\
 exit 0";
 
 /// Constant zero-interpolation PowerShell script reading `HG_IO_PATH` as base64 on stdout.
@@ -225,6 +244,14 @@ $ErrorActionPreference = 'Stop'\n\
 $p = [Environment]::GetEnvironmentVariable('HG_IO_PATH')\n\
 if ([string]::IsNullOrEmpty($p) -or -not [System.IO.File]::Exists($p)) { exit 44 }\n\
 [Console]::Write([Convert]::ToBase64String([System.IO.File]::ReadAllBytes($p)))\n\
+exit 0";
+
+/// Constant zero-interpolation PowerShell script removing `HG_IO_PATH` if present.
+pub(crate) const PS_DELETE_FILE_SCRIPT: &str = "\
+$ErrorActionPreference = 'Stop'\n\
+$p = [Environment]::GetEnvironmentVariable('HG_IO_PATH')\n\
+if ([string]::IsNullOrEmpty($p)) { exit 2 }\n\
+Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue\n\
 exit 0";
 
 /// Constant zero-interpolation PowerShell bootstrap executing `HG_EXEC_EXE` + `HG_EXEC_ARGS_LINE`
@@ -237,99 +264,117 @@ $cwd = [Environment]::GetEnvironmentVariable('HG_EXEC_CWD')\n\
 $exe = [Environment]::GetEnvironmentVariable('HG_EXEC_EXE')\n\
 $argsLine = [Environment]::GetEnvironmentVariable('HG_EXEC_ARGS_LINE')\n\
 $stdinB64 = [Environment]::GetEnvironmentVariable('HG_EXEC_STDIN_B64')\n\
+$stdinPath = [Environment]::GetEnvironmentVariable('HG_EXEC_STDIN_PATH')\n\
 if ($null -eq $argsLine) { $argsLine = '' }\n\
-foreach ($name in @('HG_EXEC_CWD', 'HG_EXEC_EXE', 'HG_EXEC_ARGS_LINE', 'HG_EXEC_STDIN_B64')) {\n\
+foreach ($name in @('HG_EXEC_CWD', 'HG_EXEC_EXE', 'HG_EXEC_ARGS_LINE', 'HG_EXEC_STDIN_B64', 'HG_EXEC_STDIN_PATH')) {\n\
     [Environment]::SetEnvironmentVariable($name, $null)\n\
 }\n\
 Get-ChildItem Env:HG_EXEC_* -ErrorAction SilentlyContinue | ForEach-Object {\n\
     [Environment]::SetEnvironmentVariable($_.Name, $null)\n\
 }\n\
-if ([string]::IsNullOrEmpty($exe)) {\n\
-    [Console]::Error.WriteLine('hourglass: executable name is empty')\n\
-    exit 127\n\
-}\n\
-if ([string]::IsNullOrEmpty($cwd) -or -not [System.IO.Directory]::Exists($cwd)) {\n\
-    [Console]::Error.WriteLine(\"hourglass: working directory does not exist: $cwd\")\n\
-    exit 125\n\
-}\n\
-[System.IO.Directory]::SetCurrentDirectory($cwd)\n\
-$resolvedExe = $null\n\
-if ([System.IO.Path]::IsPathRooted($exe) -or $exe.Contains('\\') -or $exe.Contains('/')) {\n\
-    try {\n\
-        $candidateBase = if ([System.IO.Path]::IsPathRooted($exe)) {\n\
-            [System.IO.Path]::GetFullPath($exe)\n\
-        } else {\n\
-            [System.IO.Path]::GetFullPath((Join-Path $cwd $exe))\n\
-        }\n\
-        if ([System.IO.File]::Exists($candidateBase)) {\n\
-            $resolvedExe = $candidateBase\n\
-        } else {\n\
-            $pathExtRaw = if ([string]::IsNullOrEmpty($env:PATHEXT)) { '.COM;.EXE;.BAT;.CMD' } else { $env:PATHEXT }\n\
-            foreach ($ext in ($pathExtRaw -split ';')) {\n\
-                $trimmedExt = $ext.Trim()\n\
-                if (-not [string]::IsNullOrEmpty($trimmedExt)) {\n\
-                    if (-not $trimmedExt.StartsWith('.')) { $trimmedExt = '.' + $trimmedExt }\n\
-                    $withExt = $candidateBase + $trimmedExt\n\
-                    if ([System.IO.File]::Exists($withExt)) {\n\
-                        $resolvedExe = $withExt\n\
-                        break\n\
+try {\n\
+    if ([string]::IsNullOrEmpty($exe)) {\n\
+        [Console]::Error.WriteLine('hourglass: executable name is empty')\n\
+        exit 127\n\
+    }\n\
+    if ([string]::IsNullOrEmpty($cwd) -or -not [System.IO.Directory]::Exists($cwd)) {\n\
+        [Console]::Error.WriteLine(\"hourglass: working directory does not exist: $cwd\")\n\
+        exit 125\n\
+    }\n\
+    [System.IO.Directory]::SetCurrentDirectory($cwd)\n\
+    $resolvedExe = $null\n\
+    if ([System.IO.Path]::IsPathRooted($exe) -or $exe.Contains('\\') -or $exe.Contains('/')) {\n\
+        try {\n\
+            $candidateBase = if ([System.IO.Path]::IsPathRooted($exe)) {\n\
+                [System.IO.Path]::GetFullPath($exe)\n\
+            } else {\n\
+                [System.IO.Path]::GetFullPath((Join-Path $cwd $exe))\n\
+            }\n\
+            if ([System.IO.File]::Exists($candidateBase)) {\n\
+                $resolvedExe = $candidateBase\n\
+            } else {\n\
+                $pathExtRaw = if ([string]::IsNullOrEmpty($env:PATHEXT)) { '.COM;.EXE;.BAT;.CMD' } else { $env:PATHEXT }\n\
+                foreach ($ext in ($pathExtRaw -split ';')) {\n\
+                    $trimmedExt = $ext.Trim()\n\
+                    if (-not [string]::IsNullOrEmpty($trimmedExt)) {\n\
+                        if (-not $trimmedExt.StartsWith('.')) { $trimmedExt = '.' + $trimmedExt }\n\
+                        $withExt = $candidateBase + $trimmedExt\n\
+                        if ([System.IO.File]::Exists($withExt)) {\n\
+                            $resolvedExe = $withExt\n\
+                            break\n\
+                        }\n\
                     }\n\
                 }\n\
             }\n\
+        } catch {\n\
+            $resolvedExe = $null\n\
         }\n\
-    } catch {\n\
-        $resolvedExe = $null\n\
-    }\n\
-} elseif ($exe.IndexOfAny([System.IO.Path]::GetInvalidFileNameChars()) -lt 0) {\n\
-    $escapedExe = [System.Management.Automation.WildcardPattern]::Escape($exe)\n\
-    $cmd = Get-Command -Name $escapedExe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1\n\
-    if ($null -ne $cmd -and -not [string]::IsNullOrEmpty($cmd.Source) -and [System.IO.File]::Exists($cmd.Source)) {\n\
-        $resolvedExe = $cmd.Source\n\
-    }\n\
-}\n\
-if ([string]::IsNullOrEmpty($resolvedExe)) {\n\
-    [Console]::Error.WriteLine(\"hourglass: executable not found: $exe\")\n\
-    exit 127\n\
-}\n\
-try {\n\
-    $psi = New-Object System.Diagnostics.ProcessStartInfo\n\
-    $psi.UseShellExecute = $false\n\
-    $psi.CreateNoWindow = $true\n\
-    $psi.WorkingDirectory = $cwd\n\
-    $psi.FileName = $resolvedExe\n\
-    $psi.Arguments = $argsLine\n\
-    $psi.RedirectStandardInput = $true\n\
-    $psi.RedirectStandardOutput = $true\n\
-    $psi.RedirectStandardError = $true\n\
-    $proc = [System.Diagnostics.Process]::Start($psi)\n\
-    if ($null -eq $proc) {\n\
-        [Console]::Error.WriteLine(\"hourglass: failed to start process: $resolvedExe\")\n\
-        exit 126\n\
-    }\n\
-    $stdoutStream = [Console]::OpenStandardOutput()\n\
-    $stderrStream = [Console]::OpenStandardError()\n\
-    $outTask = $proc.StandardOutput.BaseStream.CopyToAsync($stdoutStream)\n\
-    $errTask = $proc.StandardError.BaseStream.CopyToAsync($stderrStream)\n\
-    if (-not [string]::IsNullOrEmpty($stdinB64)) {\n\
-        $inBytes = [Convert]::FromBase64String($stdinB64)\n\
-        try {\n\
-            $proc.StandardInput.BaseStream.Write($inBytes, 0, $inBytes.Length)\n\
-            $proc.StandardInput.BaseStream.Flush()\n\
-        } catch [System.IO.IOException] {\n\
+    } elseif ($exe.IndexOfAny([System.IO.Path]::GetInvalidFileNameChars()) -lt 0) {\n\
+        $escapedExe = [System.Management.Automation.WildcardPattern]::Escape($exe)\n\
+        $cmd = Get-Command -Name $escapedExe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1\n\
+        if ($null -ne $cmd -and -not [string]::IsNullOrEmpty($cmd.Source) -and [System.IO.File]::Exists($cmd.Source)) {\n\
+            $resolvedExe = $cmd.Source\n\
         }\n\
+    }\n\
+    if ([string]::IsNullOrEmpty($resolvedExe)) {\n\
+        [Console]::Error.WriteLine(\"hourglass: executable not found: $exe\")\n\
+        exit 127\n\
     }\n\
     try {\n\
-        $proc.StandardInput.Close()\n\
-    } catch [System.IO.IOException] {\n\
+        $psi = New-Object System.Diagnostics.ProcessStartInfo\n\
+        $psi.UseShellExecute = $false\n\
+        $psi.CreateNoWindow = $true\n\
+        $psi.WorkingDirectory = $cwd\n\
+        $psi.FileName = $resolvedExe\n\
+        $psi.Arguments = $argsLine\n\
+        $psi.RedirectStandardInput = $true\n\
+        $psi.RedirectStandardOutput = $true\n\
+        $psi.RedirectStandardError = $true\n\
+        $proc = [System.Diagnostics.Process]::Start($psi)\n\
+        if ($null -eq $proc) {\n\
+            [Console]::Error.WriteLine(\"hourglass: failed to start process: $resolvedExe\")\n\
+            exit 126\n\
+        }\n\
+        $stdoutStream = [Console]::OpenStandardOutput()\n\
+        $stderrStream = [Console]::OpenStandardError()\n\
+        $outTask = $proc.StandardOutput.BaseStream.CopyToAsync($stdoutStream)\n\
+        $errTask = $proc.StandardError.BaseStream.CopyToAsync($stderrStream)\n\
+        if (-not [string]::IsNullOrEmpty($stdinPath) -and [System.IO.File]::Exists($stdinPath)) {\n\
+            $inFs = [System.IO.File]::OpenRead($stdinPath)\n\
+            try {\n\
+                try {\n\
+                    $inFs.CopyTo($proc.StandardInput.BaseStream)\n\
+                    $proc.StandardInput.BaseStream.Flush()\n\
+                } catch [System.IO.IOException] {\n\
+                }\n\
+            } finally {\n\
+                $inFs.Dispose()\n\
+            }\n\
+        } elseif (-not [string]::IsNullOrEmpty($stdinB64)) {\n\
+            $inBytes = [Convert]::FromBase64String($stdinB64)\n\
+            try {\n\
+                $proc.StandardInput.BaseStream.Write($inBytes, 0, $inBytes.Length)\n\
+                $proc.StandardInput.BaseStream.Flush()\n\
+            } catch [System.IO.IOException] {\n\
+            }\n\
+        }\n\
+        try {\n\
+            $proc.StandardInput.Close()\n\
+        } catch [System.IO.IOException] {\n\
+        }\n\
+        $proc.WaitForExit()\n\
+        [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($outTask, $errTask))\n\
+        $stdoutStream.Flush()\n\
+        $stderrStream.Flush()\n\
+        exit $proc.ExitCode\n\
+    } catch {\n\
+        [Console]::Error.WriteLine($_.Exception.Message)\n\
+        exit 126\n\
     }\n\
-    $proc.WaitForExit()\n\
-    [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($outTask, $errTask))\n\
-    $stdoutStream.Flush()\n\
-    $stderrStream.Flush()\n\
-    exit $proc.ExitCode\n\
-} catch {\n\
-    [Console]::Error.WriteLine($_.Exception.Message)\n\
-    exit 126\n\
+} finally {\n\
+    if (-not [string]::IsNullOrEmpty($stdinPath)) {\n\
+        Remove-Item -LiteralPath $stdinPath -Force -ErrorAction SilentlyContinue\n\
+    }\n\
 }";
 
 /// Encodes a PowerShell script as UTF-16LE base64 for `powershell.exe -EncodedCommand`.
@@ -621,15 +666,27 @@ pub(crate) fn build_windows_command_line_args(args: &[String]) -> String {
         .join(" ")
 }
 
+/// Stdin payload delivery mechanism for Windows `exec` invocations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WindowsStdinSource<'a> {
+    /// No stdin payload supplied (`stdin` closes immediately).
+    None,
+    /// Small stdin payload (`<= WINDOWS_MAX_INLINE_PAYLOAD_BYTES`) encoded inline in `HG_EXEC_STDIN_B64`.
+    Inline(&'a [u8]),
+    /// Staged guest file path (`C:\workspace\.hourglass_stdin_<uuid>.tmp`) passed via `HG_EXEC_STDIN_PATH`.
+    GuestFile(&'a str),
+}
+
 /// Populates `HOURGLASS_WORKSPACE=C:\workspace`, caller guest `env`, and `HG_EXEC_*` bootstrap
-/// variables (`HG_EXEC_CWD`, `HG_EXEC_EXE`, `HG_EXEC_ARGS_LINE`, and optional `HG_EXEC_STDIN_B64`)
-/// into `merged_env`, returning the mapped Windows working directory.
+/// variables (`HG_EXEC_CWD`, `HG_EXEC_EXE`, `HG_EXEC_ARGS_LINE`, and optional
+/// `HG_EXEC_STDIN_B64` / `HG_EXEC_STDIN_PATH`) into `merged_env`, returning the mapped Windows
+/// working directory.
 pub(crate) fn populate_windows_exec_env(
     merged_env: &mut BTreeMap<String, String>,
     guest_exec_env: &BTreeMap<String, String>,
     argv: &[String],
     cwd: Option<&str>,
-    stdin: Option<&[u8]>,
+    stdin: WindowsStdinSource<'_>,
 ) -> String {
     merged_env
         .entry("HOURGLASS_WORKSPACE".to_string())
@@ -654,11 +711,22 @@ pub(crate) fn populate_windows_exec_env(
     merged_env.insert("HG_EXEC_CWD".to_string(), mapped_cwd.clone());
     merged_env.insert("HG_EXEC_EXE".to_string(), exe);
     merged_env.insert("HG_EXEC_ARGS_LINE".to_string(), args_line);
-    if let Some(bytes) = stdin {
-        merged_env.insert(
-            "HG_EXEC_STDIN_B64".to_string(),
-            BASE64_STANDARD.encode(bytes),
-        );
+    match stdin {
+        WindowsStdinSource::None => {}
+        WindowsStdinSource::Inline(bytes) => {
+            assert!(
+                bytes.len() <= WINDOWS_MAX_INLINE_PAYLOAD_BYTES,
+                "inline Windows stdin ({} bytes) exceeds WINDOWS_MAX_INLINE_PAYLOAD_BYTES ({WINDOWS_MAX_INLINE_PAYLOAD_BYTES})",
+                bytes.len()
+            );
+            merged_env.insert(
+                "HG_EXEC_STDIN_B64".to_string(),
+                BASE64_STANDARD.encode(bytes),
+            );
+        }
+        WindowsStdinSource::GuestFile(guest_path) => {
+            merged_env.insert("HG_EXEC_STDIN_PATH".to_string(), guest_path.to_string());
+        }
     }
     mapped_cwd
 }
@@ -1003,10 +1071,31 @@ mod tests {
         assert_eq!(decoded, PS_EXEC_BOOTSTRAP_SCRIPT);
         assert!(decoded.contains("System.Diagnostics.ProcessStartInfo"));
         assert!(decoded.contains("CopyToAsync"));
+        assert!(decoded.contains("HG_EXEC_STDIN_PATH"));
+        assert!(decoded.contains("OpenRead"));
+        assert!(decoded.contains("Remove-Item -LiteralPath $stdinPath"));
         assert!(decoded.contains("exit 127"));
         assert!(decoded.contains("exit 126"));
         assert!(decoded.contains("exit 125"));
         assert!(!decoded.contains("& $exe"));
+
+        let write_argv = build_powershell_encoded_argv(PS_WRITE_FILE_SCRIPT);
+        let decoded_write =
+            decode_powershell_utf16le_b64(&write_argv[4]).expect("decode PS_WRITE_FILE_SCRIPT");
+        assert_eq!(decoded_write, PS_WRITE_FILE_SCRIPT);
+        assert!(decoded_write.contains("HG_IO_MODE"));
+        assert!(decoded_write.contains("[System.IO.FileMode]::Append"));
+        assert!(decoded_write.contains("$fs.Dispose()"));
+
+        let del_argv = build_powershell_encoded_argv(PS_DELETE_FILE_SCRIPT);
+        let decoded_del =
+            decode_powershell_utf16le_b64(&del_argv[4]).expect("decode PS_DELETE_FILE_SCRIPT");
+        assert_eq!(decoded_del, PS_DELETE_FILE_SCRIPT);
+
+        assert_eq!(WINDOWS_MAX_INLINE_PAYLOAD_BYTES, 16 * 1024);
+        let max_b64 = BASE64_STANDARD.encode(vec![0xABu8; WINDOWS_MAX_INLINE_PAYLOAD_BYTES]);
+        assert_eq!(max_b64.encode_utf16().count(), 21_848);
+        assert!(max_b64.encode_utf16().count() < 32_767);
     }
 
     #[test]
@@ -1067,7 +1156,7 @@ mod tests {
             &guest_exec_env,
             &raw_argv,
             Some("/workspace/sub"),
-            Some(stdin_payload),
+            WindowsStdinSource::Inline(stdin_payload),
         );
         assert_eq!(mapped_cwd, r"C:\workspace\sub");
         assert_eq!(merged_env["HOURGLASS_WORKSPACE"], r"C:\workspace");
@@ -1077,6 +1166,7 @@ mod tests {
             merged_env["HG_EXEC_STDIN_B64"],
             BASE64_STANDARD.encode(stdin_payload)
         );
+        assert!(!merged_env.contains_key("HG_EXEC_STDIN_PATH"));
         assert!(!merged_env.contains_key("HG_EXEC_STALE"));
         assert!(!merged_env.contains_key("HG_EXEC_SMUGGLED"));
         assert!(!merged_env.contains_key("HG_EXEC_ARGC"));
@@ -1090,5 +1180,16 @@ mod tests {
                 r"C:\workspace\trailing space\".to_string(),
             ]
         );
+
+        let staged_path = r"C:\workspace\.hourglass_stdin_test.tmp";
+        populate_windows_exec_env(
+            &mut merged_env,
+            &guest_exec_env,
+            &raw_argv,
+            None,
+            WindowsStdinSource::GuestFile(staged_path),
+        );
+        assert_eq!(merged_env["HG_EXEC_STDIN_PATH"], staged_path);
+        assert!(!merged_env.contains_key("HG_EXEC_STDIN_B64"));
     }
 }

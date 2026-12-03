@@ -22,7 +22,8 @@ use crate::adapters::common::{
     build_provider_receipt, elapsed_ms, encode_powershell_utf16le_b64, is_valid_sandbox_id,
     map_reqwest_transport_error, map_upstream_http_status, normalize_windows_workspace_path,
     percent_encode_component, populate_windows_exec_env, require_valid_sandbox_id,
-    validate_exec_argv, PS_EXEC_BOOTSTRAP_SCRIPT,
+    validate_exec_argv, WindowsStdinSource, PS_DELETE_FILE_SCRIPT, PS_EXEC_BOOTSTRAP_SCRIPT,
+    WINDOWS_MAX_INLINE_PAYLOAD_BYTES, WINDOWS_WORKSPACE_ROOT,
 };
 use crate::config::{DaytonaWindowsProviderConfig, PricingCatalog};
 use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError};
@@ -494,6 +495,75 @@ impl DaytonaWindowsProvider {
         Ok(entry.clone())
     }
 
+    async fn best_effort_delete_guest_file(
+        &self,
+        effective_toolbox: &str,
+        sandbox_id: &str,
+        api_key: &str,
+        guest_path: &str,
+    ) {
+        let mut cleanup_env = BTreeMap::new();
+        cleanup_env.insert("HG_IO_PATH".to_string(), guest_path.to_string());
+        let encoded_ps = encode_powershell_utf16le_b64(PS_DELETE_FILE_SCRIPT);
+        let command =
+            format!("powershell.exe -NoProfile -NonInteractive -EncodedCommand {encoded_ps}");
+        let payload = DaytonaProcessExecRequest {
+            command,
+            cwd: Some(WINDOWS_WORKSPACE_ROOT),
+            env: &cleanup_env,
+            timeout: Some(5),
+        };
+        let url = format!("{effective_toolbox}/{sandbox_id}/process/execute");
+        if let Ok(resp) = self
+            .http
+            .post(&url)
+            .bearer_auth(api_key)
+            .timeout(Duration::from_secs(5))
+            .json(&payload)
+            .send()
+            .await
+        {
+            let _ = resp.bytes().await;
+        }
+    }
+
+    async fn best_effort_cleanup_sandbox(&self, api_base: &str, api_key: &str, sandbox_id: &str) {
+        let url = format!("{api_base}/sandbox/{sandbox_id}");
+        let Ok(resp) = self.http.delete(&url).bearer_auth(api_key).send().await else {
+            return;
+        };
+        let status = resp.status();
+        let _ = resp.bytes().await;
+        if status == reqwest::StatusCode::NOT_FOUND || !status.is_success() {
+            return;
+        }
+
+        for attempt in 0..self.teardown_poll_attempts {
+            let Ok(check) = self.http.get(&url).bearer_auth(api_key).send().await else {
+                break;
+            };
+            if check.status() == reqwest::StatusCode::NOT_FOUND || !check.status().is_success() {
+                let _ = check.bytes().await;
+                break;
+            }
+            let Ok(info) = check.json::<DaytonaGetResponse>().await else {
+                break;
+            };
+            if matches!(
+                info.state
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .as_deref(),
+                Some("destroyed" | "deleted")
+            ) {
+                break;
+            }
+            if attempt + 1 < self.teardown_poll_attempts {
+                tokio::time::sleep(self.teardown_poll_interval).await;
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn make_receipt(
         &self,
@@ -708,6 +778,38 @@ fn is_daytona_terminal_error_state(raw: Option<&str>) -> bool {
     )
 }
 
+fn spec_satisfied_by_observed(requested: &ResourceSpec, observed: &ResourceSpec) -> bool {
+    if !requested.fits_within(observed) {
+        return false;
+    }
+    if requested.disk_mb.is_some() && observed.disk_mb.is_none() {
+        return false;
+    }
+    true
+}
+
+fn post_create_resources_satisfied(
+    req: &CreateSandboxRequest,
+    observed_resources: Option<&ResourceSpec>,
+) -> bool {
+    match observed_resources {
+        Some(obs) => {
+            spec_satisfied_by_observed(&req.resources, obs)
+                && req
+                    .capabilities
+                    .min_resources
+                    .as_ref()
+                    .is_none_or(|min| spec_satisfied_by_observed(min, obs))
+        }
+        None => {
+            let baseline_default = ResourceSpec::default();
+            req.capabilities.min_resources.is_none()
+                && req.resources.fits_within(&baseline_default)
+                && req.resources.disk_mb.is_none()
+        }
+    }
+}
+
 #[async_trait]
 impl SandboxProvider for DaytonaWindowsProvider {
     fn capabilities(&self) -> &CapabilityDescriptor {
@@ -865,6 +967,25 @@ impl SandboxProvider for DaytonaWindowsProvider {
             .clone()
             .unwrap_or_else(default_daytona_windows_resources);
 
+        if let Some(ref obs) = observed_resources {
+            if !post_create_resources_satisfied(req, Some(obs)) {
+                self.best_effort_cleanup_sandbox(&api_base, &api_key, &created.id)
+                    .await;
+                let err = HourglassError::provider(
+                    PROVIDER_ID,
+                    FailureCode::CapabilityUnsatisfied,
+                    DiagnosticStep::CapabilityGate,
+                );
+                return Err(self.attach_failure_receipt(
+                    err,
+                    Some(created.id),
+                    req.mode,
+                    operation,
+                    &metered_resources,
+                ));
+            }
+        }
+
         let mut current_state = created.state;
         let mut session_toolbox = created
             .toolbox_proxy_url
@@ -1007,6 +1128,23 @@ impl SandboxProvider for DaytonaWindowsProvider {
             }
         }
 
+        if !post_create_resources_satisfied(req, observed_resources.as_ref()) {
+            self.best_effort_cleanup_sandbox(&api_base, &api_key, &created.id)
+                .await;
+            let err = HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::CapabilityUnsatisfied,
+                DiagnosticStep::CapabilityGate,
+            );
+            return Err(self.attach_failure_receipt(
+                err,
+                Some(created.id),
+                req.mode,
+                operation,
+                &metered_resources,
+            ));
+        }
+
         let ready_at = Instant::now();
         let provision_ms = u64::try_from(ready_at.saturating_duration_since(started).as_millis())
             .unwrap_or(u64::MAX)
@@ -1111,13 +1249,76 @@ impl SandboxProvider for DaytonaWindowsProvider {
             &metered_spec,
         )?;
 
+        let effective_toolbox = session.toolbox_base_url.as_deref().unwrap_or(&toolbox_base);
+        let started = Instant::now();
+
+        let mut staged_stdin_path: Option<String> = None;
+        if let Some(bytes) = req.stdin.as_deref() {
+            if bytes.len() > WINDOWS_MAX_INLINE_PAYLOAD_BYTES {
+                let temp_filename = format!(".hourglass_stdin_{}.tmp", Uuid::new_v4());
+                let temp_guest_path = format!(r"{WINDOWS_WORKSPACE_ROOT}\{temp_filename}");
+                let encoded_path = percent_encode_component(&temp_guest_path);
+                let upload_url =
+                    format!("{effective_toolbox}/{sandbox_id}/files/upload?path={encoded_path}");
+                let boundary = format!("hourglass_daytona_win_stdin_{}", Uuid::new_v4().simple());
+                let multipart_body = encode_multipart_file_body(&boundary, &temp_filename, bytes);
+                let content_type = format!("multipart/form-data; boundary={boundary}");
+
+                let upload_resp = self
+                    .http
+                    .post(&upload_url)
+                    .bearer_auth(&api_key)
+                    .header(reqwest::header::CONTENT_TYPE, content_type)
+                    .body(multipart_body)
+                    .send()
+                    .await
+                    .map_err(|err| {
+                        let hg_err =
+                            map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Exec);
+                        self.attach_failure_receipt(
+                            hg_err,
+                            Some(sandbox_id.to_string()),
+                            WorkloadMode::Command,
+                            SandboxOperation::Exec,
+                            &metered_spec,
+                        )
+                    })?;
+
+                if !upload_resp.status().is_success() {
+                    let code = upload_resp.status().as_u16();
+                    let _ = upload_resp.bytes().await;
+                    let hg_err = map_upstream_http_status(
+                        PROVIDER_ID,
+                        code,
+                        Some(sandbox_id),
+                        DiagnosticStep::Exec,
+                    );
+                    return Err(self.attach_failure_receipt(
+                        hg_err,
+                        Some(sandbox_id.to_string()),
+                        WorkloadMode::Command,
+                        SandboxOperation::Exec,
+                        &metered_spec,
+                    ));
+                }
+                let _ = upload_resp.bytes().await;
+                staged_stdin_path = Some(temp_guest_path);
+            }
+        }
+
+        let stdin_source = match (staged_stdin_path.as_deref(), req.stdin.as_deref()) {
+            (Some(guest_path), _) => WindowsStdinSource::GuestFile(guest_path),
+            (None, Some(bytes)) => WindowsStdinSource::Inline(bytes),
+            (None, None) => WindowsStdinSource::None,
+        };
+
         let mut merged_env = session.guest_env.clone();
         let mapped_cwd = populate_windows_exec_env(
             &mut merged_env,
             req.env.expose_for_guest_injection(),
             &req.argv,
             req.cwd.as_deref(),
-            req.stdin.as_deref(),
+            stdin_source,
         );
         let encoded_ps = encode_powershell_utf16le_b64(PS_EXEC_BOOTSTRAP_SCRIPT);
         let command =
@@ -1130,30 +1331,49 @@ impl SandboxProvider for DaytonaWindowsProvider {
             timeout: req.timeout_ms.map(|ms| (ms / 1000).max(1)),
         };
 
-        let effective_toolbox = session.toolbox_base_url.as_deref().unwrap_or(&toolbox_base);
         let url = format!("{effective_toolbox}/{sandbox_id}/process/execute");
-        let started = Instant::now();
-        let response = self
+        let response = match self
             .http
             .post(&url)
             .bearer_auth(&api_key)
             .json(&payload)
             .send()
             .await
-            .map_err(|err| {
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                if let Some(ref temp_path) = staged_stdin_path {
+                    self.best_effort_delete_guest_file(
+                        effective_toolbox,
+                        sandbox_id,
+                        &api_key,
+                        temp_path,
+                    )
+                    .await;
+                }
                 let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Exec);
-                self.attach_failure_receipt(
+                return Err(self.attach_failure_receipt(
                     hg_err,
                     Some(sandbox_id.to_string()),
                     WorkloadMode::Command,
                     SandboxOperation::Exec,
                     &metered_spec,
-                )
-            })?;
+                ));
+            }
+        };
 
         if !response.status().is_success() {
             let code = response.status().as_u16();
             let _ = response.bytes().await;
+            if let Some(ref temp_path) = staged_stdin_path {
+                self.best_effort_delete_guest_file(
+                    effective_toolbox,
+                    sandbox_id,
+                    &api_key,
+                    temp_path,
+                )
+                .await;
+            }
             let hg_err =
                 map_upstream_http_status(PROVIDER_ID, code, Some(sandbox_id), DiagnosticStep::Exec);
             return Err(self.attach_failure_receipt(
@@ -1165,20 +1385,32 @@ impl SandboxProvider for DaytonaWindowsProvider {
             ));
         }
 
-        let parsed: DaytonaProcessExecResponse = response.json().await.map_err(|_| {
-            let err = HourglassError::provider(
-                PROVIDER_ID,
-                FailureCode::Provider5xx,
-                DiagnosticStep::Exec,
-            );
-            self.attach_failure_receipt(
-                err,
-                Some(sandbox_id.to_string()),
-                WorkloadMode::Command,
-                SandboxOperation::Exec,
-                &metered_spec,
-            )
-        })?;
+        let parsed: DaytonaProcessExecResponse = match response.json().await {
+            Ok(p) => p,
+            Err(_) => {
+                if let Some(ref temp_path) = staged_stdin_path {
+                    self.best_effort_delete_guest_file(
+                        effective_toolbox,
+                        sandbox_id,
+                        &api_key,
+                        temp_path,
+                    )
+                    .await;
+                }
+                let err = HourglassError::provider(
+                    PROVIDER_ID,
+                    FailureCode::Provider5xx,
+                    DiagnosticStep::Exec,
+                );
+                return Err(self.attach_failure_receipt(
+                    err,
+                    Some(sandbox_id.to_string()),
+                    WorkloadMode::Command,
+                    SandboxOperation::Exec,
+                    &metered_spec,
+                ));
+            }
+        };
         let exec_ms = elapsed_ms(started).max(1);
         let metered_ms = if had_session {
             self.take_incremental_uptime_ms(sandbox_id)
@@ -2573,10 +2805,9 @@ mod tests {
         assert_eq!(bad_rcpt.resources.vcpu, 1.0);
         assert_eq!(bad_rcpt.resources.memory_mb, 4_096);
 
-        // 4. Custom snapshot without upstream cpu/memory reports SandboxStatus.resources == None
-        //    (never fabricated from caller req.resources!).
-        let mut custom_unreported = CreateSandboxRequest::command("custom-win-unreported");
-        custom_unreported.resources = ResourceSpec::new(3.0, 6_144);
+        // 4. Custom snapshot with baseline default resources without upstream cpu/memory reports
+        //    SandboxStatus.resources == None (never fabricated from caller req.resources!).
+        let custom_unreported = CreateSandboxRequest::command("custom-win-unreported");
         let unreported = provider
             .create(&custom_unreported)
             .await
@@ -2761,5 +2992,351 @@ mod tests {
             "total_vcpu_seconds ({:.4}s) must match ~1x wall-clock ({wall_secs:.4}s) without cumulative status overbilling",
             summary.total_vcpu_seconds
         );
+    }
+
+    #[tokio::test]
+    async fn daytona_windows_64kib_exec_stdin_uploads_temp_file_and_bounds_env_vars_under_win32_limit(
+    ) {
+        const WIN32_MAX_ENV_UTF16_UNITS: usize = 32_767;
+        const PAYLOAD_LEN: usize = 64 * 1024;
+
+        let server = MockServer::start().await;
+        let uploaded_files: Arc<Mutex<BTreeMap<String, Vec<u8>>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+        let deleted_temp_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let fail_next_exec = Arc::new(Mutex::new(false));
+
+        Mock::given(method("POST"))
+            .and(path("/api/sandbox"))
+            .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "id": "dtn_win_stdin_64k",
+                "state": "started"
+            })))
+            .mount(&server)
+            .await;
+
+        struct StdinUploadResponder(Arc<Mutex<BTreeMap<String, Vec<u8>>>>);
+        impl Respond for StdinUploadResponder {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let p = req
+                    .url
+                    .query_pairs()
+                    .find(|(k, _)| k == "path")
+                    .map(|(_, v)| v.into_owned())
+                    .unwrap_or_default();
+                assert!(p.starts_with(r"C:\workspace\.hourglass_stdin_"));
+                assert!(p.ends_with(".tmp"));
+                let parsed_bytes =
+                    parse_strict_multipart_file_part(req).expect("valid multipart upload");
+                self.0.lock().unwrap().insert(p, parsed_bytes);
+                ResponseTemplate::new(200)
+            }
+        }
+
+        struct StdinStagedExecResponder {
+            uploaded_files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+            deleted_temp_paths: Arc<Mutex<Vec<String>>>,
+            fail_next_exec: Arc<Mutex<bool>>,
+        }
+        impl Respond for StdinStagedExecResponder {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let cmd_str = v["command"].as_str().unwrap_or("");
+                let prefix = "powershell.exe -NoProfile -NonInteractive -EncodedCommand ";
+                let b64 = cmd_str.strip_prefix(prefix).expect("EncodedCommand prefix");
+                let decoded_ps = decode_powershell_utf16le_b64(b64).expect("decode UTF-16LE PS");
+                let env_obj = v["env"].as_object().expect("env map");
+
+                assert!(
+                    env_obj.values().all(|val| {
+                        val.as_str()
+                            .expect("string env val")
+                            .encode_utf16()
+                            .count()
+                            < WIN32_MAX_ENV_UTF16_UNITS
+                    }),
+                    "every Daytona Windows process/execute env var must stay strictly < 32,767 UTF-16 code units"
+                );
+
+                if decoded_ps == PS_DELETE_FILE_SCRIPT {
+                    let target = env_obj["HG_IO_PATH"].as_str().unwrap().to_string();
+                    self.uploaded_files.lock().unwrap().remove(&target);
+                    self.deleted_temp_paths.lock().unwrap().push(target);
+                    return ResponseTemplate::new(200).set_body_json(json!({
+                        "exitCode": 0,
+                        "result": ""
+                    }));
+                }
+
+                assert_eq!(decoded_ps, PS_EXEC_BOOTSTRAP_SCRIPT);
+                assert!(
+                    !env_obj.contains_key("HG_EXEC_STDIN_B64"),
+                    "64 KiB stdin must not set HG_EXEC_STDIN_B64"
+                );
+                let stdin_path = env_obj["HG_EXEC_STDIN_PATH"]
+                    .as_str()
+                    .expect("HG_EXEC_STDIN_PATH must be set")
+                    .to_string();
+                assert!(stdin_path.starts_with(r"C:\workspace\.hourglass_stdin_"));
+                assert!(stdin_path.ends_with(".tmp"));
+
+                let mut fail_guard = self.fail_next_exec.lock().unwrap();
+                if *fail_guard {
+                    *fail_guard = false;
+                    return ResponseTemplate::new(502).set_body_string("bad gateway");
+                }
+                drop(fail_guard);
+
+                let staged_bytes = self
+                    .uploaded_files
+                    .lock()
+                    .unwrap()
+                    .remove(&stdin_path)
+                    .expect("uploaded 64 KiB stdin file must be present");
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "exitCode": 0,
+                    "result": format!("len={};b0={};blast={}", staged_bytes.len(), staged_bytes[0], staged_bytes[staged_bytes.len() - 1])
+                }))
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path("/toolbox/dtn_win_stdin_64k/files/upload"))
+            .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+            .respond_with(StdinUploadResponder(Arc::clone(&uploaded_files)))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/toolbox/dtn_win_stdin_64k/process/execute"))
+            .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+            .respond_with(StdinStagedExecResponder {
+                uploaded_files: Arc::clone(&uploaded_files),
+                deleted_temp_paths: Arc::clone(&deleted_temp_paths),
+                fail_next_exec: Arc::clone(&fail_next_exec),
+            })
+            .mount(&server)
+            .await;
+
+        let provider = daytona_windows_for(&server.uri());
+        let created = provider
+            .create(&CreateSandboxRequest::command("windows-small"))
+            .await
+            .expect("create");
+        let sbx_id = &created.data.sandbox_id;
+
+        let payload_64k: Vec<u8> = (0..PAYLOAD_LEN)
+            .map(|i| ((i.wrapping_mul(53).wrapping_add(i >> 8)) & 0xFF) as u8)
+            .collect();
+        assert_eq!(payload_64k.len(), 65_536);
+
+        let mut exec_req = ExecRequest::new(["powershell.exe", "-Command", "read-stdin"]);
+        exec_req.stdin = Some(payload_64k.clone());
+        let exec_out = provider
+            .exec(sbx_id, &exec_req)
+            .await
+            .expect("64 KiB staged stdin exec");
+        assert_eq!(exec_out.data.exit_code, 0);
+        assert_eq!(
+            exec_out.data.stdout_utf8_lossy(),
+            format!(
+                "len=65536;b0={};blast={}",
+                payload_64k[0],
+                payload_64k[payload_64k.len() - 1]
+            )
+        );
+        assert!(uploaded_files.lock().unwrap().is_empty());
+
+        // Upstream 502 on process/execute triggers best-effort PS_DELETE_FILE_SCRIPT cleanup.
+        *fail_next_exec.lock().unwrap() = true;
+        let err = provider.exec(sbx_id, &exec_req).await.unwrap_err();
+        assert_eq!(err.failure_code(), FailureCode::Provider5xx);
+        assert_eq!(deleted_temp_paths.lock().unwrap().len(), 1);
+        assert!(uploaded_files.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn daytona_windows_custom_snapshot_post_create_resource_gate_cleans_up_undersized_and_unreported_vms(
+    ) {
+        let server = MockServer::start().await;
+        let create_seq = Arc::new(AtomicUsize::new(0));
+        let deleted_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        struct CustomCreateResponder(Arc<AtomicUsize>);
+        impl Respond for CustomCreateResponder {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let snap = v["snapshot"].as_str().unwrap_or("");
+                let seq = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+                let id = format!("dtn_custom_gate_{seq}");
+                match snap {
+                    "org-win-custom" => ResponseTemplate::new(201).set_body_json(json!({
+                        "id": id,
+                        "state": "started",
+                        "cpu": 1.0,
+                        "memory": 4.0
+                    })),
+                    "org-win-delayed-undersized" => {
+                        ResponseTemplate::new(201).set_body_json(json!({
+                            "id": id,
+                            "state": "creating"
+                        }))
+                    }
+                    "org-win-unreported" => ResponseTemplate::new(201).set_body_json(json!({
+                        "id": id,
+                        "state": "started"
+                    })),
+                    other => panic!("unexpected snapshot: {other}"),
+                }
+            }
+        }
+
+        struct CustomDeleteResponder(Arc<Mutex<Vec<String>>>);
+        impl Respond for CustomDeleteResponder {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let id = req.url.path().rsplit('/').next().unwrap().to_string();
+                self.0.lock().unwrap().push(id);
+                ResponseTemplate::new(200)
+            }
+        }
+
+        struct CustomGetResponder(Arc<Mutex<Vec<String>>>);
+        impl Respond for CustomGetResponder {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let id = req.url.path().rsplit('/').next().unwrap();
+                if self.0.lock().unwrap().iter().any(|d| d == id) {
+                    return ResponseTemplate::new(404);
+                }
+                if id == "dtn_custom_gate_2" {
+                    return ResponseTemplate::new(200).set_body_json(json!({
+                        "id": id,
+                        "state": "started",
+                        "cpu": 1.0,
+                        "memoryGiB": 4.0
+                    }));
+                }
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "id": id,
+                    "state": "started"
+                }))
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path("/api/sandbox"))
+            .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+            .respond_with(CustomCreateResponder(Arc::clone(&create_seq)))
+            .mount(&server)
+            .await;
+
+        for idx in 1..=5 {
+            Mock::given(method("DELETE"))
+                .and(path(format!("/api/sandbox/dtn_custom_gate_{idx}")))
+                .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+                .respond_with(CustomDeleteResponder(Arc::clone(&deleted_ids)))
+                .mount(&server)
+                .await;
+
+            Mock::given(method("GET"))
+                .and(path(format!("/api/sandbox/dtn_custom_gate_{idx}")))
+                .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+                .respond_with(CustomGetResponder(Arc::clone(&deleted_ids)))
+                .mount(&server)
+                .await;
+        }
+
+        let provider = daytona_windows_for(&server.uri());
+
+        // 1. Custom snapshot "org-win-custom" returning cpu: 1.0, memory: 4.0 when caller requested
+        //    4 vCPU / 16384 MiB -> DELETE /api/sandbox/dtn_custom_gate_1 + CapabilityUnsatisfied.
+        let mut undersized_req = CreateSandboxRequest::command("org-win-custom");
+        undersized_req.resources = ResourceSpec::new(4.0, 16_384);
+        let err1 = provider.create(&undersized_req).await.unwrap_err();
+        assert_eq!(err1.failure_code(), FailureCode::CapabilityUnsatisfied);
+        assert_eq!(err1.diagnostic_step(), DiagnosticStep::CapabilityGate);
+        let rcpt1 = err1.receipt().expect("attached failure receipt");
+        assert_eq!(rcpt1.sandbox_id.as_deref(), Some("dtn_custom_gate_1"));
+        assert_eq!(rcpt1.resources.vcpu, 1.0);
+        assert_eq!(rcpt1.resources.memory_mb, 4_096);
+        assert_eq!(
+            deleted_ids.lock().unwrap().as_slice(),
+            &["dtn_custom_gate_1"]
+        );
+        assert_eq!(provider.active_session_count(), 0);
+
+        // 2. Delayed "creating" -> GET returning cpu: 1.0, memoryGiB: 4.0 when caller requested
+        //    4 vCPU / 16384 MiB -> DELETE /api/sandbox/dtn_custom_gate_2 + CapabilityUnsatisfied.
+        let mut delayed_req = CreateSandboxRequest::command("org-win-delayed-undersized");
+        delayed_req.resources = ResourceSpec::new(4.0, 16_384);
+        let err2 = provider.create(&delayed_req).await.unwrap_err();
+        assert_eq!(err2.failure_code(), FailureCode::CapabilityUnsatisfied);
+        assert_eq!(err2.diagnostic_step(), DiagnosticStep::CapabilityGate);
+        assert_eq!(
+            deleted_ids.lock().unwrap().as_slice(),
+            &["dtn_custom_gate_1", "dtn_custom_gate_2"]
+        );
+        assert_eq!(provider.active_session_count(), 0);
+
+        // 3. Custom snapshot "org-win-unreported" omitting cpu/memory when caller set
+        //    min_resources: Some(ResourceSpec::new(2.0, 8192)) -> DELETE + CapabilityUnsatisfied.
+        let mut min_res_req = CreateSandboxRequest::command("org-win-unreported");
+        min_res_req.capabilities = CapabilityRequirements {
+            min_resources: Some(ResourceSpec::new(2.0, 8_192)),
+            ..CapabilityRequirements::default()
+        };
+        let err3 = provider.create(&min_res_req).await.unwrap_err();
+        assert_eq!(err3.failure_code(), FailureCode::CapabilityUnsatisfied);
+        assert_eq!(err3.diagnostic_step(), DiagnosticStep::CapabilityGate);
+        let rcpt3 = err3.receipt().expect("attached failure receipt");
+        assert_eq!(rcpt3.sandbox_id.as_deref(), Some("dtn_custom_gate_3"));
+        assert_eq!(
+            deleted_ids.lock().unwrap().as_slice(),
+            &[
+                "dtn_custom_gate_1",
+                "dtn_custom_gate_2",
+                "dtn_custom_gate_3"
+            ]
+        );
+        assert_eq!(provider.active_session_count(), 0);
+
+        // 4. Custom snapshot "org-win-unreported" omitting cpu/memory when caller set
+        //    elevated resources: ResourceSpec::new(2.0, 8192) -> DELETE + CapabilityUnsatisfied.
+        let mut elevated_res_req = CreateSandboxRequest::command("org-win-unreported");
+        elevated_res_req.resources = ResourceSpec::new(2.0, 8_192);
+        let err4 = provider.create(&elevated_res_req).await.unwrap_err();
+        assert_eq!(err4.failure_code(), FailureCode::CapabilityUnsatisfied);
+        assert_eq!(err4.diagnostic_step(), DiagnosticStep::CapabilityGate);
+        let rcpt4 = err4.receipt().expect("attached failure receipt");
+        assert_eq!(rcpt4.sandbox_id.as_deref(), Some("dtn_custom_gate_4"));
+        assert_eq!(
+            deleted_ids.lock().unwrap().as_slice(),
+            &[
+                "dtn_custom_gate_1",
+                "dtn_custom_gate_2",
+                "dtn_custom_gate_3",
+                "dtn_custom_gate_4",
+            ]
+        );
+        assert_eq!(provider.active_session_count(), 0);
+
+        // 5. Custom snapshot "org-win-unreported" omitting cpu/memory when caller set
+        //    explicit disk_mb floor -> DELETE + CapabilityUnsatisfied.
+        let mut disk_req = CreateSandboxRequest::command("org-win-unreported");
+        disk_req.resources.disk_mb = Some(61_440);
+        let err5 = provider.create(&disk_req).await.unwrap_err();
+        assert_eq!(err5.failure_code(), FailureCode::CapabilityUnsatisfied);
+        assert_eq!(err5.diagnostic_step(), DiagnosticStep::CapabilityGate);
+        assert_eq!(
+            deleted_ids.lock().unwrap().as_slice(),
+            &[
+                "dtn_custom_gate_1",
+                "dtn_custom_gate_2",
+                "dtn_custom_gate_3",
+                "dtn_custom_gate_4",
+                "dtn_custom_gate_5",
+            ]
+        );
+        assert_eq!(provider.active_session_count(), 0);
     }
 }
