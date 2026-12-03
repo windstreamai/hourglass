@@ -28,8 +28,8 @@ use crate::adapters::common::{
     map_reqwest_transport_error, map_upstream_http_status, normalize_windows_workspace_path,
     populate_windows_exec_env, require_valid_sandbox_id, sanitize_windows_guest_env,
     validate_exec_argv, WindowsStdinSource, PS_DELETE_FILE_SCRIPT, PS_EXEC_BOOTSTRAP_SCRIPT,
-    PS_READ_FILE_SCRIPT, PS_WRITE_FILE_SCRIPT, WINDOWS_MAX_INLINE_PAYLOAD_BYTES,
-    WINDOWS_WORKSPACE_ROOT,
+    PS_READ_FILE_SCRIPT, PS_READ_GUEST_ENV_SCRIPT, PS_WRITE_FILE_SCRIPT, PS_WRITE_GUEST_ENV_SCRIPT,
+    WINDOWS_MAX_INLINE_PAYLOAD_BYTES, WINDOWS_MAX_PERSISTED_ENV_BYTES, WINDOWS_WORKSPACE_ROOT,
 };
 use crate::config::{NamespaceWindowsProviderConfig, PricingCatalog};
 use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError};
@@ -68,6 +68,7 @@ struct NamespaceWindowsSession {
     command_endpoint: Option<String>,
     resources: ResourceSpec,
     guest_env: BTreeMap<String, String>,
+    guest_env_loaded: bool,
     accumulated_active_ms: u64,
     active_since: Option<Instant>,
     last_billed_at: Option<Instant>,
@@ -404,6 +405,190 @@ impl NamespaceWindowsProvider {
             .await;
     }
 
+    async fn persist_guest_env_chunked(
+        &self,
+        sandbox_id: &str,
+        command_endpoint: Option<&str>,
+        guest_env: &BTreeMap<String, String>,
+        resources_spec: &ResourceSpec,
+    ) -> Result<u64, HourglassError> {
+        let json_bytes = serde_json::to_vec(guest_env).map_err(|_| {
+            let err = HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::InternalError,
+                DiagnosticStep::Provision,
+            );
+            self.attach_failure_receipt(
+                err,
+                Some(sandbox_id.to_string()),
+                WorkloadMode::Command,
+                SandboxOperation::Create,
+                resources_spec,
+            )
+        })?;
+        if json_bytes.len() > WINDOWS_MAX_PERSISTED_ENV_BYTES {
+            let err = HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::InternalError,
+                DiagnosticStep::Provision,
+            );
+            return Err(self.attach_failure_receipt(
+                err,
+                Some(sandbox_id.to_string()),
+                WorkloadMode::Command,
+                SandboxOperation::Create,
+                resources_spec,
+            ));
+        }
+
+        let argv = build_powershell_encoded_argv(PS_WRITE_GUEST_ENV_SCRIPT);
+        let chunks: Vec<&[u8]> = if json_bytes.is_empty() {
+            vec![&[]]
+        } else {
+            json_bytes
+                .chunks(WINDOWS_MAX_INLINE_PAYLOAD_BYTES)
+                .collect()
+        };
+        let mut total_ms = 0u64;
+        for (idx, chunk) in chunks.into_iter().enumerate() {
+            let mode = if idx == 0 { "truncate" } else { "append" };
+            let mut io_env = BTreeMap::new();
+            io_env.insert("HG_IO_MODE".to_string(), mode.to_string());
+            io_env.insert("HG_IO_B64".to_string(), BASE64_STANDARD.encode(chunk));
+
+            let (parsed, chunk_ms) = self
+                .run_command_rpc(
+                    sandbox_id,
+                    command_endpoint,
+                    &argv,
+                    &io_env,
+                    Some(30_000),
+                    DiagnosticStep::Provision,
+                    SandboxOperation::Create,
+                    resources_spec,
+                )
+                .await?;
+            total_ms = total_ms.saturating_add(chunk_ms);
+            let write_exit = parsed
+                .exit_status
+                .map(|es| es.code)
+                .or(parsed.exit_code)
+                .unwrap_or(0);
+            if write_exit != 0 {
+                let err = HourglassError::provider(
+                    PROVIDER_ID,
+                    FailureCode::Provider5xx,
+                    DiagnosticStep::Provision,
+                );
+                return Err(self.attach_failure_receipt(
+                    err,
+                    Some(sandbox_id.to_string()),
+                    WorkloadMode::Command,
+                    SandboxOperation::Create,
+                    resources_spec,
+                ));
+            }
+        }
+        Ok(total_ms.max(1))
+    }
+
+    async fn load_persisted_guest_env(
+        &self,
+        sandbox_id: &str,
+        command_endpoint: Option<&str>,
+        timeout_ms: Option<u64>,
+        resources_spec: &ResourceSpec,
+    ) -> Result<(BTreeMap<String, String>, u64), HourglassError> {
+        let argv = build_powershell_encoded_argv(PS_READ_GUEST_ENV_SCRIPT);
+        let empty_env = BTreeMap::new();
+        let (parsed, rpc_ms) = self
+            .run_command_rpc(
+                sandbox_id,
+                command_endpoint,
+                &argv,
+                &empty_env,
+                timeout_ms.or(Some(30_000)),
+                DiagnosticStep::Exec,
+                SandboxOperation::Exec,
+                resources_spec,
+            )
+            .await?;
+        let read_exit = parsed
+            .exit_status
+            .map(|es| es.code)
+            .or(parsed.exit_code)
+            .unwrap_or(0);
+        if read_exit != 0 {
+            let err = HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::InternalError,
+                DiagnosticStep::Exec,
+            );
+            return Err(self.attach_failure_receipt(
+                err,
+                Some(sandbox_id.to_string()),
+                WorkloadMode::Command,
+                SandboxOperation::Exec,
+                resources_spec,
+            ));
+        }
+
+        let decoded_stdout =
+            String::from_utf8_lossy(&decode_connect_bytes_field(&parsed.stdout)).into_owned();
+        let trimmed: String = decoded_stdout
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        if trimmed.is_empty() {
+            return Ok((BTreeMap::new(), rpc_ms));
+        }
+        if trimmed.len() > (WINDOWS_MAX_PERSISTED_ENV_BYTES * 4) / 3 + 16 {
+            let err = HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::InternalError,
+                DiagnosticStep::Exec,
+            );
+            return Err(self.attach_failure_receipt(
+                err,
+                Some(sandbox_id.to_string()),
+                WorkloadMode::Command,
+                SandboxOperation::Exec,
+                resources_spec,
+            ));
+        }
+
+        let json_bytes = BASE64_STANDARD.decode(trimmed.as_bytes()).map_err(|_| {
+            let err = HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::InternalError,
+                DiagnosticStep::Exec,
+            );
+            self.attach_failure_receipt(
+                err,
+                Some(sandbox_id.to_string()),
+                WorkloadMode::Command,
+                SandboxOperation::Exec,
+                resources_spec,
+            )
+        })?;
+        let raw_map: BTreeMap<String, String> =
+            serde_json::from_slice(&json_bytes).map_err(|_| {
+                let err = HourglassError::provider(
+                    PROVIDER_ID,
+                    FailureCode::InternalError,
+                    DiagnosticStep::Exec,
+                );
+                self.attach_failure_receipt(
+                    err,
+                    Some(sandbox_id.to_string()),
+                    WorkloadMode::Command,
+                    SandboxOperation::Exec,
+                    resources_spec,
+                )
+            })?;
+        Ok((sanitize_windows_guest_env(&raw_map), rpc_ms))
+    }
+
     async fn ensure_session(
         &self,
         instance_id: &str,
@@ -496,6 +681,7 @@ impl NamespaceWindowsProvider {
             command_endpoint,
             resources,
             guest_env: BTreeMap::new(),
+            guest_env_loaded: fallback_mode != WorkloadMode::Command,
             accumulated_active_ms: 0,
             active_since: should_meter.then_some(now),
             last_billed_at: should_meter.then_some(now),
@@ -644,6 +830,7 @@ impl NamespaceWindowsProvider {
                     command_endpoint: None,
                     resources,
                     guest_env: BTreeMap::new(),
+                    guest_env_loaded: true,
                     accumulated_active_ms: drain_ms.max(1),
                     active_since: None,
                     last_billed_at: None,
@@ -691,6 +878,7 @@ impl NamespaceWindowsProvider {
                     command_endpoint: None,
                     resources,
                     guest_env: BTreeMap::new(),
+                    guest_env_loaded: true,
                     accumulated_active_ms: 0,
                     active_since: Some(now),
                     last_billed_at: Some(now),
@@ -1390,6 +1578,22 @@ impl SandboxProvider for NamespaceWindowsProvider {
             ));
         }
 
+        if req.mode == WorkloadMode::Command && !sanitized_guest_env.is_empty() {
+            if let Err(err) = self
+                .persist_guest_env_chunked(
+                    &instance_id,
+                    command_endpoint.as_deref(),
+                    guest_env_ref,
+                    &effective_resources,
+                )
+                .await
+            {
+                self.best_effort_destroy_instance(&base_url, &token, &instance_id)
+                    .await;
+                return Err(err);
+            }
+        }
+
         let ready_at = Instant::now();
         let provision_ms = u64::try_from(ready_at.saturating_duration_since(started).as_millis())
             .unwrap_or(u64::MAX)
@@ -1404,6 +1608,7 @@ impl SandboxProvider for NamespaceWindowsProvider {
                     command_endpoint,
                     resources: effective_resources.clone(),
                     guest_env: guest_env_ref.clone(),
+                    guest_env_loaded: true,
                     accumulated_active_ms: 0,
                     active_since: Some(ready_at),
                     last_billed_at: Some(ready_at),
@@ -1473,7 +1678,7 @@ impl SandboxProvider for NamespaceWindowsProvider {
             )
         })?;
 
-        let session = match existing_session {
+        let mut session = match existing_session {
             Some(s) => s,
             None => {
                 self.ensure_session(
@@ -1493,6 +1698,29 @@ impl SandboxProvider for NamespaceWindowsProvider {
         )?;
 
         let op_started = Instant::now();
+        let mut load_env_ms = 0u64;
+        if !session.guest_env_loaded {
+            let (recovered_env, env_ms) = self
+                .load_persisted_guest_env(
+                    sandbox_id,
+                    session.command_endpoint.as_deref(),
+                    req.timeout_ms,
+                    &session.resources,
+                )
+                .await?;
+            load_env_ms = env_ms;
+            session.guest_env = recovered_env.clone();
+            session.guest_env_loaded = true;
+            if let Some(existing) = self
+                .sessions
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(sandbox_id)
+            {
+                existing.guest_env = recovered_env;
+                existing.guest_env_loaded = true;
+            }
+        }
         let mut staged_stdin_path: Option<String> = None;
         let mut staging_ms = 0u64;
         if let Some(bytes) = req.stdin.as_deref() {
@@ -1575,7 +1803,10 @@ impl SandboxProvider for NamespaceWindowsProvider {
                 return Err(err);
             }
         };
-        let exec_ms = staging_ms.saturating_add(rpc_exec_ms).max(1);
+        let exec_ms = load_env_ms
+            .saturating_add(staging_ms)
+            .saturating_add(rpc_exec_ms)
+            .max(1);
 
         let metered_ms =
             self.record_active_operation_ms(sandbox_id, op_started, exec_ms, had_session);
@@ -1998,6 +2229,7 @@ impl SandboxProvider for NamespaceWindowsProvider {
                         command_endpoint: recovered_endpoint,
                         resources: resources_spec.clone(),
                         guest_env: BTreeMap::new(),
+                        guest_env_loaded: mode != WorkloadMode::Command,
                         accumulated_active_ms: u64::from(is_inactive),
                         active_since: should_start_meter.then_some(now),
                         last_billed_at: should_start_meter.then_some(now),
@@ -2548,7 +2780,11 @@ mod tests {
                 assert_eq!(cmd_arr[3], "-EncodedCommand");
                 let decoded_ps = decode_powershell_utf16le_b64(cmd_arr[4].as_str().unwrap())
                     .expect("valid UTF-16LE PowerShell script");
-                let env_obj = v["command"]["env"].as_object().expect("command env map");
+                let default_env = serde_json::Map::new();
+                let env_obj = v["command"]
+                    .get("env")
+                    .and_then(|e| e.as_object())
+                    .unwrap_or(&default_env);
 
                 if decoded_ps == PS_WRITE_FILE_SCRIPT {
                     let guest_path = env_obj["HG_IO_PATH"].as_str().unwrap().to_string();
@@ -2560,6 +2796,39 @@ mod tests {
                     ResponseTemplate::new(200).set_body_json(json!({
                         "exitStatus": { "code": 0 },
                         "stdout": ""
+                    }))
+                } else if decoded_ps == PS_WRITE_GUEST_ENV_SCRIPT {
+                    let mode = env_obj
+                        .get("HG_IO_MODE")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("truncate");
+                    let raw_bytes = BASE64_STANDARD
+                        .decode(env_obj["HG_IO_B64"].as_str().unwrap().as_bytes())
+                        .unwrap();
+                    let mut store = self.0.lock().unwrap();
+                    if mode == "append" {
+                        store
+                            .entry("__guest_env__.json".to_string())
+                            .or_default()
+                            .extend_from_slice(&raw_bytes);
+                    } else {
+                        store.insert("__guest_env__.json".to_string(), raw_bytes);
+                    }
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "exitStatus": { "code": 0 },
+                        "stdout": ""
+                    }))
+                } else if decoded_ps == PS_READ_GUEST_ENV_SCRIPT {
+                    let stdout_b64 = match self.0.lock().unwrap().get("__guest_env__.json") {
+                        Some(bytes) => {
+                            let inner_b64 = BASE64_STANDARD.encode(bytes);
+                            BASE64_STANDARD.encode(inner_b64.as_bytes())
+                        }
+                        None => String::new(),
+                    };
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "exitStatus": { "code": 0 },
+                        "stdout": stdout_b64
                     }))
                 } else if decoded_ps == PS_READ_FILE_SCRIPT {
                     let guest_path = env_obj["HG_IO_PATH"].as_str().unwrap();
@@ -2825,7 +3094,11 @@ mod tests {
                 let cmd_arr = v["command"]["command"].as_array().unwrap();
                 let decoded_ps =
                     decode_powershell_utf16le_b64(cmd_arr[4].as_str().unwrap()).unwrap();
-                let env_obj = v["command"]["env"].as_object().unwrap();
+                let default_env = serde_json::Map::new();
+                let env_obj = v["command"]
+                    .get("env")
+                    .and_then(|e| e.as_object())
+                    .unwrap_or(&default_env);
                 if decoded_ps == PS_READ_FILE_SCRIPT {
                     let inner_b64 = BASE64_STANDARD.encode(b"ns-canon-ok");
                     ResponseTemplate::new(200).set_body_json(json!({
@@ -3061,7 +3334,11 @@ mod tests {
                 let cmd_arr = v["command"]["command"].as_array().expect("command argv");
                 let decoded_ps = decode_powershell_utf16le_b64(cmd_arr[4].as_str().unwrap())
                     .expect("valid UTF-16LE PowerShell script");
-                let env_obj = v["command"]["env"].as_object().expect("command env map");
+                let default_env = serde_json::Map::new();
+                let env_obj = v["command"]
+                    .get("env")
+                    .and_then(|e| e.as_object())
+                    .unwrap_or(&default_env);
 
                 assert!(
                     env_obj.values().all(|val| {
@@ -4241,5 +4518,269 @@ mod tests {
         assert_eq!(st_missing_2.data.state, SandboxState::Pending);
         assert_eq!(st_missing_2.data.active_duration_ms, Some(frozen_active));
         assert_eq!(st_missing_2.receipt.resources.vcpu_seconds, 0.0);
+    }
+
+    #[tokio::test]
+    async fn namespace_windows_persists_create_env_across_cold_providers_and_preserves_embedded_argv_literals(
+    ) {
+        type CapturedExecCall = (String, Vec<String>, BTreeMap<String, String>);
+        let server = MockServer::start().await;
+        let create_seq = Arc::new(Mutex::new(0usize));
+        let persisted_env_files: Arc<Mutex<BTreeMap<String, Vec<u8>>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+        let destroyed_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_exec_calls: Arc<Mutex<Vec<CapturedExecCall>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let fail_env_write = Arc::new(Mutex::new(false));
+
+        struct EnvCreateResp(Arc<Mutex<usize>>);
+        impl Respond for EnvCreateResp {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                // Command mode with empty entrypoint sends empty `applications` on CreateInstance.
+                assert!(v.get("applications").is_none());
+                let mut g = self.0.lock().unwrap();
+                *g += 1;
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "metadata": {
+                        "instanceId": format!("nsc_cold_env_{}", *g),
+                        "status": "READY"
+                    }
+                }))
+            }
+        }
+
+        struct EnvDescribeResp(Arc<Mutex<Vec<String>>>);
+        impl Respond for EnvDescribeResp {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let id = v["instanceId"].as_str().unwrap_or("");
+                let st = if self.0.lock().unwrap().iter().any(|d| d == id) {
+                    "DESTROYED"
+                } else {
+                    "READY"
+                };
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "metadata": { "instanceId": id, "status": st }
+                }))
+            }
+        }
+
+        struct EnvDestroyResp(Arc<Mutex<Vec<String>>>);
+        impl Respond for EnvDestroyResp {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let id = v["instanceId"].as_str().unwrap().to_string();
+                self.0.lock().unwrap().push(id);
+                ResponseTemplate::new(200).set_body_json(json!({}))
+            }
+        }
+
+        struct EnvCmdResp {
+            env_files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+            exec_calls: Arc<Mutex<Vec<CapturedExecCall>>>,
+            fail_env_write: Arc<Mutex<bool>>,
+        }
+        impl Respond for EnvCmdResp {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let instance_id = v["instanceId"].as_str().unwrap().to_string();
+                let cmd_arr = v["command"]["command"].as_array().unwrap();
+                let decoded_ps =
+                    decode_powershell_utf16le_b64(cmd_arr[4].as_str().unwrap()).unwrap();
+                let default_env = serde_json::Map::new();
+                let env_obj = v["command"]
+                    .get("env")
+                    .and_then(|e| e.as_object())
+                    .unwrap_or(&default_env);
+
+                if decoded_ps == PS_WRITE_GUEST_ENV_SCRIPT {
+                    if *self.fail_env_write.lock().unwrap() {
+                        return ResponseTemplate::new(503).set_body_string("command service busy");
+                    }
+                    let mode = env_obj
+                        .get("HG_IO_MODE")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("truncate");
+                    let chunk = BASE64_STANDARD
+                        .decode(env_obj["HG_IO_B64"].as_str().unwrap().as_bytes())
+                        .unwrap();
+                    let mut store = self.env_files.lock().unwrap();
+                    if mode == "append" {
+                        store
+                            .entry(instance_id)
+                            .or_default()
+                            .extend_from_slice(&chunk);
+                    } else {
+                        store.insert(instance_id, chunk);
+                    }
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "exitStatus": { "code": 0 },
+                        "stdout": ""
+                    }))
+                } else if decoded_ps == PS_READ_GUEST_ENV_SCRIPT {
+                    let stdout_b64 = match self.env_files.lock().unwrap().get(&instance_id) {
+                        Some(bytes) => {
+                            let inner_b64 = BASE64_STANDARD.encode(bytes);
+                            BASE64_STANDARD.encode(inner_b64.as_bytes())
+                        }
+                        None => String::new(),
+                    };
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "exitStatus": { "code": 0 },
+                        "stdout": stdout_b64
+                    }))
+                } else {
+                    assert_eq!(decoded_ps, PS_EXEC_BOOTSTRAP_SCRIPT);
+                    let exe = env_obj["HG_EXEC_EXE"].as_str().unwrap().to_string();
+                    let parsed_args = parse_command_line_to_argv_w_for_test(
+                        env_obj["HG_EXEC_ARGS_LINE"].as_str().unwrap_or(""),
+                    );
+                    let flat_env: BTreeMap<String, String> = env_obj
+                        .iter()
+                        .map(|(k, val)| (k.clone(), val.as_str().unwrap().to_string()))
+                        .collect();
+                    self.exec_calls
+                        .lock()
+                        .unwrap()
+                        .push((exe, parsed_args, flat_env));
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "exitStatus": { "code": 0 },
+                        "stdout": BASE64_STANDARD.encode(b"exec-ok")
+                    }))
+                }
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path(CREATE_INSTANCE_PATH))
+            .and(bearer_token(TEST_NS_WIN_TOKEN))
+            .respond_with(EnvCreateResp(Arc::clone(&create_seq)))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path(DESCRIBE_INSTANCE_PATH))
+            .and(bearer_token(TEST_NS_WIN_TOKEN))
+            .respond_with(EnvDescribeResp(Arc::clone(&destroyed_ids)))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path(DESTROY_INSTANCE_PATH))
+            .and(bearer_token(TEST_NS_WIN_TOKEN))
+            .respond_with(EnvDestroyResp(Arc::clone(&destroyed_ids)))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path(RUN_COMMAND_PATH))
+            .and(bearer_token(TEST_NS_WIN_TOKEN))
+            .respond_with(EnvCmdResp {
+                env_files: Arc::clone(&persisted_env_files),
+                exec_calls: Arc::clone(&captured_exec_calls),
+                fail_env_write: Arc::clone(&fail_env_write),
+            })
+            .mount(&server)
+            .await;
+
+        // 1. Create Command-mode sandbox on `provider_create` with `--env` variables (> 16 KiB total to verify chunking!).
+        let large_val = "v".repeat(20_000);
+        let provider_create = build_test_provider(server.uri());
+        let mut create_req = CreateSandboxRequest::command("windows-server-2022");
+        create_req
+            .env
+            .insert("CREATE_SECRET", DEFAULT_CANARY_SECRET);
+        create_req.env.insert("LARGE_CREATE_VAR", &large_val);
+        create_req.env.insert("OVERRIDE_TARGET", "from_create");
+        create_req
+            .env
+            .insert("hg_exec_smuggled", "must_be_filtered");
+
+        let created = provider_create
+            .create(&create_req)
+            .await
+            .expect("create with persisted guest env");
+        assert_no_canary_leak(
+            &created,
+            DEFAULT_CANARY_SECRET,
+            "create receipt canary scrubbing",
+        );
+        let sbx_id = created.data.sandbox_id;
+        drop(provider_create);
+
+        // 2. Construct a completely fresh `NamespaceWindowsProvider` (simulating a separate CLI invocation),
+        //    even calling `status()` first before `exec()`, and verify create-time env + embedded argv preservation!
+        let provider_cold = build_test_provider(server.uri());
+        assert_eq!(provider_cold.active_session_count(), 0);
+        let cold_status = provider_cold.status(&sbx_id).await.expect("cold status");
+        assert_eq!(cold_status.data.state, SandboxState::Running);
+
+        let py_source = "import json; print('/workspace/test.txt')";
+        let json_literal = r#"{"file":"/workspace/test.txt","escaped":"\t\n\"ok\""}"#;
+        let mut exec_req = ExecRequest::new([
+            "python.exe",
+            "-c",
+            py_source,
+            json_literal,
+            "/workspace/scripts/input.py",
+        ]);
+        exec_req.env.insert("override_target", "from_exec_override");
+        exec_req.env.insert("EXEC_ONLY_VAR", "exec_val");
+
+        let exec_out = provider_cold
+            .exec(&sbx_id, &exec_req)
+            .await
+            .expect("cold provider exec");
+        assert_eq!(exec_out.data.stdout_utf8_lossy(), "exec-ok");
+        assert_no_canary_leak(
+            &exec_out,
+            DEFAULT_CANARY_SECRET,
+            "cold exec receipt canary scrubbing",
+        );
+
+        let calls = captured_exec_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        let (exe, args, env_sent) = &calls[0];
+        assert_eq!(exe, "python.exe");
+        assert_eq!(
+            args,
+            &vec![
+                "-c".to_string(),
+                py_source.to_string(),
+                json_literal.to_string(),
+                r"C:\workspace\scripts\input.py".to_string(),
+            ],
+            "interpreter source and JSON literal must stay byte-for-byte intact while standalone /workspace/<rel> token converts"
+        );
+        assert_eq!(
+            env_sent.get("CREATE_SECRET").map(String::as_str),
+            Some(DEFAULT_CANARY_SECRET)
+        );
+        assert_eq!(
+            env_sent.get("LARGE_CREATE_VAR").map(String::as_str),
+            Some(large_val.as_str())
+        );
+        assert_eq!(
+            env_sent.get("override_target").map(String::as_str),
+            Some("from_exec_override")
+        );
+        assert!(!env_sent.contains_key("OVERRIDE_TARGET"));
+        assert_eq!(
+            env_sent.get("EXEC_ONLY_VAR").map(String::as_str),
+            Some("exec_val")
+        );
+        assert!(!env_sent.contains_key("hg_exec_smuggled"));
+
+        // 3. Failure persisting create-time env destroys the allocated VM via DestroyInstance!
+        *fail_env_write.lock().unwrap() = true;
+        let fail_err = provider_cold.create(&create_req).await.unwrap_err();
+        assert_eq!(fail_err.failure_code(), FailureCode::Provider5xx);
+        assert_eq!(fail_err.diagnostic_step(), DiagnosticStep::Provision);
+        assert_error_no_canary_leak(&fail_err, DEFAULT_CANARY_SECRET, "env write failure");
+        assert_eq!(
+            destroyed_ids.lock().unwrap().as_slice(),
+            &["nsc_cold_env_2"]
+        );
     }
 }

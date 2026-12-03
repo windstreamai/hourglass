@@ -4802,4 +4802,84 @@ mod tests {
         assert_eq!(st_missing_2.data.active_duration_ms, Some(frozen_active));
         assert_eq!(st_missing_2.receipt.resources.vcpu_seconds, 0.0);
     }
+
+    #[tokio::test]
+    async fn daytona_windows_preserves_embedded_interpreter_source_and_json_literals_while_converting_whole_path_tokens(
+    ) {
+        type CapturedArgv = (String, Vec<String>);
+        let server = MockServer::start().await;
+        let captured: Arc<Mutex<Vec<CapturedArgv>>> = Arc::new(Mutex::new(Vec::new()));
+
+        Mock::given(method("POST"))
+            .and(path("/api/sandbox"))
+            .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "dtn_argv_preserve_01",
+                "state": "started",
+                "snapshot": "windows-small"
+            })))
+            .mount(&server)
+            .await;
+
+        struct ArgvCaptureResponder(Arc<Mutex<Vec<CapturedArgv>>>);
+        impl Respond for ArgvCaptureResponder {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let cmd_line = v["command"].as_str().unwrap();
+                let ps_tokens = parse_command_line_to_argv_w_for_test(cmd_line);
+                let decoded_ps = decode_powershell_utf16le_b64(&ps_tokens[4]).unwrap();
+                assert_eq!(decoded_ps, PS_EXEC_BOOTSTRAP_SCRIPT);
+                let exe = v["env"]["HG_EXEC_EXE"].as_str().unwrap().to_string();
+                let parsed_args = parse_command_line_to_argv_w_for_test(
+                    v["env"]["HG_EXEC_ARGS_LINE"].as_str().unwrap_or(""),
+                );
+                self.0.lock().unwrap().push((exe, parsed_args));
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "exitCode": 0,
+                    "result": "argv-ok"
+                }))
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path("/toolbox/dtn_argv_preserve_01/process/execute"))
+            .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+            .respond_with(ArgvCaptureResponder(Arc::clone(&captured)))
+            .mount(&server)
+            .await;
+
+        let provider = daytona_windows_for(&server.uri());
+        let created = provider
+            .create(&CreateSandboxRequest::command("windows-small"))
+            .await
+            .expect("create daytona_windows");
+
+        let py_source = "import pathlib; print('/workspace/test.txt')";
+        let json_literal = r#"{"input":"/workspace/test.txt","tab":"\t","quote":"\"x\""}"#;
+        let exec_req = ExecRequest::new([
+            "python.exe",
+            "-c",
+            py_source,
+            json_literal,
+            "/workspace/data/test.txt",
+        ]);
+        let out = provider
+            .exec(&created.data.sandbox_id, &exec_req)
+            .await
+            .expect("exec python source + json literal");
+        assert_eq!(out.data.stdout_utf8_lossy(), "argv-ok");
+
+        let recorded = captured.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, "python.exe");
+        assert_eq!(
+            recorded[0].1,
+            vec![
+                "-c".to_string(),
+                py_source.to_string(),
+                json_literal.to_string(),
+                r"C:\workspace\data\test.txt".to_string(),
+            ]
+        );
+    }
 }

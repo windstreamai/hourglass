@@ -210,6 +210,9 @@ pub(crate) const WINDOWS_WORKSPACE_ROOT: &str = r"C:\workspace";
 /// `32,767`-UTF-16-code-unit `SetEnvironmentVariableW` limit).
 pub(crate) const WINDOWS_MAX_INLINE_PAYLOAD_BYTES: usize = 16 * 1024;
 
+/// Maximum serialized JSON byte size for create-time Windows guest environment persistence (`1 MiB`).
+pub(crate) const WINDOWS_MAX_PERSISTED_ENV_BYTES: usize = 1024 * 1024;
+
 /// Shared Win32 handle-based, no-reparse `kernel32.dll` P/Invoke preamble (`System.Reflection.Emit`,
 /// zero `csc.exe` disk compilation) used by all Windows guest file I/O scripts so every ancestor
 /// directory from `C:\workspace` down is opened with `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT`
@@ -434,6 +437,48 @@ try {\n\
 }\n\
 exit 0"
 );
+
+/// Constant zero-interpolation PowerShell script persisting create-time `Command`-mode guest
+/// environment JSON chunks (`HG_IO_B64` + `HG_IO_MODE`) into `%LOCALAPPDATA%\Hourglass\guest_env.json`
+/// inside the Windows guest VM so stateless CLI / separate provider sessions retain `--env` without
+/// writing secrets to the host filesystem.
+pub(crate) const PS_WRITE_GUEST_ENV_SCRIPT: &str = "\
+$ErrorActionPreference = 'Stop'\n\
+$b64 = [Environment]::GetEnvironmentVariable('HG_IO_B64')\n\
+$mode = [Environment]::GetEnvironmentVariable('HG_IO_MODE')\n\
+[Environment]::SetEnvironmentVariable('HG_IO_B64', $null)\n\
+[Environment]::SetEnvironmentVariable('HG_IO_MODE', $null)\n\
+if ($null -eq $b64) { $b64 = '' }\n\
+$lad = [Environment]::GetFolderPath('LocalApplicationData')\n\
+if ([string]::IsNullOrEmpty($lad)) { $lad = 'C:\\ProgramData' }\n\
+$dir = Join-Path $lad 'Hourglass'\n\
+[void][System.IO.Directory]::CreateDirectory($dir)\n\
+$file = Join-Path $dir 'guest_env.json'\n\
+$bytes = [Convert]::FromBase64String($b64)\n\
+$fm = if ($mode -eq 'append') { [System.IO.FileMode]::Append } else { [System.IO.FileMode]::Create }\n\
+$fs = New-Object System.IO.FileStream($file, $fm, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)\n\
+try {\n\
+    if ($bytes.Length -gt 0) { $fs.Write($bytes, 0, $bytes.Length) }\n\
+    $fs.Flush()\n\
+} finally {\n\
+    $fs.Dispose()\n\
+}\n\
+exit 0";
+
+/// Constant zero-interpolation PowerShell script reading `%LOCALAPPDATA%\Hourglass\guest_env.json`
+/// (bounded to `<= 1 MiB`) as standard base64 on `stdout` so cold provider instances recover
+/// create-time `Command`-mode guest environment variables across separate invocations.
+pub(crate) const PS_READ_GUEST_ENV_SCRIPT: &str = "\
+$ErrorActionPreference = 'Stop'\n\
+$lad = [Environment]::GetFolderPath('LocalApplicationData')\n\
+if ([string]::IsNullOrEmpty($lad)) { $lad = 'C:\\ProgramData' }\n\
+$file = Join-Path (Join-Path $lad 'Hourglass') 'guest_env.json'\n\
+if (-not [System.IO.File]::Exists($file)) { exit 0 }\n\
+$fi = New-Object System.IO.FileInfo($file)\n\
+if ($fi.Length -gt 1048576) { exit 2 }\n\
+$bytes = [System.IO.File]::ReadAllBytes($file)\n\
+[Console]::Write([Convert]::ToBase64String($bytes))\n\
+exit 0";
 
 /// Constant zero-interpolation PowerShell bootstrap executing `HG_EXEC_EXE` + `HG_EXEC_ARGS_LINE`
 /// in `HG_EXEC_CWD` via `.NET [System.Diagnostics.Process]` after removing all `HG_EXEC_*`
@@ -806,18 +851,22 @@ pub(crate) fn map_windows_workspace_cwd(raw_cwd: Option<&str>) -> String {
     }
 }
 
-/// Rewrites standalone `/workspace` prefixes in an `exec` argument token to `C:\workspace`,
-/// converting `/` separators under `/workspace/...` to `\`.
+/// Rewrites standalone whole-token `/workspace` or `/workspace/<rel>` path arguments to
+/// `C:\workspace` / `C:\workspace\<rel>` while preserving embedded interpreter source
+/// (`python.exe -c "print('/workspace/test.txt')"`), PowerShell scripts, and JSON or other
+/// structured literal arguments verbatim.
 pub(crate) fn rewrite_windows_workspace_arg(arg: &str) -> String {
-    const PREFIX: &str = "/workspace";
-    if !arg.contains(PREFIX) {
-        return arg.to_string();
-    }
     if arg == "/workspace" || arg == "/workspace/" {
         return WINDOWS_WORKSPACE_ROOT.to_string();
     }
     if let Some(rest) = arg.strip_prefix("/workspace/") {
-        if !rest.contains(['\'', '"', ';', '|', '&', '\r', '\n']) {
+        if !rest.chars().any(|c| {
+            (c as u32) <= 0x1F
+                || matches!(
+                    c,
+                    '\'' | '"' | ';' | '|' | '&' | '<' | '>' | ':' | '?' | '*' | '`'
+                )
+        }) {
             let trimmed = rest.trim_end_matches('/');
             return if trimmed.is_empty() {
                 WINDOWS_WORKSPACE_ROOT.to_string()
@@ -826,55 +875,7 @@ pub(crate) fn rewrite_windows_workspace_arg(arg: &str) -> String {
             };
         }
     }
-
-    let mut out = String::with_capacity(arg.len() + 16);
-    let mut cursor = 0;
-    while let Some(rel_idx) = arg[cursor..].find(PREFIX) {
-        let idx = cursor + rel_idx;
-        let after_idx = idx + PREFIX.len();
-
-        let prev_ok = if idx == 0 {
-            true
-        } else {
-            let prev = arg[..idx].chars().next_back().unwrap_or(' ');
-            !(prev.is_ascii_alphanumeric() || matches!(prev, '_' | '.' | '-' | '/' | '\\' | ':'))
-        };
-        let next_ok = if after_idx == arg.len() {
-            true
-        } else {
-            let next = arg[after_idx..].chars().next().unwrap_or(' ');
-            next == '/' || !(next.is_ascii_alphanumeric() || matches!(next, '_' | '.' | '-'))
-        };
-
-        if prev_ok && next_ok {
-            out.push_str(&arg[cursor..idx]);
-            out.push_str(WINDOWS_WORKSPACE_ROOT);
-            if after_idx < arg.len() && arg.as_bytes()[after_idx] == b'/' {
-                let mut path_end = after_idx;
-                for (off, ch) in arg[after_idx..].char_indices() {
-                    if ch.is_whitespace()
-                        || matches!(ch, '\'' | '"' | ';' | '|' | '&' | ')' | '(' | ',' | '`')
-                    {
-                        break;
-                    }
-                    path_end = after_idx + off + ch.len_utf8();
-                }
-                let suffix = &arg[after_idx..path_end];
-                if suffix != "/" {
-                    out.push_str(&suffix.replace('/', r"\"));
-                }
-                cursor = path_end;
-            } else {
-                cursor = after_idx;
-            }
-        } else {
-            let step = arg[idx..].chars().next().map(char::len_utf8).unwrap_or(1);
-            out.push_str(&arg[cursor..idx + step]);
-            cursor = idx + step;
-        }
-    }
-    out.push_str(&arg[cursor..]);
-    out
+    arg.to_string()
 }
 
 /// Quotes a single Windows command-line argument token per the Win32 `CommandLineToArgvW` /
@@ -1518,8 +1519,20 @@ mod tests {
             r"C:\workspace\a\b.ps1"
         );
         assert_eq!(
+            rewrite_windows_workspace_arg("/workspace/my dir/file.txt"),
+            r"C:\workspace\my dir\file.txt"
+        );
+        assert_eq!(
             rewrite_windows_workspace_arg("Get-Content '/workspace/a/b.txt'"),
-            r"Get-Content 'C:\workspace\a\b.txt'"
+            "Get-Content '/workspace/a/b.txt'"
+        );
+        assert_eq!(
+            rewrite_windows_workspace_arg("print('/workspace/test.txt')"),
+            "print('/workspace/test.txt')"
+        );
+        assert_eq!(
+            rewrite_windows_workspace_arg(r#"{"path":"/workspace/test.txt"}"#),
+            r#"{"path":"/workspace/test.txt"}"#
         );
         assert_eq!(rewrite_windows_workspace_arg("/c"), "/c");
 
@@ -1565,6 +1578,18 @@ mod tests {
         assert!(decoded_del.contains("SetFileInformationByHandle"));
         assert!(decoded_del.contains("GetFinalPathNameByHandleW"));
         assert!(del_argv[4].len() < 16_000);
+
+        let write_env_argv = build_powershell_encoded_argv(PS_WRITE_GUEST_ENV_SCRIPT);
+        let decoded_write_env = decode_powershell_utf16le_b64(&write_env_argv[4])
+            .expect("decode PS_WRITE_GUEST_ENV_SCRIPT");
+        assert_eq!(decoded_write_env, PS_WRITE_GUEST_ENV_SCRIPT);
+        assert!(decoded_write_env.contains("guest_env.json"));
+
+        let read_env_argv = build_powershell_encoded_argv(PS_READ_GUEST_ENV_SCRIPT);
+        let decoded_read_env = decode_powershell_utf16le_b64(&read_env_argv[4])
+            .expect("decode PS_READ_GUEST_ENV_SCRIPT");
+        assert_eq!(decoded_read_env, PS_READ_GUEST_ENV_SCRIPT);
+        assert!(decoded_read_env.contains("1048576"));
 
         assert_eq!(WINDOWS_MAX_INLINE_PAYLOAD_BYTES, 16 * 1024);
         let max_b64 = BASE64_STANDARD.encode(vec![0xABu8; WINDOWS_MAX_INLINE_PAYLOAD_BYTES]);
@@ -1621,6 +1646,7 @@ mod tests {
         let raw_argv = vec![
             "/workspace/bin/runner.exe".to_string(),
             "".to_string(),
+            "/workspace/in/data.json".to_string(),
             r#"{"msg":"hello \"world\"","path":"/workspace/in/data.json"}"#.to_string(),
             r"C:\workspace\trailing space\".to_string(),
         ];
@@ -1650,7 +1676,8 @@ mod tests {
             parsed_tail,
             vec![
                 "".to_string(),
-                r#"{"msg":"hello \"world\"","path":"C:\workspace\in\data.json"}"#.to_string(),
+                r"C:\workspace\in\data.json".to_string(),
+                r#"{"msg":"hello \"world\"","path":"/workspace/in/data.json"}"#.to_string(),
                 r"C:\workspace\trailing space\".to_string(),
             ]
         );
