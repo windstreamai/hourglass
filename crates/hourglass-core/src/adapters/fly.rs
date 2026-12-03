@@ -119,6 +119,13 @@ pub fn normalize_fly_guest(spec: &ResourceSpec, preferred_kind: FlyCpuKind) -> F
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FlyDrainState {
+    None,
+    Ambiguous,
+    Confirmed,
+}
+
 #[derive(Debug, Clone)]
 struct FlySandboxSession {
     app_name: String,
@@ -127,9 +134,34 @@ struct FlySandboxSession {
     mode: WorkloadMode,
     resources: ResourceSpec,
     drain_grace_secs: u64,
-    draining: bool,
+    draining: FlyDrainState,
+    pre_drain_state: FlyDrainState,
+    in_flight_drains: usize,
     created_at: Instant,
     last_billed_at: Instant,
+}
+
+struct DrainInFlightGuard<'a> {
+    sessions: &'a RwLock<HashMap<String, FlySandboxSession>>,
+    sandbox_id: &'a str,
+    completed: bool,
+}
+
+impl Drop for DrainInFlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        if let Ok(mut guard) = self.sessions.write() {
+            if let Some(entry) = guard.get_mut(self.sandbox_id) {
+                entry.in_flight_drains = entry.in_flight_drains.saturating_sub(1);
+                if entry.draining != FlyDrainState::Confirmed {
+                    entry.draining = FlyDrainState::Ambiguous;
+                    entry.pre_drain_state = FlyDrainState::Ambiguous;
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -987,7 +1019,9 @@ impl SandboxProvider for FlyProvider {
             mode: req.mode,
             resources: provisioned_resources.clone(),
             drain_grace_secs: req.drain_grace_secs.unwrap_or(DEFAULT_DRAIN_GRACE_SECS),
-            draining: false,
+            draining: FlyDrainState::None,
+            pre_drain_state: FlyDrainState::None,
+            in_flight_drains: 0,
             created_at: ready_at,
             last_billed_at: ready_at,
         };
@@ -1459,6 +1493,27 @@ impl SandboxProvider for FlyProvider {
         })?;
 
         let base_state = map_fly_machine_state(&machine.state);
+        if base_state == SandboxState::Running
+            && session.draining == FlyDrainState::Ambiguous
+            && session.in_flight_drains == 0
+        {
+            if let Ok(mut guard) = self.sessions.write() {
+                if let Some(entry) = guard.get_mut(sandbox_id) {
+                    if entry.draining == FlyDrainState::Ambiguous && entry.in_flight_drains == 0 {
+                        entry.draining = FlyDrainState::None;
+                        entry.pre_drain_state = FlyDrainState::None;
+                    }
+                }
+            }
+        }
+
+        let effective_draining = self
+            .sessions
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(sandbox_id).map(|entry| entry.draining))
+            .unwrap_or(session.draining);
+
         let (raw_exit_code, oom_killed) = extract_latest_exit_metadata(&machine.events);
         let exit_code = if base_state == SandboxState::Running {
             None
@@ -1478,7 +1533,11 @@ impl SandboxProvider for FlyProvider {
         } else if session.mode == WorkloadMode::Worker && base_state == SandboxState::Stopped {
             match exit_code {
                 Some(code) if code != 0 => {
-                    if session.draining && (code == 143 || code == 137) {
+                    if matches!(
+                        effective_draining,
+                        FlyDrainState::Confirmed | FlyDrainState::Ambiguous
+                    ) && (code == 143 || code == 137)
+                    {
                         (SandboxState::Stopped, None)
                     } else if code == 137 {
                         (SandboxState::Failed, Some(FailureCode::OomKilled))
@@ -1557,6 +1616,7 @@ impl SandboxProvider for FlyProvider {
             &session.resources,
         )?;
 
+        let prev_draining = session.draining;
         {
             let mut guard = self.sessions.write().map_err(|_| {
                 let err = HourglassError::provider(
@@ -1574,9 +1634,24 @@ impl SandboxProvider for FlyProvider {
                 )
             })?;
             if let Some(entry) = guard.get_mut(sandbox_id) {
-                entry.draining = true;
+                if entry.in_flight_drains == 0 {
+                    entry.pre_drain_state = entry.draining;
+                }
+                entry.in_flight_drains = entry.in_flight_drains.saturating_add(1);
+                entry.draining = if entry.draining == FlyDrainState::Confirmed
+                    || prev_draining == FlyDrainState::Confirmed
+                {
+                    FlyDrainState::Confirmed
+                } else {
+                    FlyDrainState::Ambiguous
+                };
             }
         }
+        let mut drain_guard = DrainInFlightGuard {
+            sessions: &self.sessions,
+            sandbox_id,
+            completed: false,
+        };
 
         let stop_url = format!(
             "{}/apps/{}/machines/{}/stop",
@@ -1588,7 +1663,7 @@ impl SandboxProvider for FlyProvider {
         };
 
         let started_at = Instant::now();
-        if let Err(err) = self
+        match self
             .send_fly_request(
                 &target,
                 Method::POST,
@@ -1601,18 +1676,48 @@ impl SandboxProvider for FlyProvider {
             )
             .await
         {
-            let drain_ms = elapsed_ms_at_least_one(started_at, Instant::now());
-            return Err(self.attach_failure_receipt(
-                err,
-                Some(sandbox_id.to_string()),
-                session.mode,
-                SandboxOperation::Drain,
-                &session.resources,
-                ReceiptTimings {
-                    drain_ms: Some(drain_ms),
-                    ..ReceiptTimings::default()
-                },
-            ));
+            Ok(_) => {
+                if let Ok(mut guard) = self.sessions.write() {
+                    if let Some(entry) = guard.get_mut(sandbox_id) {
+                        entry.in_flight_drains = entry.in_flight_drains.saturating_sub(1);
+                        entry.draining = FlyDrainState::Confirmed;
+                        entry.pre_drain_state = FlyDrainState::Confirmed;
+                    }
+                    drain_guard.completed = true;
+                }
+            }
+            Err(err) => {
+                if let Ok(mut guard) = self.sessions.write() {
+                    if let Some(entry) = guard.get_mut(sandbox_id) {
+                        entry.in_flight_drains = entry.in_flight_drains.saturating_sub(1);
+                        if entry.draining != FlyDrainState::Confirmed {
+                            if err.upstream_status.is_some()
+                                || err.code == FailureCode::NetworkBlocked
+                            {
+                                if entry.in_flight_drains == 0 {
+                                    entry.draining = entry.pre_drain_state;
+                                }
+                            } else {
+                                entry.draining = FlyDrainState::Ambiguous;
+                                entry.pre_drain_state = FlyDrainState::Ambiguous;
+                            }
+                        }
+                    }
+                    drain_guard.completed = true;
+                }
+                let drain_ms = elapsed_ms_at_least_one(started_at, Instant::now());
+                return Err(self.attach_failure_receipt(
+                    err,
+                    Some(sandbox_id.to_string()),
+                    session.mode,
+                    SandboxOperation::Drain,
+                    &session.resources,
+                    ReceiptTimings {
+                        drain_ms: Some(drain_ms),
+                        ..ReceiptTimings::default()
+                    },
+                ));
+            }
         }
 
         let now = Instant::now();
@@ -2038,6 +2143,7 @@ mod tests {
         machines: BTreeMap<(String, String), MockFlyMachineRecord>,
         requests: Vec<RecordedFlyRequest>,
         faults: Vec<FaultRule>,
+        stop_delay: Option<(Duration, bool)>,
     }
 
     impl StatefulMockFlyServer {
@@ -2057,6 +2163,14 @@ mod tests {
                 .expect("mock state lock")
                 .faults
                 .push(rule);
+        }
+
+        fn clear_faults(&self) {
+            self.state.lock().expect("mock state lock").faults.clear();
+        }
+
+        fn set_stop_delay(&self, delay: Option<(Duration, bool)>) {
+            self.state.lock().expect("mock state lock").stop_delay = delay;
         }
 
         fn recorded_requests(&self) -> Vec<RecordedFlyRequest> {
@@ -2258,22 +2372,31 @@ mod tests {
                 }
                 // POST /v1/apps/{app}/machines/{id}/stop
                 ("POST", ["v1", "apps", app, "machines", id, "stop"]) => {
+                    let stop_delay = state.stop_delay;
                     let Some(machine) = state
                         .machines
                         .get_mut(&((*app).to_string(), (*id).to_string()))
                     else {
                         return ResponseTemplate::new(404);
                     };
-                    machine.state = "stopping".to_string();
-                    machine.last_stop_signal = body_json
-                        .as_ref()
-                        .and_then(|b| b["signal"].as_str())
-                        .map(str::to_string);
-                    machine.last_stop_timeout = body_json
-                        .as_ref()
-                        .and_then(|b| b["timeout"].as_str())
-                        .map(str::to_string);
-                    ResponseTemplate::new(200).set_body_json(json!({ "ok": true }))
+                    let accept_stop = stop_delay.map(|(_, accept)| accept).unwrap_or(true);
+                    if accept_stop {
+                        machine.state = "stopping".to_string();
+                        machine.last_stop_signal = body_json
+                            .as_ref()
+                            .and_then(|b| b["signal"].as_str())
+                            .map(str::to_string);
+                        machine.last_stop_timeout = body_json
+                            .as_ref()
+                            .and_then(|b| b["timeout"].as_str())
+                            .map(str::to_string);
+                    }
+                    let resp = ResponseTemplate::new(200).set_body_json(json!({ "ok": true }));
+                    if let Some((delay, _)) = stop_delay {
+                        resp.set_delay(delay)
+                    } else {
+                        resp
+                    }
                 }
                 // DELETE /v1/apps/{app}/machines/{id}
                 ("DELETE", ["v1", "apps", app, "machines", id]) => {
@@ -3107,5 +3230,181 @@ mod tests {
         assert_eq!(clean_status.data.exit_code, Some(0));
         assert!(clean_status.receipt.outcome.ok);
         assert_eq!(clean_status.receipt.outcome.failure_code, None);
+    }
+
+    #[tokio::test]
+    async fn fly_failed_or_timed_out_drain_does_not_mask_subsequent_worker_oom() {
+        let canary = DEFAULT_CANARY_SECRET;
+        let mock_server = MockServer::start().await;
+        let fly_api = StatefulMockFlyServer::new_with_preexisting_app("hg-drain-recovery");
+        Mock::given(wiremock::matchers::any())
+            .respond_with(fly_api.clone())
+            .mount(&mock_server)
+            .await;
+
+        let short_read_client = Client::builder()
+            .read_timeout(Duration::from_millis(50))
+            .build()
+            .expect("valid reqwest client");
+        let provider = make_fly_provider(
+            &mock_server.uri(),
+            TEST_FLY_CTRL_TOKEN,
+            Some("hg-drain-recovery"),
+        )
+        .with_http_client(short_read_client);
+
+        let make_worker_req = || {
+            let mut req = CreateSandboxRequest::worker(
+                "ubuntu:24.04",
+                vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
+            );
+            req.env.insert("WORKER_SECRET", canary);
+            req
+        };
+
+        // 1. Rejected `drain()` (`HTTP 500` on `POST /stop`) must restore `FlyDrainState::None`
+        //    so a subsequent worker `exit_code = 137` (`oom_killed: false`) classifies as
+        //    `SandboxState::Failed` + `FailureCode::OomKilled` + `!outcome.ok`.
+        let rejected_worker = provider
+            .spawn_worker(&make_worker_req())
+            .await
+            .expect("spawn worker for rejected drain");
+        let rejected_id = rejected_worker.data.sandbox_id;
+        let rejected_mid = rejected_worker
+            .data
+            .provider_instance_id
+            .expect("machine id");
+
+        fly_api.add_fault(FaultRule {
+            method: "POST",
+            path_contains: "/stop",
+            status: 500,
+            body: format!(r#"{{"error":"internal stop failure","secret":"{canary}"}}"#),
+        });
+        let rejected_err = provider
+            .drain(&rejected_id)
+            .await
+            .expect_err("500 on POST /stop must fail drain");
+        assert_eq!(rejected_err.failure_code(), FailureCode::Provider5xx);
+        assert_eq!(rejected_err.upstream_status, Some(500));
+        assert_error_no_canary_leak(&rejected_err, canary, "Rejected drain 500 scrubbing");
+        fly_api.clear_faults();
+
+        fly_api.set_machine_exit(
+            "hg-drain-recovery",
+            &rejected_mid,
+            "stopped",
+            Some(137),
+            Some(false),
+        );
+        let post_reject_status = provider
+            .status(&rejected_id)
+            .await
+            .expect("status after rejected drain + exit 137");
+        assert_no_canary_leak(&post_reject_status, canary, "Post-reject OOM status");
+        assert_eq!(post_reject_status.data.state, SandboxState::Failed);
+        assert_eq!(
+            post_reject_status.data.failure_code,
+            Some(FailureCode::OomKilled)
+        );
+        assert_eq!(post_reject_status.data.exit_code, Some(137));
+        assert!(!post_reject_status.receipt.outcome.ok);
+        assert_eq!(
+            post_reject_status.receipt.outcome.failure_code,
+            Some(FailureCode::OomKilled)
+        );
+
+        // 2a. Transport-ambiguous `drain()` timeout where Fly DID accept stop and machine
+        //     subsequently stops with `137` (`oom_killed: false`) -> `SandboxState::Stopped`.
+        let accepted_timeout_worker = provider
+            .spawn_worker(&make_worker_req())
+            .await
+            .expect("spawn worker for accepted ambiguous drain");
+        let accepted_timeout_id = accepted_timeout_worker.data.sandbox_id;
+        let accepted_timeout_mid = accepted_timeout_worker
+            .data
+            .provider_instance_id
+            .expect("machine id");
+
+        fly_api.set_stop_delay(Some((Duration::from_millis(200), true)));
+        let ambig_err = provider
+            .drain(&accepted_timeout_id)
+            .await
+            .expect_err("delayed POST /stop must hit client timeout");
+        assert_eq!(ambig_err.failure_code(), FailureCode::DrainDeadlineExceeded);
+        assert_eq!(ambig_err.upstream_status, None);
+        fly_api.set_stop_delay(None);
+
+        fly_api.set_machine_exit(
+            "hg-drain-recovery",
+            &accepted_timeout_mid,
+            "stopped",
+            Some(137),
+            Some(false),
+        );
+        let ambig_stopped_status = provider
+            .status(&accepted_timeout_id)
+            .await
+            .expect("status after ambiguous drain accepted stop");
+        assert_eq!(ambig_stopped_status.data.state, SandboxState::Stopped);
+        assert_eq!(ambig_stopped_status.data.failure_code, None);
+        assert!(ambig_stopped_status.receipt.outcome.ok);
+
+        // 2b. Transport-ambiguous `drain()` timeout cleared once `status()` observes the machine
+        //     still `"started"` (`Running`), followed by later `exit_code = 137` ->
+        //     `SandboxState::Failed` + `FailureCode::OomKilled` + `!outcome.ok`.
+        let unaccepted_timeout_worker = provider
+            .spawn_worker(&make_worker_req())
+            .await
+            .expect("spawn worker for unaccepted ambiguous drain");
+        let unaccepted_timeout_id = unaccepted_timeout_worker.data.sandbox_id;
+        let unaccepted_timeout_mid = unaccepted_timeout_worker
+            .data
+            .provider_instance_id
+            .expect("machine id");
+
+        fly_api.set_stop_delay(Some((Duration::from_millis(200), false)));
+        let ambig_err_2 = provider
+            .drain(&unaccepted_timeout_id)
+            .await
+            .expect_err("delayed POST /stop must hit client timeout");
+        assert_eq!(
+            ambig_err_2.failure_code(),
+            FailureCode::DrainDeadlineExceeded
+        );
+        assert_eq!(ambig_err_2.upstream_status, None);
+        fly_api.set_stop_delay(None);
+
+        let running_status = provider
+            .status(&unaccepted_timeout_id)
+            .await
+            .expect("status while machine still started");
+        assert_eq!(running_status.data.state, SandboxState::Running);
+        assert_eq!(running_status.data.failure_code, None);
+        assert!(running_status.receipt.outcome.ok);
+
+        fly_api.set_machine_exit(
+            "hg-drain-recovery",
+            &unaccepted_timeout_mid,
+            "stopped",
+            Some(137),
+            Some(false),
+        );
+        let later_oom_status = provider
+            .status(&unaccepted_timeout_id)
+            .await
+            .expect("status after later exit 137");
+        assert_no_canary_leak(&later_oom_status, canary, "Later OOM status");
+        assert_eq!(later_oom_status.data.state, SandboxState::Failed);
+        assert_eq!(
+            later_oom_status.data.failure_code,
+            Some(FailureCode::OomKilled)
+        );
+        assert_eq!(later_oom_status.data.exit_code, Some(137));
+        assert!(!later_oom_status.receipt.outcome.ok);
+        assert_eq!(
+            later_oom_status.receipt.outcome.failure_code,
+            Some(FailureCode::OomKilled)
+        );
     }
 }
