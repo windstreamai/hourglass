@@ -2586,6 +2586,49 @@ impl SandboxProvider for NamespaceWindowsProvider {
             SandboxOperation::Destroy,
             &resources_spec,
         )?;
+        let desc_url = format!("{base_url}{DESCRIBE_INSTANCE_PATH}");
+        let mut cold_pre_delete_inactive = false;
+
+        // On cold destroy (no cached session or unknown mode), best-effort call DescribeInstance
+        // before DestroyInstance so immediate NotFound teardown polls still preserve Worker/OutOfBand
+        // mode, allocated VM resources, and suspended zero-delta billing.
+        if session.as_ref().is_none_or(|s| s.mode.is_none()) {
+            if let Ok(pre_resp) = self
+                .http
+                .post(&desc_url)
+                .bearer_auth(&token)
+                .header("Connect-Protocol-Version", "1")
+                .timeout(Duration::from_secs(5))
+                .json(&NamespaceInstanceIdRequest {
+                    instance_id: sandbox_id,
+                })
+                .send()
+                .await
+            {
+                if pre_resp.status().is_success() {
+                    if let Ok(env) = pre_resp.json::<NamespaceInstanceEnvelope>().await {
+                        resources_spec = extract_resources_from_envelope(&env, &resources_spec);
+                        if resolved_mode.is_none() {
+                            if let Some(m) = extract_namespace_workload_mode(&env) {
+                                resolved_mode = Some(m);
+                                mode = m;
+                            }
+                        }
+                        let raw_lc = env.metadata.as_ref().and_then(|m| m.lifecycle.as_deref());
+                        let has_explicit_lc = raw_lc.map(str::trim).is_some_and(|s| !s.is_empty());
+                        let pre_state = map_namespace_state(raw_lc);
+                        if !has_explicit_lc
+                            || matches!(pre_state, SandboxState::Stopped | SandboxState::Failed)
+                        {
+                            cold_pre_delete_inactive = true;
+                        }
+                    }
+                } else {
+                    let _ = pre_resp.bytes().await;
+                }
+            }
+        }
+
         let url = format!("{base_url}{DESTROY_INSTANCE_PATH}");
         let started = Instant::now();
         let response = self
@@ -2637,7 +2680,6 @@ impl SandboxProvider for NamespaceWindowsProvider {
             let _ = response.bytes().await;
         }
 
-        let desc_url = format!("{base_url}{DESCRIBE_INSTANCE_PATH}");
         let max_polls = if confirmed_destroyed {
             0
         } else {
@@ -2746,7 +2788,11 @@ impl SandboxProvider for NamespaceWindowsProvider {
         }
 
         let teardown_ms = elapsed_ms(started).max(1);
-        let metered_ms = self.finish_session_teardown_ms(sandbox_id, teardown_ms);
+        let metered_ms = if session.is_none() && cold_pre_delete_inactive {
+            0
+        } else {
+            self.finish_session_teardown_ms(sandbox_id, teardown_ms)
+        };
 
         let timings = ReceiptTimings {
             teardown_ms: Some(teardown_ms),
@@ -5345,5 +5391,195 @@ mod tests {
                 "truncate".to_string()
             )
         );
+    }
+
+    #[tokio::test]
+    async fn namespace_windows_cold_worker_destroy_recovers_mode_and_resources_before_immediate_404_delete(
+    ) {
+        use crate::types::MeasurementVantage;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        type NsRecord = (String, String, u64, u64);
+        let server = MockServer::start().await;
+        let create_seq = Arc::new(AtomicUsize::new(0));
+        let instances: Arc<Mutex<BTreeMap<String, NsRecord>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+
+        struct NsColdCreate {
+            seq: Arc<AtomicUsize>,
+            instances: Arc<Mutex<BTreeMap<String, NsRecord>>>,
+        }
+        impl Respond for NsColdCreate {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let purpose = v["documentedPurpose"].as_str().unwrap_or("").to_string();
+                let vcpu = v["shape"]["virtualCpu"].as_u64().unwrap_or(2);
+                let mem = v["shape"]["memoryMegabytes"].as_u64().unwrap_or(4096);
+                let idx = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+                let id = format!("nsc_cold_del_{idx}");
+                self.instances.lock().unwrap().insert(
+                    id.clone(),
+                    ("READY".to_string(), purpose.clone(), vcpu, mem),
+                );
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "metadata": {
+                        "instanceId": id,
+                        "status": "READY",
+                        "documentedPurpose": purpose,
+                        "shape": {
+                            "virtualCpu": vcpu,
+                            "memoryMegabytes": mem
+                        }
+                    }
+                }))
+            }
+        }
+
+        struct NsColdDescribe(Arc<Mutex<BTreeMap<String, NsRecord>>>);
+        impl Respond for NsColdDescribe {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let id = v["instanceId"].as_str().unwrap_or("");
+                let Some((st, purpose, vcpu, mem)) = self.0.lock().unwrap().get(id).cloned() else {
+                    return ResponseTemplate::new(404).set_body_json(json!({
+                        "code": "not_found",
+                        "message": "instance not found"
+                    }));
+                };
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "metadata": {
+                        "instanceId": id,
+                        "status": st,
+                        "documentedPurpose": purpose,
+                        "shape": {
+                            "virtualCpu": vcpu,
+                            "memoryMegabytes": mem
+                        }
+                    }
+                }))
+            }
+        }
+
+        struct NsColdSuspend(Arc<Mutex<BTreeMap<String, NsRecord>>>);
+        impl Respond for NsColdSuspend {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let id = v["instanceId"].as_str().unwrap_or("");
+                if let Some(entry) = self.0.lock().unwrap().get_mut(id) {
+                    entry.0 = "SUSPENDED".to_string();
+                }
+                ResponseTemplate::new(200).set_body_json(json!({}))
+            }
+        }
+
+        struct NsColdImmediateDestroy(Arc<Mutex<BTreeMap<String, NsRecord>>>);
+        impl Respond for NsColdImmediateDestroy {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let id = v["instanceId"].as_str().unwrap_or("");
+                // Immediately erase metadata on DestroyInstance so the very first confirmation DescribeInstance returns 404!
+                if self.0.lock().unwrap().remove(id).is_none() {
+                    return ResponseTemplate::new(404).set_body_json(json!({
+                        "code": "not_found",
+                        "message": "instance not found"
+                    }));
+                }
+                ResponseTemplate::new(200).set_body_json(json!({}))
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path(CREATE_INSTANCE_PATH))
+            .and(bearer_token(TEST_NS_WIN_TOKEN))
+            .respond_with(NsColdCreate {
+                seq: Arc::clone(&create_seq),
+                instances: Arc::clone(&instances),
+            })
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path(DESCRIBE_INSTANCE_PATH))
+            .and(bearer_token(TEST_NS_WIN_TOKEN))
+            .respond_with(NsColdDescribe(Arc::clone(&instances)))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path(SUSPEND_INSTANCE_PATH))
+            .and(bearer_token(TEST_NS_WIN_TOKEN))
+            .respond_with(NsColdSuspend(Arc::clone(&instances)))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path(DESTROY_INSTANCE_PATH))
+            .and(bearer_token(TEST_NS_WIN_TOKEN))
+            .respond_with(NsColdImmediateDestroy(Arc::clone(&instances)))
+            .mount(&server)
+            .await;
+
+        let creator = build_test_provider(server.uri());
+        let mut worker_req = CreateSandboxRequest::worker(
+            "windows-server-2022",
+            vec![
+                "powershell.exe".into(),
+                "-NoProfile".into(),
+                "-Command".into(),
+                "Start-Sleep -Seconds 30".into(),
+            ],
+        );
+        worker_req.resources = ResourceSpec::new(4.0, 16_384);
+
+        // 1. Active `4 vCPU / 16 GiB` Worker destroyed from a brand-new cold router (`destroy_on`)
+        //    whose DestroyInstance immediately removes the instance before the first confirmation DescribeInstance.
+        let w1 = creator
+            .spawn_worker(&worker_req)
+            .await
+            .expect("spawn worker 1");
+        let cold_router_1 = SandboxRouter::builder()
+            .provider(Arc::new(build_test_provider(server.uri())) as Arc<dyn SandboxProvider>)
+            .build();
+        let del1 = cold_router_1
+            .destroy_on(PROVIDER_ID, &w1.data.sandbox_id)
+            .await
+            .expect("cold worker destroy 1");
+        assert_eq!(del1.receipt.mode, WorkloadMode::Worker);
+        assert_eq!(
+            del1.receipt.measurement_vantage,
+            MeasurementVantage::OutOfBand
+        );
+        assert_eq!(del1.receipt.resources.vcpu, 4.0);
+        assert_eq!(del1.receipt.resources.memory_mb, 16_384);
+
+        // 2. Drained/suspended `4 vCPU / 16 GiB` Worker destroyed from a cold provider bills 0.0 delta
+        //    while still preserving Worker/OutOfBand + 4 vCPU / 16 GiB.
+        let w2 = creator
+            .spawn_worker(&worker_req)
+            .await
+            .expect("spawn worker 2");
+        creator
+            .drain(&w2.data.sandbox_id)
+            .await
+            .expect("drain worker 2");
+        let cold_provider_2 = build_test_provider(server.uri());
+        let del2 = cold_provider_2
+            .destroy(&w2.data.sandbox_id)
+            .await
+            .expect("cold suspended worker destroy");
+        assert_eq!(del2.receipt.mode, WorkloadMode::Worker);
+        assert_eq!(
+            del2.receipt.measurement_vantage,
+            MeasurementVantage::OutOfBand
+        );
+        assert_eq!(del2.receipt.resources.vcpu, 4.0);
+        assert_eq!(del2.receipt.resources.memory_mb, 16_384);
+        assert_eq!(del2.receipt.resources.vcpu_seconds, 0.0);
+        assert_eq!(del2.receipt.cost.catalog_estimated_cost_usd, 0.0);
+
+        // 3. Cold destroy on a non-existent instance still returns upstream 404 error.
+        let cold_missing = build_test_provider(server.uri());
+        let missing_err = cold_missing.destroy("nsc_cold_missing").await.unwrap_err();
+        assert_eq!(missing_err.upstream_status, Some(404));
     }
 }

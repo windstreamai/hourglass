@@ -2608,6 +2608,68 @@ impl SandboxProvider for DaytonaWindowsProvider {
             &resources_spec,
         )?;
         let url = format!("{api_base}/sandbox/{sandbox_id}");
+        let mut known_tier = session.as_ref().and_then(|s| s.known_tier.clone());
+        let mut partial_acc = session
+            .as_ref()
+            .map(|s| s.partial_resources)
+            .unwrap_or_default();
+        let mut cold_pre_delete_inactive = false;
+
+        // On cold destroy (no cached session or unknown mode), best-effort probe GET /sandbox/{id}
+        // before sending DELETE so immediate 404 teardown polls still preserve Worker/OutOfBand
+        // mode, allocated snapshot/VM resources, and stopped zero-delta billing.
+        if session.as_ref().is_none_or(|s| s.mode.is_none()) {
+            if let Ok(pre_resp) = self
+                .http
+                .get(&url)
+                .bearer_auth(&api_key)
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await
+            {
+                if pre_resp.status().is_success() {
+                    if let Ok(info) = pre_resp.json::<DaytonaGetResponse>().await {
+                        if resolved_mode.is_none() {
+                            if let Some(m) = extract_daytona_workload_mode(info.labels.as_ref()) {
+                                resolved_mode = Some(m);
+                                mode = m;
+                            }
+                        }
+                        partial_acc.merge_from(parse_partial_daytona_resources(
+                            info.cpu,
+                            info.memory_mb,
+                            info.memory,
+                            info.disk_mb,
+                            info.disk,
+                        ));
+                        if let Some(t) = info
+                            .snapshot
+                            .as_deref()
+                            .and_then(known_windows_snapshot_resources)
+                        {
+                            known_tier = Some(t);
+                        }
+                        if let Some(obs) = partial_acc.resolve_with_tier(known_tier.as_ref()) {
+                            resources_spec = obs;
+                        }
+                        let has_explicit_state = info
+                            .state
+                            .as_deref()
+                            .map(str::trim)
+                            .is_some_and(|s| !s.is_empty());
+                        let pre_state = map_daytona_state(info.state.as_deref());
+                        if !has_explicit_state
+                            || matches!(pre_state, SandboxState::Stopped | SandboxState::Failed)
+                        {
+                            cold_pre_delete_inactive = true;
+                        }
+                    }
+                } else {
+                    let _ = pre_resp.bytes().await;
+                }
+            }
+        }
+
         let started = Instant::now();
         let response = self
             .http
@@ -2667,11 +2729,6 @@ impl SandboxProvider for DaytonaWindowsProvider {
         }
         let _ = response.bytes().await;
 
-        let mut known_tier = session.as_ref().and_then(|s| s.known_tier.clone());
-        let mut partial_acc = session
-            .as_ref()
-            .map(|s| s.partial_resources)
-            .unwrap_or_default();
         let mut confirmed = false;
         for attempt in 0..self.teardown_poll_attempts {
             let check = self
@@ -2786,7 +2843,11 @@ impl SandboxProvider for DaytonaWindowsProvider {
         }
 
         let teardown_ms = elapsed_ms(started).max(1);
-        let metered_ms = self.finish_session_teardown_ms(sandbox_id, teardown_ms);
+        let metered_ms = if session.is_none() && cold_pre_delete_inactive {
+            0
+        } else {
+            self.finish_session_teardown_ms(sandbox_id, teardown_ms)
+        };
 
         let timings = ReceiptTimings {
             teardown_ms: Some(teardown_ms),
@@ -5717,5 +5778,176 @@ mod tests {
             "partial .hourglass_stdin_*.tmp must be removed after chunk 2 FileIoError"
         );
         assert_eq!(deleted_paths.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn daytona_windows_cold_worker_destroy_recovers_mode_and_resources_before_immediate_404_delete(
+    ) {
+        use crate::types::MeasurementVantage;
+
+        type SandboxEntry = (String, String, BTreeMap<String, String>);
+        let server = MockServer::start().await;
+        let create_seq = Arc::new(AtomicUsize::new(0));
+        let sandboxes: Arc<Mutex<BTreeMap<String, SandboxEntry>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+
+        struct ColdDelCreate {
+            seq: Arc<AtomicUsize>,
+            sandboxes: Arc<Mutex<BTreeMap<String, SandboxEntry>>>,
+        }
+        impl Respond for ColdDelCreate {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let snap = v["snapshot"].as_str().unwrap().to_string();
+                let labels: BTreeMap<String, String> =
+                    serde_json::from_value(v["labels"].clone()).unwrap();
+                let idx = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+                let id = format!("dtn_cold_del_{idx}");
+                self.sandboxes.lock().unwrap().insert(
+                    id.clone(),
+                    ("started".to_string(), snap.clone(), labels.clone()),
+                );
+                ResponseTemplate::new(201).set_body_json(json!({
+                    "id": id,
+                    "state": "started",
+                    "snapshot": snap,
+                    "labels": labels
+                }))
+            }
+        }
+
+        struct ColdDelGet(Arc<Mutex<BTreeMap<String, SandboxEntry>>>);
+        impl Respond for ColdDelGet {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let id = req.url.path().rsplit('/').next().unwrap_or("");
+                let Some((st, snap, labels)) = self.0.lock().unwrap().get(id).cloned() else {
+                    return ResponseTemplate::new(404);
+                };
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "id": id,
+                    "state": st,
+                    "snapshot": snap,
+                    "labels": labels
+                }))
+            }
+        }
+
+        struct ColdDelStop(Arc<Mutex<BTreeMap<String, SandboxEntry>>>);
+        impl Respond for ColdDelStop {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let parts: Vec<&str> = req.url.path().split('/').collect();
+                let id = parts[parts.len() - 2];
+                if let Some(entry) = self.0.lock().unwrap().get_mut(id) {
+                    entry.0 = "stopped".to_string();
+                }
+                ResponseTemplate::new(200)
+            }
+        }
+
+        struct ColdDelImmediateRemove(Arc<Mutex<BTreeMap<String, SandboxEntry>>>);
+        impl Respond for ColdDelImmediateRemove {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let id = req.url.path().rsplit('/').next().unwrap_or("");
+                // Immediately erase metadata on DELETE so the very first confirmation GET returns 404!
+                if self.0.lock().unwrap().remove(id).is_none() {
+                    return ResponseTemplate::new(404);
+                }
+                ResponseTemplate::new(200)
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path("/api/sandbox"))
+            .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+            .respond_with(ColdDelCreate {
+                seq: Arc::clone(&create_seq),
+                sandboxes: Arc::clone(&sandboxes),
+            })
+            .mount(&server)
+            .await;
+
+        for id in ["dtn_cold_del_1", "dtn_cold_del_2", "dtn_cold_missing"] {
+            Mock::given(method("GET"))
+                .and(path(format!("/api/sandbox/{id}")))
+                .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+                .respond_with(ColdDelGet(Arc::clone(&sandboxes)))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path(format!("/api/sandbox/{id}/stop")))
+                .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+                .respond_with(ColdDelStop(Arc::clone(&sandboxes)))
+                .mount(&server)
+                .await;
+            Mock::given(method("DELETE"))
+                .and(path(format!("/api/sandbox/{id}")))
+                .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+                .respond_with(ColdDelImmediateRemove(Arc::clone(&sandboxes)))
+                .mount(&server)
+                .await;
+        }
+
+        let creator = daytona_windows_for(&server.uri());
+        let mut worker_req = CreateSandboxRequest::worker(
+            "windows-large",
+            vec![
+                "powershell.exe".into(),
+                "-NoProfile".into(),
+                "-Command".into(),
+                "Start-Sleep -Seconds 30".into(),
+            ],
+        );
+        worker_req.resources = ResourceSpec::new(4.0, 16_384);
+
+        // 1. Active `windows-large` Worker destroyed from a brand-new cold router (`destroy_on`)
+        //    whose DELETE immediately removes the sandbox before the first confirmation GET.
+        let w1 = creator
+            .spawn_worker(&worker_req)
+            .await
+            .expect("spawn worker 1");
+        let cold_router_1 = SandboxRouter::builder()
+            .provider(Arc::new(daytona_windows_for(&server.uri())) as Arc<dyn SandboxProvider>)
+            .build();
+        let del1 = cold_router_1
+            .destroy_on(PROVIDER_ID, &w1.data.sandbox_id)
+            .await
+            .expect("cold worker destroy 1");
+        assert_eq!(del1.receipt.mode, WorkloadMode::Worker);
+        assert_eq!(
+            del1.receipt.measurement_vantage,
+            MeasurementVantage::OutOfBand
+        );
+        assert_eq!(del1.receipt.resources.vcpu, 4.0);
+        assert_eq!(del1.receipt.resources.memory_mb, 16_384);
+
+        // 2. Drained/stopped `windows-large` Worker destroyed from a cold provider bills 0.0 delta
+        //    while still preserving Worker/OutOfBand + 4 vCPU / 16 GiB.
+        let w2 = creator
+            .spawn_worker(&worker_req)
+            .await
+            .expect("spawn worker 2");
+        creator
+            .drain(&w2.data.sandbox_id)
+            .await
+            .expect("drain worker 2");
+        let cold_provider_2 = daytona_windows_for(&server.uri());
+        let del2 = cold_provider_2
+            .destroy(&w2.data.sandbox_id)
+            .await
+            .expect("cold stopped worker destroy");
+        assert_eq!(del2.receipt.mode, WorkloadMode::Worker);
+        assert_eq!(
+            del2.receipt.measurement_vantage,
+            MeasurementVantage::OutOfBand
+        );
+        assert_eq!(del2.receipt.resources.vcpu, 4.0);
+        assert_eq!(del2.receipt.resources.memory_mb, 16_384);
+        assert_eq!(del2.receipt.resources.vcpu_seconds, 0.0);
+        assert_eq!(del2.receipt.cost.catalog_estimated_cost_usd, 0.0);
+
+        // 3. Cold destroy on a non-existent sandbox still returns upstream 404 error.
+        let cold_missing = daytona_windows_for(&server.uri());
+        let missing_err = cold_missing.destroy("dtn_cold_missing").await.unwrap_err();
+        assert_eq!(missing_err.upstream_status, Some(404));
     }
 }
