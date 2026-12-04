@@ -645,18 +645,53 @@ impl CliDockerRuntime {
         timeout: Duration,
     ) -> Result<(std::process::Output, bool, u64), DockerCommandFailure> {
         let start = Instant::now();
-        let mut cmd = self.base_command(docker_host);
-        cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let deadline = start.checked_add(timeout);
 
-        if stdin_bytes.is_some() {
-            cmd.stdin(Stdio::piped());
-        } else {
-            cmd.stdin(Stdio::null());
-        }
+        let mut spawn_attempt = 0usize;
+        let mut child = loop {
+            let mut cmd = self.base_command(docker_host);
+            cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|_| DockerCommandFailure::new(None, "cannot connect to the docker daemon"))?;
+            if stdin_bytes.is_some() {
+                cmd.stdin(Stdio::piped());
+            } else {
+                cmd.stdin(Stdio::null());
+            }
+
+            match cmd.spawn() {
+                Ok(child) => break child,
+                Err(err) => {
+                    // On Unix, concurrent `fork()` calls in sibling threads can briefly inherit an
+                    // open writable descriptor for a freshly created wrapper script until `execve`
+                    // closes `FD_CLOEXEC` descriptors, yielding transient `ETXTBSY` (`os error 26`).
+                    let is_etxtbsy = cfg!(unix) && err.raw_os_error() == Some(26);
+                    if is_etxtbsy && spawn_attempt < 10 {
+                        spawn_attempt += 1;
+                        let retry_delay = Duration::from_millis(5);
+                        if deadline.is_some_and(|dl| Instant::now() + retry_delay >= dl) {
+                            return Err(DockerCommandFailure::timeout());
+                        }
+                        tokio::time::sleep(retry_delay).await;
+                        continue;
+                    }
+                    return Err(DockerCommandFailure::new(
+                        None,
+                        format!("cannot connect to the docker daemon ({})", err.kind()),
+                    ));
+                }
+            }
+        };
+
+        let remaining_timeout = match deadline {
+            Some(dl) => {
+                let rem = dl.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Err(DockerCommandFailure::timeout());
+                }
+                rem
+            }
+            None => timeout,
+        };
 
         let io_fut = async {
             let mut stdin_failed = false;
@@ -679,12 +714,43 @@ impl CliDockerRuntime {
             Ok::<_, DockerCommandFailure>((out, stdin_failed))
         };
 
-        let (output, stdin_failed) = tokio::time::timeout(timeout, io_fut)
+        let (output, stdin_failed) = tokio::time::timeout(remaining_timeout, io_fut)
             .await
             .map_err(|_| DockerCommandFailure::timeout())??;
 
         let elapsed_ms = start.elapsed().as_millis() as u64;
         Ok((output, stdin_failed, elapsed_ms))
+    }
+
+    async fn try_read_peak_memory_mb(
+        &self,
+        docker_host: &Option<String>,
+        container_id: &str,
+        timeout: Duration,
+    ) -> Result<u64, DockerCommandFailure> {
+        validate_container_id(container_id)?;
+        let args = vec![
+            "exec".to_string(),
+            container_id.to_string(),
+            "sh".to_string(),
+            "-c".to_string(),
+            "cat /sys/fs/cgroup/memory.peak /sys/fs/cgroup/memory/memory.max_usage_in_bytes 2>/dev/null | head -n 1"
+                .to_string(),
+        ];
+        let (output, _, _) = self.run_raw(docker_host, &args, None, timeout).await?;
+        if !output.status.success() || is_docker_daemon_stderr(&output.stderr) {
+            return Err(DockerCommandFailure::new(
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr),
+            ));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        parse_cgroup_peak_bytes_to_mb(&stdout).ok_or_else(|| {
+            DockerCommandFailure::new(
+                output.status.code(),
+                format!("unparseable cgroup peak output: {:?}", stdout.trim()),
+            )
+        })
     }
 }
 
@@ -942,20 +1008,9 @@ impl DockerRuntime for CliDockerRuntime {
         container_id: &str,
         timeout: Duration,
     ) -> Option<u64> {
-        validate_container_id(container_id).ok()?;
-        let args = vec![
-            "exec".to_string(),
-            container_id.to_string(),
-            "sh".to_string(),
-            "-c".to_string(),
-            "cat /sys/fs/cgroup/memory.peak /sys/fs/cgroup/memory/memory.max_usage_in_bytes 2>/dev/null | head -n 1"
-                .to_string(),
-        ];
-        let (output, _, _) = self.run_raw(docker_host, &args, None, timeout).await.ok()?;
-        if !output.status.success() || is_docker_daemon_stderr(&output.stderr) {
-            return None;
-        }
-        parse_cgroup_peak_bytes_to_mb(&String::from_utf8_lossy(&output.stdout))
+        self.try_read_peak_memory_mb(docker_host, container_id, timeout)
+            .await
+            .ok()
     }
 }
 
@@ -2196,6 +2251,21 @@ mod tests {
     use crate::types::{CapabilityRequirements, MeasurementVantage};
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    #[cfg(unix)]
+    fn write_executable_test_shim(path: &Path, script: &str) {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(path)
+            .expect("create executable test shim");
+        file.set_permissions(std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700 executable test shim");
+        file.write_all(script.as_bytes())
+            .expect("write executable test shim");
+        file.sync_all().expect("sync executable test shim");
+    }
+
     #[derive(Debug, Clone)]
     struct MockContainerState {
         running: bool,
@@ -2869,9 +2939,7 @@ elif [ "$subcmd" = "exec" ]; then
   printf "shim-exec-ok"
 fi
 "#;
-            std::fs::write(&fake_docker, script).expect("write fake-docker.sh");
-            std::fs::set_permissions(&fake_docker, std::fs::Permissions::from_mode(0o700))
-                .expect("chmod fake-docker.sh");
+            write_executable_test_shim(&fake_docker, script);
 
             let cli_rt = CliDockerRuntime::with_binary_and_temp_dir(&fake_docker, &env_dir);
             let (cid, _) = cli_rt
@@ -3176,18 +3244,40 @@ else
   exit 1
 fi
 "#;
-            std::fs::write(&shim, script).unwrap();
-            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700)).unwrap();
+            write_executable_test_shim(&shim, script);
             let cli_rt = CliDockerRuntime::with_binary_and_temp_dir(&shim, tmp.path());
+            let probe_timeout = Duration::from_millis(DEFAULT_INSPECT_TIMEOUT_MS);
+            let ok_probe = cli_rt
+                .try_read_peak_memory_mb(&None, "ctr_cgroup_v2", probe_timeout)
+                .await;
+            let peak_mb = ok_probe.unwrap_or_else(|fail| {
+                panic!(
+                    "expected cgroup peak 257 MiB, failed with timed_out={}, exit_code={:?}, stderr={:?}",
+                    fail.timed_out, fail.exit_code, fail.raw_stderr
+                )
+            });
+            assert_eq!(peak_mb, 257);
             assert_eq!(
                 cli_rt
-                    .read_peak_memory_mb(&None, "ctr_cgroup_v2", Duration::from_secs(2))
+                    .read_peak_memory_mb(&None, "ctr_cgroup_v2", probe_timeout)
                     .await,
                 Some(257)
             );
+
+            let stopped_err = cli_rt
+                .try_read_peak_memory_mb(&None, "ctr_stopped", probe_timeout)
+                .await
+                .expect_err("stopped container should fail peak probe");
+            assert!(
+                !stopped_err.timed_out && stopped_err.exit_code == Some(1),
+                "expected non-timeout exit 1 for stopped container, got timed_out={}, exit_code={:?}, stderr={:?}",
+                stopped_err.timed_out,
+                stopped_err.exit_code,
+                stopped_err.raw_stderr
+            );
             assert_eq!(
                 cli_rt
-                    .read_peak_memory_mb(&None, "ctr_stopped", Duration::from_secs(2))
+                    .read_peak_memory_mb(&None, "ctr_stopped", probe_timeout)
                     .await,
                 None
             );
