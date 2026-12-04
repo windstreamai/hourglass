@@ -563,6 +563,11 @@ impl SandboxProvider for TensorlakeProvider {
             })
             .unwrap_or_else(|| format!("https://{}.{sandbox_domain}", created.id));
 
+        let allocated_resources = ResourceSpec {
+            vcpu: payload.cpus,
+            memory_mb: payload.memory_mb,
+            disk_mb: None,
+        };
         let provision_ms = elapsed_ms(started).max(1);
         self.sessions
             .write()
@@ -571,7 +576,7 @@ impl SandboxProvider for TensorlakeProvider {
                 created.id.clone(),
                 TensorlakeSession {
                     proxy_url,
-                    resources: req.resources.clone(),
+                    resources: allocated_resources.clone(),
                     resources_known: true,
                     created_at: Instant::now(),
                 },

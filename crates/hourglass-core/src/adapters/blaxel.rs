@@ -42,7 +42,7 @@ struct BlaxelSession {
     runtime_url: String,
     mode: WorkloadMode,
     resources: ResourceSpec,
-    resources_known: bool,
+    observed_resources: Option<ResourceSpec>,
     created_at: Instant,
 }
 
@@ -302,11 +302,15 @@ impl BlaxelProvider {
             .filter(|u| !u.is_empty())
             .unwrap_or_else(|| format!("{api_base}/sandboxes/{sandbox_id}/runtime"));
 
+        let observed_resources = extract_observed_blaxel_resources(&parsed);
+        let metered = observed_resources
+            .clone()
+            .unwrap_or_else(|| fallback_resources.clone());
         let recovered = BlaxelSession {
-            runtime_url,
+            runtime_url: runtime_url.clone(),
             mode: fallback_mode,
-            resources: fallback_resources,
-            resources_known: false,
+            resources: metered,
+            observed_resources,
             created_at: Instant::now(),
         };
 
@@ -419,6 +423,33 @@ struct BlaxelSandboxResponse {
     metadata: BlaxelMetadataResp,
     #[serde(default)]
     status: Option<String>,
+    #[serde(default)]
+    spec: Option<BlaxelSpecResp>,
+}
+
+#[derive(Deserialize)]
+struct BlaxelSpecResp {
+    #[serde(default)]
+    runtime: Option<BlaxelRuntimeResp>,
+}
+
+#[derive(Deserialize)]
+struct BlaxelRuntimeResp {
+    #[serde(default, alias = "vcpu", alias = "cpus")]
+    cpu: Option<f64>,
+    #[serde(default, alias = "memory_mb", alias = "memoryMb")]
+    memory: Option<u64>,
+}
+
+fn extract_observed_blaxel_resources(resp: &BlaxelSandboxResponse) -> Option<ResourceSpec> {
+    let rt = resp.spec.as_ref()?.runtime.as_ref()?;
+    let vcpu = rt.cpu.filter(|&c| c.is_finite() && c > 0.0)?;
+    let memory_mb = rt.memory.filter(|&m| m > 0)?;
+    Some(ResourceSpec {
+        vcpu,
+        memory_mb,
+        disk_mb: None,
+    })
 }
 
 #[derive(Deserialize)]
@@ -591,6 +622,12 @@ impl SandboxProvider for BlaxelProvider {
             })
             .unwrap_or_else(|| format!("{api_base}/sandboxes/{}/runtime", created.metadata.name));
 
+        let observed_resources = extract_observed_blaxel_resources(&created);
+        let metered_resources = observed_resources.clone().unwrap_or(ResourceSpec {
+            vcpu: req.resources.vcpu,
+            memory_mb: payload.spec.runtime.memory,
+            disk_mb: req.resources.disk_mb,
+        });
         let provision_ms = elapsed_ms(started).max(1);
         self.sessions
             .write()
@@ -600,8 +637,8 @@ impl SandboxProvider for BlaxelProvider {
                 BlaxelSession {
                     runtime_url,
                     mode: req.mode,
-                    resources: req.resources.clone(),
-                    resources_known: true,
+                    resources: metered_resources.clone(),
+                    observed_resources,
                     created_at: Instant::now(),
                 },
             );
@@ -622,7 +659,7 @@ impl SandboxProvider for BlaxelProvider {
             req.mode,
             operation,
             true,
-            &req.resources,
+            &metered_resources,
             provision_ms,
             timings,
             ReceiptOutcome::success(),
@@ -1121,10 +1158,20 @@ impl SandboxProvider for BlaxelProvider {
             .as_ref()
             .map(|s| elapsed_ms(s.created_at))
             .unwrap_or(0);
-        let known_resources = session
-            .as_ref()
-            .filter(|s| s.resources_known)
-            .map(|s| s.resources.clone());
+        let observed_now = extract_observed_blaxel_resources(&parsed);
+        if let Some(ref obs) = observed_now {
+            if let Some(entry) = self
+                .sessions
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(sandbox_id)
+            {
+                entry.observed_resources = Some(obs.clone());
+                entry.resources = obs.clone();
+            }
+        }
+        let known_resources =
+            observed_now.or_else(|| session.as_ref().and_then(|s| s.observed_resources.clone()));
         let status_out = SandboxStatus {
             sandbox_id: parsed.metadata.name,
             provider_id: PROVIDER_ID.to_string(),
@@ -1158,10 +1205,7 @@ impl SandboxProvider for BlaxelProvider {
         sandbox_id: &str,
     ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError> {
         let session = self.session(sandbox_id);
-        let known_resources = session
-            .as_ref()
-            .filter(|s| s.resources_known)
-            .map(|s| s.resources.clone());
+        let known_resources = session.as_ref().and_then(|s| s.observed_resources.clone());
         let resources_spec = session
             .as_ref()
             .map(|s| s.resources.clone())

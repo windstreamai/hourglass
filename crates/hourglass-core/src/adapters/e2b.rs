@@ -66,6 +66,7 @@ struct SandboxSessionMeta {
     envd_base_url: String,
     envd_access_token: Option<String>,
     resources: ResourceSpec,
+    observed_resources: Option<ResourceSpec>,
     created_at: Instant,
 }
 
@@ -343,7 +344,7 @@ impl E2bProvider {
             exit_code: None,
             active_duration_ms: Some(active_duration_ms),
             failure_code: None,
-            resources: Some(resources_spec.clone()),
+            resources: session.as_ref().and_then(|s| s.observed_resources.clone()),
             peak_memory_mb: None,
         };
         let timings = ReceiptTimings {
@@ -831,6 +832,19 @@ impl SandboxProvider for E2bProvider {
             created.domain.as_deref(),
         );
 
+        let observed_at_create = match (created.cpu_count, created.memory_mb) {
+            (Some(vcpu), Some(memory_mb)) if vcpu.is_finite() && vcpu > 0.0 && memory_mb > 0 => {
+                Some(ResourceSpec {
+                    vcpu,
+                    memory_mb,
+                    disk_mb: None,
+                })
+            }
+            _ => None,
+        };
+        let metered_resources = observed_at_create
+            .clone()
+            .unwrap_or_else(|| req.resources.clone());
         let session = SandboxSessionMeta {
             remote_sandbox_id: remote_sandbox_id.clone(),
             envd_base_url,
@@ -838,7 +852,8 @@ impl SandboxProvider for E2bProvider {
                 .envd_access_token
                 .map(|t| t.trim().to_string())
                 .filter(|t| !t.is_empty()),
-            resources: req.resources.clone(),
+            resources: metered_resources.clone(),
+            observed_resources: observed_at_create,
             created_at: Instant::now(),
         };
 
@@ -1399,13 +1414,22 @@ impl SandboxProvider for E2bProvider {
         let state = map_e2b_sandbox_state(detail.state.as_deref());
         let known_status_resources = match (detail.cpu_count, detail.memory_mb, &session) {
             (Some(vcpu), Some(memory_mb), _) if vcpu.is_finite() && vcpu > 0.0 && memory_mb > 0 => {
-                Some(ResourceSpec {
+                let obs = ResourceSpec {
                     vcpu,
                     memory_mb,
-                    disk_mb: session.as_ref().and_then(|s| s.resources.disk_mb),
-                })
+                    disk_mb: None,
+                };
+                let mut guard = self
+                    .sessions
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(existing) = guard.get_mut(sandbox_id) {
+                    existing.observed_resources = Some(obs.clone());
+                    existing.resources = obs.clone();
+                }
+                Some(obs)
             }
-            (_, _, Some(s)) => Some(s.resources.clone()),
+            (_, _, Some(s)) => s.observed_resources.clone(),
             _ => None,
         };
         let resources_spec = known_status_resources.clone().unwrap_or(fallback_resources);
@@ -1601,6 +1625,10 @@ struct E2bCreateSandboxWireResponse {
     domain: Option<String>,
     #[serde(default, rename = "coldStart", alias = "cold_start")]
     cold_start: Option<bool>,
+    #[serde(default, rename = "cpuCount", alias = "cpu_count")]
+    cpu_count: Option<f64>,
+    #[serde(default, rename = "memoryMB", alias = "memory_mb")]
+    memory_mb: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -2355,6 +2383,7 @@ mod tests {
             envd_base_url: "https://49983-sbx_abc123.e2b.dev".to_string(),
             envd_access_token: Some(TEST_ENVD_ACCESS_TOKEN.to_string()),
             resources: ResourceSpec::default(),
+            observed_resources: None,
             created_at: Instant::now(),
         };
         let meta_debug = format!("{session_meta:?}");

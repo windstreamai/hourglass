@@ -44,7 +44,18 @@ const DEFAULT_TEARDOWN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 struct BoatSession {
     mode: WorkloadMode,
     resources: ResourceSpec,
+    observed_resources: Option<ResourceSpec>,
     created_at: Instant,
+}
+
+fn known_boat_tier_resources(machine_type: &str) -> Option<ResourceSpec> {
+    match machine_type.trim().to_ascii_lowercase().as_str() {
+        "small" => Some(ResourceSpec::new(2.0, 4_096)),
+        "default" => Some(ResourceSpec::new(4.0, 8_192)),
+        "large" => Some(ResourceSpec::new(8.0, 16_384)),
+        "xlarge" => Some(ResourceSpec::new(16.0, 32_768)),
+        _ => None,
+    }
 }
 
 /// Boat.dev [`SandboxProvider`] implementation (`Linux`, `MicroVm`, `Uptime`).
@@ -531,6 +542,10 @@ impl SandboxProvider for BoatProvider {
             }
         }
 
+        let selected_tier = known_boat_tier_resources(&payload.machine_type);
+        let metered_resources = selected_tier
+            .clone()
+            .unwrap_or_else(|| req.resources.clone());
         let provision_ms = elapsed_ms(started).max(1);
         self.sessions
             .write()
@@ -539,7 +554,8 @@ impl SandboxProvider for BoatProvider {
                 created_id.clone(),
                 BoatSession {
                     mode: req.mode,
-                    resources: req.resources.clone(),
+                    resources: metered_resources.clone(),
+                    observed_resources: selected_tier,
                     created_at: Instant::now(),
                 },
             );
@@ -560,7 +576,7 @@ impl SandboxProvider for BoatProvider {
             req.mode,
             operation,
             true,
-            &req.resources,
+            &metered_resources,
             provision_ms,
             timings,
             ReceiptOutcome::success(),
@@ -905,7 +921,7 @@ impl SandboxProvider for BoatProvider {
             .as_ref()
             .map(|s| elapsed_ms(s.created_at).max(1))
             .unwrap_or(1);
-        let known_resources = session.as_ref().map(|s| s.resources.clone());
+        let known_resources = session.as_ref().and_then(|s| s.observed_resources.clone());
         let status_out = SandboxStatus {
             sandbox_id: parsed_id,
             provider_id: PROVIDER_ID.to_string(),
@@ -938,8 +954,9 @@ impl SandboxProvider for BoatProvider {
         &self,
         sandbox_id: &str,
     ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError> {
-        let known_resources = self.session(sandbox_id).map(|s| s.resources);
-        let resources_spec = known_resources.clone().unwrap_or_default();
+        let session = self.session(sandbox_id);
+        let known_resources = session.as_ref().and_then(|s| s.observed_resources.clone());
+        let resources_spec = session.map(|s| s.resources).unwrap_or_default();
         require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Drain).map_err(
             |err| {
                 self.attach_failure_receipt(
@@ -1558,7 +1575,7 @@ mod tests {
             .status("boat_alloc_4x16")
             .await
             .expect("warm boat status");
-        assert_eq!(warm_st.data.resources, Some(ResourceSpec::new(4.0, 16_384)));
+        assert_eq!(warm_st.data.resources, Some(ResourceSpec::new(8.0, 16_384)));
 
         // Cold Boat provider has no in-memory session and upstream omits hardware -> `None` (never fabricated 1 vCPU / 512 MiB!).
         let cold_boat = boat_for(&server.uri());

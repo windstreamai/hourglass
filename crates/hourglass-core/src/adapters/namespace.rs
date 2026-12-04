@@ -569,6 +569,8 @@ struct NamespaceInstanceEnvelope {
     #[serde(default)]
     instance_id: Option<String>,
     #[serde(default)]
+    applications: Vec<NamespaceResponseApplication>,
+    #[serde(default)]
     shape: Option<NamespaceResponseShape>,
     #[serde(default)]
     metadata: Option<NamespaceInstanceMeta>,
@@ -583,8 +585,30 @@ struct NamespaceInstanceMeta {
     instance_id: String,
     #[serde(default, alias = "status")]
     lifecycle: Option<String>,
+    #[serde(
+        default,
+        alias = "failure_reason",
+        alias = "error_message",
+        alias = "error"
+    )]
+    failure_reason: Option<String>,
+    #[serde(default)]
+    applications: Vec<NamespaceResponseApplication>,
     #[serde(default)]
     shape: Option<NamespaceResponseShape>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NamespaceResponseApplication {
+    #[serde(default)]
+    name: String,
+    #[serde(default, alias = "state")]
+    status: Option<String>,
+    #[serde(default, alias = "exit_code")]
+    exit_code: Option<i32>,
+    #[serde(default, alias = "failure_reason", alias = "reason")]
+    error: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -799,6 +823,135 @@ fn map_namespace_state(raw: Option<&str>) -> SandboxState {
         }
         _ => SandboxState::Failed,
     }
+}
+
+fn resolve_namespace_status_and_diagnostics(
+    mode: WorkloadMode,
+    lifecycle: Option<&str>,
+    env: &NamespaceInstanceEnvelope,
+) -> (SandboxState, Option<i32>, Option<FailureCode>) {
+    let vm_state = map_namespace_state(lifecycle);
+    let has_oom_hint = |raw: &str| {
+        let lower = raw.to_ascii_lowercase();
+        lower.contains("oom") || lower.contains("out of memory") || lower.contains("out-of-memory")
+    };
+    let has_image_pull_hint = |raw: &str| {
+        let lower = raw.to_ascii_lowercase();
+        lower.contains("image_pull")
+            || lower.contains("image pull")
+            || lower.contains("pull image")
+            || lower.contains("manifest unknown")
+            || lower.contains("image not found")
+    };
+    let meta_reason = env
+        .metadata
+        .as_ref()
+        .and_then(|m| m.failure_reason.as_deref());
+    let apps = env
+        .metadata
+        .as_ref()
+        .map(|m| m.applications.as_slice())
+        .filter(|a| !a.is_empty())
+        .unwrap_or(env.applications.as_slice());
+
+    let classify_fail = |ec: Option<i32>| {
+        let app_has_oom = apps.iter().any(|a| {
+            a.status.as_deref().is_some_and(has_oom_hint)
+                || a.error.as_deref().is_some_and(has_oom_hint)
+        });
+        let app_has_pull = apps.iter().any(|a| {
+            a.status.as_deref().is_some_and(has_image_pull_hint)
+                || a.error.as_deref().is_some_and(has_image_pull_hint)
+        });
+        if ec == Some(137)
+            || lifecycle.is_some_and(has_oom_hint)
+            || meta_reason.is_some_and(has_oom_hint)
+            || app_has_oom
+        {
+            FailureCode::OomKilled
+        } else if lifecycle.is_some_and(has_image_pull_hint)
+            || meta_reason.is_some_and(has_image_pull_hint)
+            || app_has_pull
+        {
+            FailureCode::ImagePullFailed
+        } else if mode == WorkloadMode::Worker {
+            FailureCode::WorkerEntrypointFailed
+        } else {
+            FailureCode::Provider5xx
+        }
+    };
+
+    if mode == WorkloadMode::Worker {
+        if let Some(app) = apps
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case("hourglass-worker"))
+            .or_else(|| apps.first())
+        {
+            let app_status = app
+                .status
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_ascii_uppercase());
+            let app_is_active = matches!(
+                app_status.as_deref(),
+                Some(
+                    "RUNNING"
+                        | "READY"
+                        | "STARTING"
+                        | "PENDING"
+                        | "CREATED"
+                        | "PULLING"
+                        | "ACCEPTED"
+                )
+            );
+            let app_is_explicit_fail = matches!(
+                app_status.as_deref(),
+                Some(
+                    "FAILED"
+                        | "CRASHED"
+                        | "ERROR"
+                        | "OOM_KILLED"
+                        | "KILLED"
+                        | "IMAGE_PULL_BACKOFF"
+                        | "ERR_IMAGE_PULL"
+                )
+            );
+            let app_is_terminal_exit = matches!(
+                app_status.as_deref(),
+                Some("EXITED" | "STOPPED" | "COMPLETED" | "SUCCEEDED" | "TERMINATED" | "FINISHED")
+            );
+            let app_error_present = app
+                .error
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|e| !e.is_empty());
+
+            if app_is_explicit_fail
+                || (!app_is_active && (app.exit_code.is_some_and(|c| c != 0) || app_error_present))
+            {
+                let ec = app.exit_code;
+                return (SandboxState::Failed, ec, Some(classify_fail(ec)));
+            }
+            if (app_is_terminal_exit && app.exit_code.unwrap_or(0) == 0 && !app_error_present)
+                || (app_status.is_none() && app.exit_code == Some(0) && !app_error_present)
+            {
+                let ec = app.exit_code.or(Some(0));
+                if vm_state == SandboxState::Failed {
+                    return (SandboxState::Failed, ec, Some(classify_fail(ec)));
+                }
+                return (SandboxState::Stopped, ec, None);
+            }
+        }
+    }
+
+    let ec = if vm_state == SandboxState::Running {
+        None
+    } else {
+        apps.first().and_then(|a| a.exit_code)
+    };
+    let fc = (vm_state == SandboxState::Failed).then(|| classify_fail(ec));
+    (vm_state, ec, fc)
 }
 
 #[async_trait]
@@ -1451,7 +1604,8 @@ impl SandboxProvider for NamespaceProvider {
         let recovered_endpoint = normalize_endpoint(
             parsed
                 .extended_metadata
-                .and_then(|em| em.command_service_endpoint),
+                .as_ref()
+                .and_then(|em| em.command_service_endpoint.clone()),
         );
         let final_observed_resources = {
             let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
@@ -1490,14 +1644,20 @@ impl SandboxProvider for NamespaceProvider {
             .as_ref()
             .map(|s| elapsed_ms(s.created_at).max(1))
             .unwrap_or(1);
+        let (state, exit_code, failure_code) =
+            resolve_namespace_status_and_diagnostics(mode, lifecycle.as_deref(), &parsed);
+        let outcome = match failure_code {
+            Some(code) => ReceiptOutcome::failure(code, DiagnosticStep::Status),
+            None => ReceiptOutcome::success(),
+        };
         let status_out = SandboxStatus {
             sandbox_id: sandbox_id.to_string(),
             provider_id: PROVIDER_ID.to_string(),
             mode,
-            state: map_namespace_state(lifecycle.as_deref()),
-            exit_code: None,
+            state,
+            exit_code,
             active_duration_ms: Some(active_ms),
-            failure_code: None,
+            failure_code,
             resources: final_observed_resources,
             peak_memory_mb: None,
         };
@@ -1513,7 +1673,7 @@ impl SandboxProvider for NamespaceProvider {
             &resources_spec,
             active_ms,
             timings,
-            ReceiptOutcome::success(),
+            outcome,
         );
         Ok(OutcomeEnvelope::new(status_out, receipt))
     }

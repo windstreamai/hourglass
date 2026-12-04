@@ -157,10 +157,12 @@ pub async fn run_command_conformance(
     let status = provider.status(&sandbox_id).await?;
     assert_no_canary_leak(&status, canary, "command status envelope");
     assert_eq!(status.data.state, SandboxState::Running);
-    assert!(
-        status.data.resources.is_some(),
-        "SandboxStatus.resources must be populated in Command status()"
-    );
+    if let Some(ref res) = status.data.resources {
+        assert!(
+            res.vcpu.is_finite() && res.vcpu > 0.0 && res.memory_mb > 0,
+            "populated SandboxStatus.resources must be positive and finite in Command status()"
+        );
+    }
     assert_eq!(status.receipt.operation, SandboxOperation::Status);
     assert_eq!(
         status.receipt.measurement_vantage,
@@ -231,10 +233,12 @@ pub async fn run_worker_conformance(
     assert_no_canary_leak(&status, canary, "worker status envelope");
     assert_eq!(status.data.mode, WorkloadMode::Worker);
     assert_eq!(status.data.state, SandboxState::Running);
-    assert!(
-        status.data.resources.is_some(),
-        "SandboxStatus.resources must be populated in Worker status()"
-    );
+    if let Some(ref res) = status.data.resources {
+        assert!(
+            res.vcpu.is_finite() && res.vcpu > 0.0 && res.memory_mb > 0,
+            "populated SandboxStatus.resources must be positive and finite in Worker status()"
+        );
+    }
     assert_eq!(
         status.receipt.measurement_vantage,
         WorkloadMode::Worker.measurement_vantage()
@@ -247,10 +251,12 @@ pub async fn run_worker_conformance(
         drained.data.state,
         SandboxState::Draining | SandboxState::Stopped
     ));
-    assert!(
-        drained.data.resources.is_some(),
-        "SandboxStatus.resources must be populated in Worker drain()"
-    );
+    if let Some(ref res) = drained.data.resources {
+        assert!(
+            res.vcpu.is_finite() && res.vcpu > 0.0 && res.memory_mb > 0,
+            "populated SandboxStatus.resources must be positive and finite in Worker drain()"
+        );
+    }
     assert_eq!(drained.receipt.operation, SandboxOperation::Drain);
     assert_eq!(
         drained.receipt.measurement_vantage,

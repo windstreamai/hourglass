@@ -43,6 +43,11 @@ pub type ExecEventStream =
 struct TrackedSandbox {
     mode: WorkloadMode,
     resources: ResourceSpec,
+    observed_resources: Option<ResourceSpec>,
+}
+
+fn sanitize_observed_bridge_resources(raw: Option<ResourceSpec>) -> Option<ResourceSpec> {
+    raw.filter(|r| r.vcpu.is_finite() && r.vcpu > 0.0 && r.memory_mb > 0)
 }
 
 /// Cloudflare Containers [`SandboxProvider`] talking to the companion Wrangler HTTP Bridge Worker.
@@ -602,6 +607,10 @@ impl SandboxProvider for CloudflareProvider {
             }
         };
 
+        let observed_at_create = sanitize_observed_bridge_resources(parsed.resources);
+        let metered_resources = observed_at_create
+            .clone()
+            .unwrap_or_else(|| req.resources.clone());
         self.sandboxes
             .lock()
             .expect("cloudflare sandbox tracking lock")
@@ -609,7 +618,8 @@ impl SandboxProvider for CloudflareProvider {
                 parsed.id.clone(),
                 TrackedSandbox {
                     mode: req.mode,
-                    resources: req.resources.clone(),
+                    resources: metered_resources.clone(),
+                    observed_resources: observed_at_create,
                 },
             );
 
@@ -1093,7 +1103,23 @@ impl SandboxProvider for CloudflareProvider {
             }
         };
 
-        let known_resources = tracked.as_ref().map(|t| t.resources.clone());
+        let observed_from_status = sanitize_observed_bridge_resources(parsed.resources);
+        if let Some(ref obs) = observed_from_status {
+            if let Some(entry) = self
+                .sandboxes
+                .lock()
+                .expect("cloudflare sandbox tracking lock")
+                .get_mut(sandbox_id)
+            {
+                entry.observed_resources = Some(obs.clone());
+                entry.resources = obs.clone();
+            }
+        }
+        let known_resources = observed_from_status
+            .or_else(|| tracked.as_ref().and_then(|t| t.observed_resources.clone()));
+        let effective_metered = known_resources
+            .clone()
+            .unwrap_or_else(|| resources_spec.clone());
         let status_out = SandboxStatus {
             sandbox_id: parsed.id.clone(),
             provider_id: PROVIDER_ID.to_string(),
@@ -1116,7 +1142,7 @@ impl SandboxProvider for CloudflareProvider {
             SandboxOperation::Status,
             false,
             timings,
-            &resources_spec,
+            &effective_metered,
             parsed.active_duration_ms,
             ReceiptOutcome::success(),
         );
@@ -1128,8 +1154,9 @@ impl SandboxProvider for CloudflareProvider {
         &self,
         sandbox_id: &str,
     ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError> {
-        let known_resources = self.tracked_sandbox(sandbox_id).map(|t| t.resources);
-        let resources_spec = known_resources.clone().unwrap_or_default();
+        let tracked = self.tracked_sandbox(sandbox_id);
+        let mut known_resources = tracked.as_ref().and_then(|t| t.observed_resources.clone());
+        let resources_spec = tracked.map(|t| t.resources).unwrap_or_default();
 
         validate_sandbox_id_segment(sandbox_id, DiagnosticStep::Drain).map_err(|err| {
             self.attach_failure_receipt(
@@ -1192,6 +1219,9 @@ impl SandboxProvider for CloudflareProvider {
             }
         };
 
+        if let Some(obs) = sanitize_observed_bridge_resources(parsed.resources) {
+            known_resources = Some(obs);
+        }
         let status_out = SandboxStatus {
             sandbox_id: sandbox_id.to_string(),
             provider_id: PROVIDER_ID.to_string(),
@@ -1354,6 +1384,8 @@ struct BridgeCreateResponse {
     status: SandboxState,
     cold_start: bool,
     provision_ms: u64,
+    #[serde(default)]
+    resources: Option<ResourceSpec>,
 }
 
 #[derive(Serialize)]
@@ -1391,12 +1423,16 @@ struct BridgeStatusResponse {
     #[serde(default)]
     exit_code: Option<i32>,
     active_duration_ms: u64,
+    #[serde(default)]
+    resources: Option<ResourceSpec>,
 }
 
 #[derive(Deserialize)]
 struct BridgeDrainResponse {
     status: SandboxState,
     drain_ms: u64,
+    #[serde(default)]
+    resources: Option<ResourceSpec>,
 }
 
 #[derive(Deserialize)]
