@@ -381,13 +381,27 @@ impl TensorlakeProvider {
     }
 
     fn settle_gpu_teardown_us(&self, sandbox_id: &str, teardown_ms: u64) -> u64 {
+        const MAX_TOMBSTONES: usize = 4_096;
         let now = Instant::now();
-        self.gpu_cursors
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(sandbox_id)
-            .map(|mut cursor| cursor.settle_delta_us(teardown_ms, None, true, now))
-            .unwrap_or_else(|| teardown_ms.saturating_mul(1_000))
+        let mut guard = self.gpu_cursors.write().unwrap_or_else(|e| e.into_inner());
+        let delta = if let Some(cursor) = guard.get_mut(sandbox_id) {
+            cursor.settle_teardown_us(teardown_ms, None, now)
+        } else {
+            let mut closed = GpuRuntimeCursor::seeded();
+            let _ = closed.settle_teardown_us(teardown_ms, None, now);
+            guard.insert(sandbox_id.to_string(), closed);
+            teardown_ms.saturating_mul(1_000)
+        };
+        if guard.len() > MAX_TOMBSTONES {
+            if let Some(dead_key) = guard
+                .iter()
+                .find(|(k, v)| v.is_destroyed() && k.as_str() != sandbox_id)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&dead_key);
+            }
+        }
+        delta
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -27,6 +27,8 @@ pub struct GpuRuntimeStateSnapshot {
     pub ttl_secs: Option<u64>,
     #[serde(default = "default_gpu_runtime_active")]
     pub active: bool,
+    #[serde(default)]
+    pub destroyed: bool,
 }
 
 const fn default_gpu_runtime_active() -> bool {

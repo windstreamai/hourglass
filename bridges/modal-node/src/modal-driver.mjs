@@ -101,6 +101,7 @@ export function createModalBridgeDriver({
   defaultAppName = "hourglass-sandboxes",
   teardownPollAttempts = 20,
   teardownPollIntervalMs = 250,
+  exitWatchIntervalMs = 5,
 }) {
   if (!modalClient) {
     throw new Error("modalClient is required");
@@ -146,13 +147,52 @@ export function createModalBridgeDriver({
       : await modalClient.sandboxes.create(app, image, createOpts);
 
     const id = sb.sandboxId;
-    sessions.set(id, {
+    const entry = {
       sb,
       mode,
       createdAt: performance.now(),
       ttlMs: createOpts.timeoutMs,
       stoppedAt: null,
-    });
+      exitCode: null,
+      watchTimer: null,
+      destroying: false,
+    };
+    if (typeof sb.wait === "function") {
+      Promise.resolve()
+        .then(() => sb.wait())
+        .then((code) => {
+          if (Number.isInteger(code) && entry.stoppedAt === null) {
+            entry.stoppedAt = performance.now();
+            entry.exitCode = code;
+          }
+        })
+        .catch(() => {});
+    } else if (exitWatchIntervalMs > 0 && typeof sb.poll === "function") {
+      let pollInFlight = false;
+      const timer = setInterval(() => {
+        if (pollInFlight || entry.stoppedAt !== null || entry.destroying) {
+          return;
+        }
+        pollInFlight = true;
+        Promise.resolve()
+          .then(() => sb.poll())
+          .then((code) => {
+            if (Number.isInteger(code) && entry.stoppedAt === null) {
+              entry.stoppedAt = performance.now();
+              entry.exitCode = code;
+              clearInterval(timer);
+              entry.watchTimer = null;
+            }
+          })
+          .catch(() => {})
+          .finally(() => {
+            pollInFlight = false;
+          });
+      }, exitWatchIntervalMs);
+      timer.unref?.();
+      entry.watchTimer = timer;
+    }
+    sessions.set(id, entry);
 
     return {
       id,
@@ -225,11 +265,21 @@ export function createModalBridgeDriver({
 
   async function getStatus(id) {
     const entry = requireSession(id, "status");
-    const pollCode = await entry.sb.poll();
-    const running = !Number.isInteger(pollCode);
-    if (!running && entry.stoppedAt === null) {
-      entry.stoppedAt = performance.now();
+    let pollCode = entry.exitCode;
+    if (!Number.isInteger(pollCode)) {
+      pollCode = await entry.sb.poll();
+      if (Number.isInteger(pollCode)) {
+        entry.exitCode = pollCode;
+        if (entry.stoppedAt === null) {
+          entry.stoppedAt = performance.now();
+        }
+        if (entry.watchTimer !== null) {
+          clearInterval(entry.watchTimer);
+          entry.watchTimer = null;
+        }
+      }
     }
+    const running = !Number.isInteger(pollCode);
     const effectiveEnd = entry.stoppedAt ?? performance.now();
     const rawActiveMs = Math.max(1, Math.round(effectiveEnd - entry.createdAt));
     const activeDurationMs = Math.min(rawActiveMs, entry.ttlMs);
@@ -255,6 +305,11 @@ export function createModalBridgeDriver({
 
   async function destroySandbox(id) {
     const entry = requireSession(id, "teardown");
+    entry.destroying = true;
+    if (entry.watchTimer !== null) {
+      clearInterval(entry.watchTimer);
+      entry.watchTimer = null;
+    }
     const started = performance.now();
     await entry.sb.terminate();
 

@@ -2727,6 +2727,26 @@ mod tests {
         );
 
         tokio::time::sleep(Duration::from_millis(30)).await;
+        // Concurrent stateless CLI `status` invocations serialize via per-sandbox lock and never
+        // double-count the elapsed 30ms window!
+        let r1 = build_modal_rt_router();
+        let r2 = build_modal_rt_router();
+        let (par_st_1, par_st_2) = tokio::join!(
+            run_sandbox_with_router(&modal_inter_status_args, &r1, Some(&state_store)),
+            run_sandbox_with_router(&modal_inter_status_args, &r2, Some(&state_store)),
+        );
+        let par_env_1: OutcomeEnvelope<hourglass_core::SandboxStatus> =
+            serde_json::from_str(&par_st_1.unwrap()).unwrap();
+        let par_env_2: OutcomeEnvelope<hourglass_core::SandboxStatus> =
+            serde_json::from_str(&par_st_2.unwrap()).unwrap();
+        let par_sum = par_env_1.receipt.resources.gpu_seconds.unwrap()
+            + par_env_2.receipt.resources.gpu_seconds.unwrap();
+        assert!(
+            (0.05..=0.09).contains(&par_sum),
+            "parallel stateless CLI status polls must partition ~30ms of 2x H100 runtime without double-counting, got {par_sum}"
+        );
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
         let Some(Commands::Sandbox(modal_inter_destroy_args)) = Cli::try_parse_from([
             "hourglass",
             "sandbox",
@@ -2750,8 +2770,8 @@ mod tests {
         let inter_del_env: OutcomeEnvelope<serde_json::Value> =
             serde_json::from_str(&inter_del_out).unwrap();
         assert!(
-            inter_del_env.receipt.resources.gpu_seconds.unwrap() >= 0.05,
-            "fresh CLI destroy must settle >=30ms of remaining inter-command 2x H100 runtime, got {:?}",
+            inter_del_env.receipt.resources.gpu_seconds.unwrap() >= 0.04,
+            "fresh CLI destroy must settle >=25ms of remaining inter-command 2x H100 runtime, got {:?}",
             inter_del_env.receipt.resources.gpu_seconds
         );
 

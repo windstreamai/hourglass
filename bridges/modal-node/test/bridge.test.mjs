@@ -61,6 +61,9 @@ function createFakeModalClient({ pollSequence = [null, 137], throwOnCreate = fal
             };
           },
           async terminate() {},
+          async wait() {
+            return new Promise(() => {});
+          },
           async poll() {
             const val = pollSequence[Math.min(pollIdx, pollSequence.length - 1)];
             pollIdx += 1;
@@ -274,4 +277,52 @@ test("Modal bridge fails closed when poll() never converges and scrubs upstream 
   assert.equal(resp.status, 502);
   const raw = await resp.text();
   assert.ok(!raw.includes(CANARY_MODAL_SECRET), "canary secret must never leak");
+});
+
+test("Modal bridge latches early exit duration continuously before delayed status or destroy", async () => {
+  for (const useWait of [true, false]) {
+    const createdMono = performance.now();
+    const modalClient = {
+      apps: { async fromName(name) { return { appId: `ap_${name}` }; } },
+      images: { fromRegistry(tag) { return { tag }; } },
+      sandboxes: {
+        async create() {
+          const sb = {
+            sandboxId: useWait ? "sb-early-wait" : "sb-early-poll",
+            async exec() {
+              return {
+                stdout: { async readText() { return ""; } },
+                stderr: { async readText() { return ""; } },
+                async wait() { return 0; },
+              };
+            },
+            async terminate() {},
+            async poll() {
+              return performance.now() - createdMono >= 20 ? 0 : null;
+            },
+            detach() {},
+          };
+          if (useWait) {
+            sb.wait = () => new Promise((r) => setTimeout(() => r(0), 20));
+          }
+          return sb;
+        },
+      },
+    };
+    const driver = createModalBridgeDriver({ modalClient });
+    const created = await driver.createSandbox({ mode: "worker", gpu: "H100:2" });
+    await new Promise((r) => setTimeout(r, 140));
+    const st = await driver.getStatus(created.id);
+    assert.equal(st.status, "stopped");
+    assert.equal(st.exit_code, 0);
+    assert.ok(
+      st.active_duration_ms < 65,
+      `expected early 20ms exit duration <65ms (useWait=${useWait}), got ${st.active_duration_ms}ms`,
+    );
+    const del = await driver.destroySandbox(created.id);
+    assert.ok(
+      del.active_duration_ms < 65,
+      `expected destroy active_duration_ms <65ms (useWait=${useWait}), got ${del.active_duration_ms}ms`,
+    );
+  }
 });

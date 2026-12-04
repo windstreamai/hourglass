@@ -411,6 +411,12 @@ pub struct PersistedSandboxRecord {
     pub gpu_runtime: Option<GpuRuntimeStateSnapshot>,
 }
 
+/// Advisory OS file lock guard serializing concurrent CLI sandbox state / GPU-cursor updates.
+#[derive(Debug)]
+pub struct SandboxFileLockGuard {
+    _file: fs::File,
+}
+
 /// Local non-secret metadata store for cross-invocation CLI sandbox lookup.
 #[derive(Debug, Clone)]
 pub struct CliSandboxStateStore {
@@ -452,6 +458,78 @@ impl CliSandboxStateStore {
         self.load_all().remove(sandbox_id)
     }
 
+    /// Acquires an exclusive cross-process OS advisory lock for `sandbox_id` so overlapping CLI
+    /// invocations serialize snapshot loading, GPU delta settlement, receipt emission, and save.
+    pub async fn lock_sandbox(
+        &self,
+        sandbox_id: &str,
+    ) -> Result<Option<SandboxFileLockGuard>, HourglassError> {
+        if !is_safe_receipt_identifier(sandbox_id, false) {
+            return Ok(None);
+        }
+        let hex_id: String = sandbox_id.bytes().map(|b| format!("{b:02x}")).collect();
+        let lock_path = self.locks_dir().join(format!("sbx_{hex_id}.lock"));
+        self.acquire_lock_file(&lock_path).await.map(Some)
+    }
+
+    fn locks_dir(&self) -> PathBuf {
+        self.path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new(".hourglass"))
+            .join("locks")
+    }
+
+    async fn acquire_lock_file(
+        &self,
+        lock_path: &Path,
+    ) -> Result<SandboxFileLockGuard, HourglassError> {
+        if let Some(parent) = lock_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+            }
+        }
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(lock_path)
+            .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(SandboxFileLockGuard { _file: file }),
+                Err(fs::TryLockError::WouldBlock) => {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                Err(fs::TryLockError::Error(_)) => {
+                    return Err(HourglassError::telemetry(FailureCode::InternalError));
+                }
+            }
+        }
+    }
+
+    fn acquire_store_lock_blocking(&self) -> Result<SandboxFileLockGuard, HourglassError> {
+        let lock_path = self.locks_dir().join("_store.lock");
+        if let Some(parent) = lock_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+            }
+        }
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+        file.lock()
+            .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+        Ok(SandboxFileLockGuard { _file: file })
+    }
+
     /// Saves or updates a non-secret [`PersistedSandboxRecord`].
     pub fn upsert(&self, record: PersistedSandboxRecord) -> Result<(), HourglassError> {
         if !is_safe_receipt_identifier(&record.sandbox_id, false)
@@ -465,6 +543,7 @@ impl CliSandboxStateStore {
             }
         }
 
+        let _guard = self.acquire_store_lock_blocking()?;
         let mut map = self.load_all();
         map.insert(record.sandbox_id.clone(), record);
         self.write_all(&map)
@@ -472,6 +551,9 @@ impl CliSandboxStateStore {
 
     /// Removes `sandbox_id` from the local state index upon `destroy`.
     pub fn remove(&self, sandbox_id: &str) {
+        let Ok(_guard) = self.acquire_store_lock_blocking() else {
+            return;
+        };
         let mut map = self.load_all();
         if map.remove(sandbox_id).is_some() {
             let _ = self.write_all(&map);
@@ -1812,6 +1894,11 @@ pub async fn run_sandbox_with_router(
     router: &SandboxRouter,
     state_store: Option<&CliSandboxStateStore>,
 ) -> Result<String, HourglassError> {
+    let _sandbox_lock = match (state_store, target_sandbox_id_from_action(&args.action)) {
+        (Some(store), Some(target_id)) => store.lock_sandbox(target_id).await?,
+        _ => None,
+    };
+
     if let Some(store) = state_store {
         for rec in store.load_all().into_values() {
             let sid = rec.sandbox_id.clone();

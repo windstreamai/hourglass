@@ -54,6 +54,8 @@ struct TrackedModalSandbox {
     gpu_cursor: GpuRuntimeCursor,
 }
 
+const MAX_CLOSED_GPU_CURSORS: usize = 4_096;
+
 /// Modal gVisor [`SandboxProvider`] communicating with `bridges/modal-node/`.
 #[derive(Clone)]
 pub struct ModalProvider {
@@ -63,6 +65,7 @@ pub struct ModalProvider {
     pricing_catalog: Option<PricingCatalog>,
     max_resources: Option<ResourceSpec>,
     sandboxes: Arc<Mutex<BTreeMap<String, TrackedModalSandbox>>>,
+    closed_gpu_cursors: Arc<Mutex<BTreeMap<String, GpuRuntimeCursor>>>,
 }
 
 impl std::fmt::Debug for ModalProvider {
@@ -113,6 +116,7 @@ impl ModalProvider {
             pricing_catalog: PricingCatalog::builtin().ok(),
             max_resources: None,
             sandboxes: Arc::new(Mutex::new(BTreeMap::new())),
+            closed_gpu_cursors: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -456,16 +460,25 @@ impl ModalProvider {
 
     fn settle_gpu_operation_us(&self, sandbox_id: &str, reported_op_ms: u64) -> u64 {
         let now = Instant::now();
-        self.sandboxes
+        if let Some(entry) = self
+            .sandboxes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get_mut(sandbox_id)
-            .map(|entry| {
-                entry
-                    .gpu_cursor
-                    .settle_delta_us(reported_op_ms, None, false, now)
-            })
-            .unwrap_or_else(|| reported_op_ms.saturating_mul(1_000))
+        {
+            return entry
+                .gpu_cursor
+                .settle_delta_us(reported_op_ms, None, false, now);
+        }
+        if let Some(closed) = self
+            .closed_gpu_cursors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(sandbox_id)
+        {
+            return closed.settle_delta_us(reported_op_ms, None, false, now);
+        }
+        reported_op_ms.saturating_mul(1_000)
     }
 
     fn settle_gpu_status_us(
@@ -477,31 +490,41 @@ impl ModalProvider {
         let now = Instant::now();
         let is_terminal = matches!(state, SandboxState::Stopped | SandboxState::Failed);
         let stop_ms = is_terminal.then_some(active_duration_ms);
-        self.sandboxes
+        if let Some(entry) = self
+            .sandboxes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get_mut(sandbox_id)
-            .map(|entry| {
-                entry
-                    .gpu_cursor
-                    .settle_delta_us(0, stop_ms, is_terminal, now)
-            })
-            .unwrap_or(0)
+        {
+            return entry
+                .gpu_cursor
+                .settle_delta_us(0, stop_ms, is_terminal, now);
+        }
+        0
     }
 
     fn settle_gpu_drain_us(&self, sandbox_id: &str, state: SandboxState, drain_ms: u64) -> u64 {
         let now = Instant::now();
         let is_terminal = matches!(state, SandboxState::Stopped | SandboxState::Failed);
-        self.sandboxes
+        if let Some(entry) = self
+            .sandboxes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get_mut(sandbox_id)
-            .map(|entry| {
-                entry
-                    .gpu_cursor
-                    .settle_delta_us(drain_ms, None, is_terminal, now)
-            })
-            .unwrap_or_else(|| drain_ms.saturating_mul(1_000))
+        {
+            return entry
+                .gpu_cursor
+                .settle_delta_us(drain_ms, None, is_terminal, now);
+        }
+        if let Some(closed) = self
+            .closed_gpu_cursors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(sandbox_id)
+        {
+            return closed.settle_delta_us(drain_ms, None, is_terminal, now);
+        }
+        drain_ms.saturating_mul(1_000)
     }
 
     fn settle_gpu_teardown_us(
@@ -511,16 +534,36 @@ impl ModalProvider {
         active_duration_ms: Option<u64>,
     ) -> u64 {
         let now = Instant::now();
-        self.sandboxes
+        if let Some(mut entry) = self
+            .sandboxes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(sandbox_id)
-            .map(|mut entry| {
-                entry
-                    .gpu_cursor
-                    .settle_delta_us(teardown_ms, active_duration_ms, true, now)
-            })
-            .unwrap_or_else(|| teardown_ms.saturating_mul(1_000))
+        {
+            let delta = entry
+                .gpu_cursor
+                .settle_teardown_us(teardown_ms, active_duration_ms, now);
+            let mut closed = self
+                .closed_gpu_cursors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if closed.len() >= MAX_CLOSED_GPU_CURSORS {
+                if let Some(oldest_key) = closed.keys().next().cloned() {
+                    closed.remove(&oldest_key);
+                }
+            }
+            closed.insert(sandbox_id.to_string(), entry.gpu_cursor);
+            return delta;
+        }
+        if self
+            .closed_gpu_cursors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(sandbox_id)
+        {
+            return 0;
+        }
+        teardown_ms.saturating_mul(1_000)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -804,6 +847,10 @@ impl SandboxProvider for ModalProvider {
         })?;
 
         let now = Instant::now();
+        self.closed_gpu_cursors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&parsed.id);
         self.sandboxes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -2278,6 +2325,64 @@ mod tests {
         assert!(
             capped_gpu_s <= 0.045,
             "2x H100 sandbox exited at 20ms and destroyed at 90ms must bound settlement to <=0.04s, got {capped_gpu_s}"
+        );
+
+        // 4. In-flight `exec` completing AFTER `destroy` encounters the closed tombstone cursor
+        //    and emits `0.0` GPU-seconds (never falling back to full `exec_ms` or reopening).
+        Mock::given(method("POST"))
+            .and(path("/v1/sandbox/sb_modal_late_exec/exec"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(60))
+                    .set_body_json(json!({
+                        "exit_code": 137,
+                        "stdout_b64": "",
+                        "stderr_b64": "",
+                        "exec_ms": 60
+                    })),
+            )
+            .mount(&stop_server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/v1/sandbox/sb_modal_late_exec"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "destroyed": true,
+                "teardown_ms": 1
+            })))
+            .mount(&stop_server)
+            .await;
+        assert!(stop_provider.seed_known_sandbox(
+            "sb_modal_late_exec",
+            WorkloadMode::Command,
+            &cmd_req.resources
+        ));
+        stop_provider.seed_gpu_runtime_state(
+            "sb_modal_late_exec",
+            GpuRuntimeStateSnapshot {
+                created_at_epoch_us: Some(crate::adapters::common::unix_now_us()),
+                settled_runtime_us: 0,
+                ttl_secs: Some(300),
+                active: true,
+                destroyed: false,
+            },
+        );
+        let p_late_exec = stop_provider.clone();
+        let p_early_del = stop_provider.clone();
+        let late_req = ExecRequest::new(["sleep", "5"]);
+        let (late_ex, early_del) = tokio::join!(
+            p_late_exec.exec("sb_modal_late_exec", &late_req),
+            async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                p_early_del.destroy("sb_modal_late_exec").await
+            }
+        );
+        let late_ex = late_ex.unwrap();
+        let early_del = early_del.unwrap();
+        assert!(early_del.receipt.resources.gpu_seconds.unwrap() >= 0.03);
+        assert_eq!(
+            late_ex.receipt.resources.gpu_seconds,
+            Some(0.0),
+            "late in-flight exec finishing after destroy must emit 0.0 GPU-seconds"
         );
     }
 }

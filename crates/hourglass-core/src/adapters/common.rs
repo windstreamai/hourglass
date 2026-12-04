@@ -1292,6 +1292,7 @@ pub(crate) struct GpuRuntimeCursor {
     settled_runtime_us: u64,
     ttl_secs: Option<u64>,
     active: bool,
+    destroyed: bool,
     monotonic_anchor: Option<(Instant, u64)>,
 }
 
@@ -1304,6 +1305,7 @@ impl GpuRuntimeCursor {
             settled_runtime_us: 0,
             ttl_secs: (ttl_secs > 0).then_some(ttl_secs),
             active,
+            destroyed: false,
             monotonic_anchor: Some((now, cur_us)),
         }
     }
@@ -1314,6 +1316,7 @@ impl GpuRuntimeCursor {
             settled_runtime_us: 0,
             ttl_secs: None,
             active: true,
+            destroyed: false,
             monotonic_anchor: None,
         }
     }
@@ -1324,7 +1327,8 @@ impl GpuRuntimeCursor {
             created_at_epoch_us: snap.created_at_epoch_us,
             settled_runtime_us: snap.settled_runtime_us,
             ttl_secs: snap.ttl_secs.filter(|&s| s > 0),
-            active: snap.active,
+            active: snap.active && !snap.destroyed,
+            destroyed: snap.destroyed,
             monotonic_anchor: Some((now, cur_us)),
         }
     }
@@ -1335,7 +1339,12 @@ impl GpuRuntimeCursor {
             settled_runtime_us: self.settled_runtime_us,
             ttl_secs: self.ttl_secs,
             active: self.active,
+            destroyed: self.destroyed,
         }
+    }
+
+    pub(crate) const fn is_destroyed(&self) -> bool {
+        self.destroyed
     }
 
     fn ttl_us(&self) -> Option<u64> {
@@ -1358,6 +1367,20 @@ impl GpuRuntimeCursor {
         }
     }
 
+    /// Atomically settles teardown and permanently closes the cursor (`destroyed = true`) so any
+    /// late-completing in-flight operation cannot reopen or re-bill post-deallocation GPU time.
+    pub(crate) fn settle_teardown_us(
+        &mut self,
+        teardown_ms: u64,
+        authoritative_stop_ms: Option<u64>,
+        now: Instant,
+    ) -> u64 {
+        let delta = self.settle_delta_us(teardown_ms, authoritative_stop_ms, true, now);
+        self.active = false;
+        self.destroyed = true;
+        delta
+    }
+
     /// Atomically settles and returns the incremental allocated-GPU duration in microseconds.
     pub(crate) fn settle_delta_us(
         &mut self,
@@ -1366,6 +1389,9 @@ impl GpuRuntimeCursor {
         is_terminal: bool,
         now: Instant,
     ) -> u64 {
+        if self.destroyed {
+            return 0;
+        }
         if !self.active {
             if !is_terminal {
                 let cur_us = self.now_epoch_us(now);

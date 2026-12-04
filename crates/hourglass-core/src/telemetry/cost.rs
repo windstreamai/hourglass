@@ -273,7 +273,6 @@ pub fn estimate_receipt_cost_with_floor(
             )))
         && receipt.resources.vcpu_seconds == 0.0
         && receipt.resources.memory_gb_seconds == 0.0
-        && receipt.resources.gpu_seconds.unwrap_or(0.0) == 0.0
     {
         &zero_timings
     } else {
@@ -399,5 +398,38 @@ mod tests {
         let gpu_status_cost =
             estimate_receipt_cost(&gpu_status_receipt, &catalog).expect("estimate gpu status cost");
         assert_eq!(gpu_status_cost.catalog_estimated_cost_usd, 0.0);
+
+        // Positive GPU-only status delta (`vcpu_seconds == 0.0`, `memory_gb_seconds == 0.0`,
+        // `gpu_seconds == Some(1.0)`) must NOT fall back to `active_duration_ms` for CPU/RAM!
+        let gpu_1_spec =
+            ResourceSpec::new(1.0, 1_024).with_gpu(crate::types::GpuSpec::new("H100", 1));
+        let mut gpu_delta_resources = ReceiptResources::from_spec_and_duration_ms(&gpu_1_spec, 0);
+        gpu_delta_resources.gpu_seconds = Some(1.0);
+        let gpu_delta_status = Receipt::new(
+            Some("sbx_gpu_status_pos_delta".to_string()),
+            "modal",
+            WorkloadMode::Worker,
+            SandboxOperation::Status,
+            false,
+            ReceiptTimings {
+                active_duration_ms: Some(90_000),
+                ..ReceiptTimings::default()
+            },
+            gpu_delta_resources,
+            ReceiptCost {
+                billing_model: BillingModel::ActiveCpu,
+                pricing_catalog_version: DEFAULT_PRICING_CATALOG_VERSION.to_string(),
+                catalog_estimated_cost_usd: 0.0,
+                provider_reported_cost_usd: None,
+            },
+            ReceiptOutcome::success(),
+        );
+        let gpu_delta_cost = estimate_receipt_cost(&gpu_delta_status, &catalog)
+            .expect("estimate positive gpu status delta");
+        assert!(
+            (gpu_delta_cost.catalog_estimated_cost_usd - 0.00109700).abs() < 1e-12,
+            "expected exact 1.0 H100 GPU-second ($0.00109700) without 90s CPU/RAM inflation, got {}",
+            gpu_delta_cost.catalog_estimated_cost_usd
+        );
     }
 }
