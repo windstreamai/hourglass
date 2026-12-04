@@ -1627,12 +1627,13 @@ impl SandboxProvider for FlyProvider {
         };
 
         let (raw_exit_code, oom_killed) = extract_latest_exit_metadata(&machine.events);
-        let exit_code = if base_state == SandboxState::Running {
-            None
-        } else {
+        let is_terminal_state = matches!(base_state, SandboxState::Stopped | SandboxState::Failed);
+        let exit_code = if is_terminal_state {
             raw_exit_code
+        } else {
+            None
         };
-        let (state, failure_code) = if oom_killed && base_state != SandboxState::Running {
+        let (state, failure_code) = if oom_killed && is_terminal_state {
             (SandboxState::Failed, Some(FailureCode::OomKilled))
         } else if base_state == SandboxState::Failed {
             (
@@ -2155,6 +2156,7 @@ fn is_start_boundary_event(event_type: &str) -> bool {
     event_type.eq_ignore_ascii_case("start")
         || event_type.eq_ignore_ascii_case("restart")
         || event_type.eq_ignore_ascii_case("launch")
+        || event_type.eq_ignore_ascii_case("replace")
 }
 
 fn is_run_boundary_event(event_type: &str) -> bool {
@@ -4101,5 +4103,145 @@ mod tests {
         assert_eq!(rollover_137.data.state, SandboxState::Failed);
         assert_eq!(rollover_137.data.failure_code, Some(FailureCode::OomKilled));
         assert!(!rollover_137.receipt.outcome.ok);
+
+        //    5e. OOM exit -> restarting (`starting` / `replacing`, both before and after newer
+        //        `start` event) -> `started`: middle `starting` responses must remain `Pending`
+        //        with `exit_code: None`, `failure_code: None`, and `receipt.outcome.ok == true`.
+        let restarting_oom = provider
+            .spawn_worker(&make_worker_req())
+            .await
+            .expect("spawn restarting oom worker");
+        let room_id = restarting_oom.data.sandbox_id;
+        let room_mid = restarting_oom
+            .data
+            .provider_instance_id
+            .expect("machine id");
+
+        fly_api.set_machine_state_and_raw_events(
+            "hg-drain-recovery",
+            &room_mid,
+            "stopped",
+            vec![
+                json!({
+                    "id": "ev_room_oom",
+                    "type": "exit",
+                    "status": "stopped",
+                    "timestamp": 1_000,
+                    "request": { "exit_event": { "exit_code": 137, "oom_killed": true } }
+                }),
+                json!({
+                    "id": "ev_room_start_1",
+                    "type": "start",
+                    "status": "started",
+                    "timestamp": 900
+                }),
+            ],
+        );
+        let room_failed = provider.status(&room_id).await.expect("initial OOM status");
+        assert_eq!(room_failed.data.state, SandboxState::Failed);
+        assert_eq!(room_failed.data.failure_code, Some(FailureCode::OomKilled));
+        assert!(!room_failed.receipt.outcome.ok);
+
+        // Machine enters `starting` while previous run's OOM exit is still the latest event:
+        fly_api.set_machine_state_and_raw_events(
+            "hg-drain-recovery",
+            &room_mid,
+            "starting",
+            vec![
+                json!({
+                    "id": "ev_room_oom",
+                    "type": "exit",
+                    "status": "stopped",
+                    "timestamp": 1_000,
+                    "request": { "exit_event": { "exit_code": 137, "oom_killed": true } }
+                }),
+                json!({
+                    "id": "ev_room_start_1",
+                    "type": "start",
+                    "status": "started",
+                    "timestamp": 900
+                }),
+            ],
+        );
+        let room_starting_pre = provider
+            .status(&room_id)
+            .await
+            .expect("starting before new start event must stay Pending");
+        assert_eq!(room_starting_pre.data.state, SandboxState::Pending);
+        assert_eq!(room_starting_pre.data.exit_code, None);
+        assert_eq!(room_starting_pre.data.failure_code, None);
+        assert!(room_starting_pre.receipt.outcome.ok);
+
+        // Newer `start` event recorded while machine state is still `starting`:
+        fly_api.set_machine_state_and_raw_events(
+            "hg-drain-recovery",
+            &room_mid,
+            "starting",
+            vec![
+                json!({
+                    "id": "ev_room_start_2",
+                    "type": "start",
+                    "status": "starting",
+                    "timestamp": 2_000
+                }),
+                json!({
+                    "id": "ev_room_oom",
+                    "type": "exit",
+                    "status": "stopped",
+                    "timestamp": 1_000,
+                    "request": { "exit_event": { "exit_code": 137, "oom_killed": true } }
+                }),
+                json!({
+                    "id": "ev_room_start_1",
+                    "type": "start",
+                    "status": "started",
+                    "timestamp": 900
+                }),
+            ],
+        );
+        let room_starting_post = provider
+            .status(&room_id)
+            .await
+            .expect("starting with newer start event must stay Pending");
+        assert_eq!(room_starting_post.data.state, SandboxState::Pending);
+        assert_eq!(room_starting_post.data.exit_code, None);
+        assert_eq!(room_starting_post.data.failure_code, None);
+        assert!(room_starting_post.receipt.outcome.ok);
+
+        // Machine reaches `started`:
+        fly_api.set_machine_state_and_raw_events(
+            "hg-drain-recovery",
+            &room_mid,
+            "started",
+            vec![
+                json!({
+                    "id": "ev_room_start_2",
+                    "type": "start",
+                    "status": "started",
+                    "timestamp": 2_000
+                }),
+                json!({
+                    "id": "ev_room_oom",
+                    "type": "exit",
+                    "status": "stopped",
+                    "timestamp": 1_000,
+                    "request": { "exit_event": { "exit_code": 137, "oom_killed": true } }
+                }),
+                json!({
+                    "id": "ev_room_start_1",
+                    "type": "start",
+                    "status": "started",
+                    "timestamp": 900
+                }),
+            ],
+        );
+        let room_started = provider
+            .status(&room_id)
+            .await
+            .expect("started after restart must report Running");
+        assert_eq!(room_started.data.state, SandboxState::Running);
+        assert_eq!(room_started.data.exit_code, None);
+        assert_eq!(room_started.data.failure_code, None);
+        assert!(room_started.receipt.outcome.ok);
     }
 }
