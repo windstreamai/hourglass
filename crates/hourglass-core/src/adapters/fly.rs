@@ -130,6 +130,42 @@ enum FlyDrainState {
     CompletedStop,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct FlyEventIdentity {
+    id: Option<String>,
+    timestamp: Option<i64>,
+}
+
+impl FlyEventIdentity {
+    fn from_wire(ev: &FlyMachineEventWire) -> Self {
+        Self {
+            id: ev
+                .id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            timestamp: ev.timestamp,
+        }
+    }
+
+    fn is_identifiable(&self) -> bool {
+        self.id.is_some() || self.timestamp.is_some()
+    }
+
+    fn is_strictly_newer_or_distinct(&self, baseline: &Self) -> bool {
+        if let (Some(cur_ts), Some(base_ts)) = (self.timestamp, baseline.timestamp) {
+            if cur_ts != base_ts {
+                return cur_ts > base_ts;
+            }
+        }
+        if let (Some(cur_id), Some(base_id)) = (&self.id, &baseline.id) {
+            return cur_id != base_id;
+        }
+        false
+    }
+}
+
 #[derive(Debug, Clone)]
 struct FlySandboxSession {
     app_name: String,
@@ -143,6 +179,10 @@ struct FlySandboxSession {
     in_flight_drains: usize,
     observed_exit_count: usize,
     drain_exit_baseline: usize,
+    observed_run_start: Option<FlyEventIdentity>,
+    observed_latest_exit: Option<FlyEventIdentity>,
+    drained_run_start: Option<FlyEventIdentity>,
+    pre_drain_exit: Option<FlyEventIdentity>,
     created_at: Instant,
     last_billed_at: Instant,
 }
@@ -242,6 +282,8 @@ struct FlyMachineWireResponse {
 
 #[derive(Deserialize)]
 struct FlyMachineEventWire {
+    #[serde(default)]
+    id: Option<String>,
     #[serde(default, rename = "type")]
     event_type: String,
     #[serde(default)]
@@ -1019,6 +1061,8 @@ impl SandboxProvider for FlyProvider {
         let ready_at = Instant::now();
         let provision_ms = elapsed_ms_at_least_one(started_at, ready_at);
         let initial_exit_count = count_exit_events(&created_machine.events);
+        let initial_run_start = extract_latest_start_identity(&created_machine.events);
+        let initial_latest_exit = extract_latest_exit_identity(&created_machine.events);
         let machine_id = created_machine.id;
 
         let session = FlySandboxSession {
@@ -1033,6 +1077,10 @@ impl SandboxProvider for FlyProvider {
             in_flight_drains: 0,
             observed_exit_count: initial_exit_count,
             drain_exit_baseline: initial_exit_count,
+            observed_run_start: initial_run_start.clone(),
+            observed_latest_exit: initial_latest_exit.clone(),
+            drained_run_start: initial_run_start,
+            pre_drain_exit: initial_latest_exit,
             created_at: ready_at,
             last_billed_at: ready_at,
         };
@@ -1505,16 +1553,44 @@ impl SandboxProvider for FlyProvider {
 
         let base_state = map_fly_machine_state(&machine.state);
         let current_exit_count = count_exit_events(&machine.events);
+        let current_run_start = extract_latest_start_identity(&machine.events);
+        let current_latest_exit = extract_latest_exit_identity(&machine.events);
+        let visible_post_restart_exit = has_post_restart_exit_sequence(&machine.events);
         let effective_draining = if let Ok(mut guard) = self.sessions.write() {
             if let Some(entry) = guard.get_mut(sandbox_id) {
                 entry.observed_exit_count = current_exit_count;
+                if let Some(ref cur_s) = current_run_start {
+                    entry.observed_run_start = Some(cur_s.clone());
+                }
+                if let Some(ref cur_e) = current_latest_exit {
+                    entry.observed_latest_exit = Some(cur_e.clone());
+                }
                 if entry.in_flight_drains == 0 {
-                    let subsequent_run_exited =
-                        current_exit_count > entry.drain_exit_baseline.saturating_add(1);
-                    let drained_run_already_exited = current_exit_count > entry.drain_exit_baseline;
+                    let subsequent_run_started =
+                        match (&entry.drained_run_start, &current_run_start) {
+                            (Some(base_s), Some(cur_s))
+                                if base_s.is_identifiable() && cur_s.is_identifiable() =>
+                            {
+                                cur_s.is_strictly_newer_or_distinct(base_s)
+                            }
+                            _ => false,
+                        } || (entry.pre_drain_exit.is_none() && visible_post_restart_exit)
+                            || current_exit_count > entry.drain_exit_baseline.saturating_add(1);
+
+                    let drained_run_already_exited = subsequent_run_started
+                        || match (&entry.pre_drain_exit, &current_latest_exit) {
+                            (None, Some(_)) => true,
+                            (Some(base_e), Some(cur_e))
+                                if base_e.is_identifiable() && cur_e.is_identifiable() =>
+                            {
+                                cur_e.is_strictly_newer_or_distinct(base_e)
+                            }
+                            _ => current_exit_count > entry.drain_exit_baseline,
+                        };
+
                     match (entry.draining, base_state) {
                         (FlyDrainState::None, _) => {}
-                        (_, _) if subsequent_run_exited => {
+                        (_, _) if subsequent_run_started => {
                             entry.draining = FlyDrainState::None;
                             entry.pre_drain_state = FlyDrainState::None;
                         }
@@ -1655,6 +1731,35 @@ impl SandboxProvider for FlyProvider {
         )?;
 
         let prev_draining = session.draining;
+        if prev_draining != FlyDrainState::Confirmed {
+            let inspect_url = format!(
+                "{}/apps/{}/machines/{}",
+                target.api_base_url, session.app_name, session.machine_id
+            );
+            if let Ok(resp) = self
+                .send_fly_request::<()>(
+                    &target,
+                    Method::GET,
+                    &inspect_url,
+                    None,
+                    Some(Duration::from_secs(2)),
+                    DiagnosticStep::Drain,
+                )
+                .await
+            {
+                if let Ok(snap) = resp.json::<FlyMachineWireResponse>().await {
+                    if let Ok(mut guard) = self.sessions.write() {
+                        if let Some(entry) = guard.get_mut(sandbox_id) {
+                            entry.observed_exit_count = count_exit_events(&snap.events);
+                            if let Some(s) = extract_latest_start_identity(&snap.events) {
+                                entry.observed_run_start = Some(s);
+                            }
+                            entry.observed_latest_exit = extract_latest_exit_identity(&snap.events);
+                        }
+                    }
+                }
+            }
+        }
         {
             let mut guard = self.sessions.write().map_err(|_| {
                 let err = HourglassError::provider(
@@ -1676,6 +1781,8 @@ impl SandboxProvider for FlyProvider {
                     entry.pre_drain_state = entry.draining;
                     if entry.draining != FlyDrainState::Confirmed {
                         entry.drain_exit_baseline = entry.observed_exit_count;
+                        entry.drained_run_start = entry.observed_run_start.clone();
+                        entry.pre_drain_exit = entry.observed_latest_exit.clone();
                     }
                 }
                 entry.in_flight_drains = entry.in_flight_drains.saturating_add(1);
@@ -2044,11 +2151,73 @@ fn count_exit_events(events: &[FlyMachineEventWire]) -> usize {
         .count()
 }
 
-fn is_run_boundary_event(event_type: &str) -> bool {
-    event_type.eq_ignore_ascii_case("exit")
-        || event_type.eq_ignore_ascii_case("start")
+fn is_start_boundary_event(event_type: &str) -> bool {
+    event_type.eq_ignore_ascii_case("start")
         || event_type.eq_ignore_ascii_case("restart")
         || event_type.eq_ignore_ascii_case("launch")
+}
+
+fn is_run_boundary_event(event_type: &str) -> bool {
+    event_type.eq_ignore_ascii_case("exit") || is_start_boundary_event(event_type)
+}
+
+fn select_newest_matching_event<F>(
+    events: &[FlyMachineEventWire],
+    mut pred: F,
+) -> Option<&FlyMachineEventWire>
+where
+    F: FnMut(&FlyMachineEventWire) -> bool,
+{
+    let matched: Vec<(usize, &FlyMachineEventWire)> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, ev)| pred(ev))
+        .collect();
+    if !matched.is_empty() && matched.iter().all(|(_, ev)| ev.timestamp.is_some()) {
+        matched
+            .into_iter()
+            .max_by_key(|(idx, ev)| (ev.timestamp.unwrap_or_default(), std::cmp::Reverse(*idx)))
+            .map(|(_, ev)| ev)
+    } else {
+        matched.first().map(|(_, ev)| *ev)
+    }
+}
+
+fn extract_latest_start_identity(events: &[FlyMachineEventWire]) -> Option<FlyEventIdentity> {
+    select_newest_matching_event(events, |ev| is_start_boundary_event(&ev.event_type))
+        .map(FlyEventIdentity::from_wire)
+}
+
+fn extract_latest_exit_identity(events: &[FlyMachineEventWire]) -> Option<FlyEventIdentity> {
+    select_newest_matching_event(events, |ev| ev.event_type.eq_ignore_ascii_case("exit"))
+        .map(FlyEventIdentity::from_wire)
+}
+
+/// Returns `true` when the visible newest-first `events` slice proves at least two distinct runs
+/// exited (`exit_newest` -> `start/restart` -> `exit_older`).
+fn has_post_restart_exit_sequence(events: &[FlyMachineEventWire]) -> bool {
+    let mut ordered: Vec<(usize, &FlyMachineEventWire)> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, ev)| is_run_boundary_event(&ev.event_type))
+        .collect();
+    if ordered.len() < 3 {
+        return false;
+    }
+    if ordered.iter().all(|(_, ev)| ev.timestamp.is_some()) {
+        ordered
+            .sort_by_key(|(idx, ev)| (std::cmp::Reverse(ev.timestamp.unwrap_or_default()), *idx));
+    }
+    let mut phase = 0_u8;
+    for (_, ev) in ordered {
+        match phase {
+            0 if ev.event_type.eq_ignore_ascii_case("exit") => phase = 1,
+            1 if is_start_boundary_event(&ev.event_type) => phase = 2,
+            2 if ev.event_type.eq_ignore_ascii_case("exit") => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 fn extract_latest_exit_metadata(events: &[FlyMachineEventWire]) -> (Option<i32>, bool) {
@@ -2058,23 +2227,9 @@ fn extract_latest_exit_metadata(events: &[FlyMachineEventWire]) -> (Option<i32>,
     // and otherwise select the first run-boundary event in upstream newest-first order.
     // If a `start`/`restart`/`launch` event is newer than any historical `exit`, the
     // current machine execution has not produced an exit event yet.
-    let boundary_events: Vec<(usize, &FlyMachineEventWire)> = events
-        .iter()
-        .enumerate()
-        .filter(|(_, ev)| is_run_boundary_event(&ev.event_type))
-        .collect();
-    let newest = if !boundary_events.is_empty()
-        && boundary_events.iter().all(|(_, ev)| ev.timestamp.is_some())
+    if let Some(ev) =
+        select_newest_matching_event(events, |ev| is_run_boundary_event(&ev.event_type))
     {
-        boundary_events
-            .into_iter()
-            .max_by_key(|(idx, ev)| (ev.timestamp.unwrap_or_default(), std::cmp::Reverse(*idx)))
-            .map(|(_, ev)| ev)
-    } else {
-        boundary_events.first().map(|(_, ev)| *ev)
-    };
-
-    if let Some(ev) = newest {
         if ev.event_type.eq_ignore_ascii_case("exit") {
             if let Some(req) = &ev.request {
                 if let Some(exit_ev) = &req.exit_event {
@@ -3841,5 +3996,110 @@ mod tests {
         assert_eq!(suspended_after_restart.data.failure_code, None);
         assert_eq!(suspended_after_restart.data.exit_code, None);
         assert!(suspended_after_restart.receipt.outcome.ok);
+
+        //    5d. Event-window rollover: drained worker stops (exit 143), restarts (unpolled), and
+        //        exits 143 / non-OOM 137 after Fly's recent-events window rolled over and evicted
+        //        the prior start + drained exit (so `events` has ONLY `[exit_new, start_new]`,
+        //        leaving `count_exit_events == 1`!). Must still clear stale drain state and fail!
+        let rollover_worker = provider
+            .spawn_worker(&make_worker_req())
+            .await
+            .expect("spawn rollover worker");
+        let rollover_id = rollover_worker.data.sandbox_id;
+        let rollover_mid = rollover_worker
+            .data
+            .provider_instance_id
+            .expect("machine id");
+        provider
+            .drain(&rollover_id)
+            .await
+            .expect("drain rollover worker");
+        // Simulate window rollover: prior `start` and drained `exit` were evicted; only the
+        // restarted run's `start` and subsequent `exit 143` remain (`count_exit_events == 1`).
+        fly_api.set_machine_state_and_raw_events(
+            "hg-drain-recovery",
+            &rollover_mid,
+            "stopped",
+            vec![
+                json!({
+                    "id": "ev_new_exit_143",
+                    "type": "exit",
+                    "status": "stopped",
+                    "timestamp": 9_000_000_000_200_i64,
+                    "request": { "exit_event": { "exit_code": 143, "oom_killed": false } }
+                }),
+                json!({
+                    "id": "ev_new_start",
+                    "type": "start",
+                    "status": "started",
+                    "timestamp": 9_000_000_000_100_i64
+                }),
+            ],
+        );
+        let rollover_143 = provider
+            .status(&rollover_id)
+            .await
+            .expect("status after rolled-over unpolled restart + exit 143");
+        assert_eq!(rollover_143.data.state, SandboxState::Failed);
+        assert_eq!(
+            rollover_143.data.failure_code,
+            Some(FailureCode::WorkerEntrypointFailed)
+        );
+        assert!(!rollover_143.receipt.outcome.ok);
+
+        // Same rollover starting from `CompletedStop` followed by unpolled restart + non-OOM 137:
+        let rollover_worker_2 = provider
+            .spawn_worker(&make_worker_req())
+            .await
+            .expect("spawn second rollover worker");
+        let rollover_id_2 = rollover_worker_2.data.sandbox_id;
+        let rollover_mid_2 = rollover_worker_2
+            .data
+            .provider_instance_id
+            .expect("machine id");
+        provider
+            .drain(&rollover_id_2)
+            .await
+            .expect("drain second rollover worker");
+        fly_api.set_machine_exit(
+            "hg-drain-recovery",
+            &rollover_mid_2,
+            "stopped",
+            Some(143),
+            Some(false),
+        );
+        let polled_stopped = provider
+            .status(&rollover_id_2)
+            .await
+            .expect("status transitions to CompletedStop");
+        assert_eq!(polled_stopped.data.state, SandboxState::Stopped);
+
+        fly_api.set_machine_state_and_raw_events(
+            "hg-drain-recovery",
+            &rollover_mid_2,
+            "stopped",
+            vec![
+                json!({
+                    "id": "ev_roll2_exit_137",
+                    "type": "exit",
+                    "status": "stopped",
+                    "timestamp": 9_000_000_000_400_i64,
+                    "request": { "exit_event": { "exit_code": 137, "oom_killed": false } }
+                }),
+                json!({
+                    "id": "ev_roll2_start",
+                    "type": "start",
+                    "status": "started",
+                    "timestamp": 9_000_000_000_300_i64
+                }),
+            ],
+        );
+        let rollover_137 = provider
+            .status(&rollover_id_2)
+            .await
+            .expect("status after CompletedStop + rolled-over unpolled restart + exit 137");
+        assert_eq!(rollover_137.data.state, SandboxState::Failed);
+        assert_eq!(rollover_137.data.failure_code, Some(FailureCode::OomKilled));
+        assert!(!rollover_137.receipt.outcome.ok);
     }
 }
