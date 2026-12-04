@@ -725,7 +725,7 @@ impl SandboxRouter {
                             req.mode,
                             op,
                             &effective_req_resources,
-                            true,
+                            false,
                         )
                         .await;
 

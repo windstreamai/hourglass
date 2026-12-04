@@ -1168,6 +1168,12 @@ impl SandboxProvider for FlyProvider {
             ));
         }
 
+        if let Some(obs) =
+            merge_observed_fly_guest_resources(&created_machine, &provisioned_resources)
+        {
+            provisioned_resources = obs;
+        }
+
         if let Some(ref req_gpu) = allocated_gpu {
             if !fly_observed_gpu_satisfies_request(&created_machine, req_gpu) {
                 self.best_effort_cleanup(
@@ -1236,11 +1242,6 @@ impl SandboxProvider for FlyProvider {
             ));
         }
 
-        if let Some(obs) =
-            merge_observed_fly_guest_resources(&created_machine, &provisioned_resources)
-        {
-            provisioned_resources = obs;
-        }
         let ready_at = Instant::now();
         let provision_ms = elapsed_ms_at_least_one(started_at, ready_at);
         let initial_exit_count = count_exit_events(&created_machine.events);
@@ -5154,5 +5155,12 @@ mod tests {
         let under_err = bad_fly.create(&gpu_req).await.unwrap_err();
         assert_eq!(under_err.failure_code(), FailureCode::CapabilityUnsatisfied);
         assert_eq!(deleted_bad.load(Ordering::SeqCst), 1);
+        let under_rcpt = under_err.receipt().expect("rejection receipt");
+        assert_eq!(
+            under_rcpt.resources.gpu_model, None,
+            "rejected gpus: 0 Fly machine must not bill requested GPUs"
+        );
+        assert_eq!(under_rcpt.resources.gpu_count, None);
+        assert_eq!(under_rcpt.resources.gpu_seconds, None);
     }
 }

@@ -154,6 +154,27 @@ impl ModalProvider {
                 &resources_spec,
             )
         })?;
+        if req.timeout_ms == Some(0) {
+            let err = HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::ExecTimeout,
+                DiagnosticStep::Exec,
+            );
+            let rcpt = self.make_receipt(
+                Some(sandbox_id.to_string()),
+                WorkloadMode::Command,
+                SandboxOperation::Exec,
+                false,
+                ReceiptTimings {
+                    exec_ms: Some(0),
+                    ..ReceiptTimings::default()
+                },
+                &resources_spec,
+                0,
+                err.to_receipt_outcome(),
+            );
+            return Err(err.with_receipt(rcpt));
+        }
 
         let (base_url, api_key, _app) = self.resolve_credentials(
             Some(sandbox_id.to_string()),
@@ -183,26 +204,61 @@ impl ModalProvider {
             ));
         }
 
+        let started = std::time::Instant::now();
         let response = builder.send().await.map_err(|err| {
+            let elapsed_ms = started.elapsed().as_millis() as u64;
             let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Exec);
-            self.attach_failure_receipt(
-                hg_err,
+            if err.is_connect() {
+                return self.attach_failure_receipt(
+                    hg_err,
+                    Some(sandbox_id.to_string()),
+                    WorkloadMode::Command,
+                    SandboxOperation::Exec,
+                    &resources_spec,
+                );
+            }
+            let rcpt = self.make_receipt(
                 Some(sandbox_id.to_string()),
                 WorkloadMode::Command,
                 SandboxOperation::Exec,
+                false,
+                ReceiptTimings {
+                    exec_ms: Some(elapsed_ms),
+                    ..ReceiptTimings::default()
+                },
                 &resources_spec,
-            )
+                elapsed_ms,
+                hg_err.to_receipt_outcome(),
+            );
+            hg_err.with_receipt(rcpt)
         })?;
 
         if !response.status().is_success() {
             let status_code = response.status().as_u16();
             let _ = response.bytes().await;
+            let elapsed_ms = started.elapsed().as_millis() as u64;
             let hg_err = map_upstream_http_status(
                 PROVIDER_ID,
                 status_code,
                 Some(sandbox_id),
                 DiagnosticStep::Exec,
             );
+            if status_code >= 500 {
+                let rcpt = self.make_receipt(
+                    Some(sandbox_id.to_string()),
+                    WorkloadMode::Command,
+                    SandboxOperation::Exec,
+                    false,
+                    ReceiptTimings {
+                        exec_ms: Some(elapsed_ms),
+                        ..ReceiptTimings::default()
+                    },
+                    &resources_spec,
+                    elapsed_ms,
+                    hg_err.to_receipt_outcome(),
+                );
+                return Err(hg_err.with_receipt(rcpt));
+            }
             return Err(self.attach_failure_receipt(
                 hg_err,
                 Some(sandbox_id.to_string()),

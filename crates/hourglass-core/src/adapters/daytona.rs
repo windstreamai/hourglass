@@ -100,6 +100,7 @@ struct DaytonaSession {
     partial_resources: PartialDaytonaResources,
     observed_resources: Option<ResourceSpec>,
     created_at: Instant,
+    last_billed_at: Instant,
 }
 
 /// Daytona [`SandboxProvider`] implementation (`Linux`, `Container`, `Uptime`).
@@ -372,13 +373,15 @@ impl DaytonaProvider {
             metered_resources.gpu = explicit.clone();
         }
 
+        let now = Instant::now();
         let recovered = DaytonaSession {
             mode: fallback_mode,
             toolbox_base_url: toolbox_base_url.clone(),
             resources: metered_resources,
             partial_resources: parsed_partial.clone(),
             observed_resources,
-            created_at: Instant::now(),
+            created_at: now,
+            last_billed_at: now,
         };
 
         let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
@@ -853,6 +856,24 @@ impl SandboxProvider for DaytonaProvider {
             .map(|u| u.trim().trim_end_matches('/').to_string())
             .filter(|u| !u.is_empty());
 
+        let created_partial = parse_partial_daytona_resources(
+            created.cpu,
+            created.memory_mb,
+            created.memory,
+            created.disk_mb,
+            created.disk,
+            created.gpu,
+            created.gpu_type.as_deref(),
+            allocated_gpu.as_ref(),
+        );
+        let observed_resources = created_partial.resolve(allocated_gpu.as_ref());
+        let mut metered_resources = observed_resources
+            .clone()
+            .unwrap_or_else(|| requested_resources.clone());
+        if let Some(explicit) = &created_partial.gpu {
+            metered_resources.gpu = explicit.clone();
+        }
+
         if let Some(ref req_gpu) = allocated_gpu {
             if !daytona_observed_gpu_satisfies_request(
                 req_gpu,
@@ -876,28 +897,12 @@ impl SandboxProvider for DaytonaProvider {
                     Some(created.id),
                     req.mode,
                     operation,
-                    &requested_resources,
+                    &metered_resources,
                 ));
             }
         }
 
-        let created_partial = parse_partial_daytona_resources(
-            created.cpu,
-            created.memory_mb,
-            created.memory,
-            created.disk_mb,
-            created.disk,
-            created.gpu,
-            created.gpu_type.as_deref(),
-            allocated_gpu.as_ref(),
-        );
-        let observed_resources = created_partial.resolve(allocated_gpu.as_ref());
-        let mut metered_resources = observed_resources
-            .clone()
-            .unwrap_or_else(|| requested_resources.clone());
-        if let Some(explicit) = &created_partial.gpu {
-            metered_resources.gpu = explicit.clone();
-        }
+        let now = Instant::now();
         let provision_ms = elapsed_ms(started).max(1);
         self.sessions
             .write()
@@ -910,7 +915,8 @@ impl SandboxProvider for DaytonaProvider {
                     resources: metered_resources.clone(),
                     partial_resources: created_partial,
                     observed_resources,
-                    created_at: Instant::now(),
+                    created_at: now,
+                    last_billed_at: now,
                 },
             );
 
@@ -1437,7 +1443,9 @@ impl SandboxProvider for DaytonaProvider {
             .as_deref()
             .map(|u| u.trim().trim_end_matches('/').to_string())
             .filter(|u| !u.is_empty());
-        let (known_resources, metered_resources) = {
+        let state = map_daytona_state(parsed.state.as_deref());
+        let now = Instant::now();
+        let (known_resources, metered_resources, active_ms, metered_ms) = {
             let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = guard.get_mut(sandbox_id) {
                 let fb_gpu = existing.resources.gpu.clone();
@@ -1451,9 +1459,29 @@ impl SandboxProvider for DaytonaProvider {
                 if existing.toolbox_base_url.is_none() {
                     existing.toolbox_base_url = recovered_toolbox;
                 }
+                let active_ms = now
+                    .checked_duration_since(existing.created_at)
+                    .map(|d| (d.as_millis() as u64).max(1))
+                    .unwrap_or(1);
+                let delta_ms = if matches!(
+                    state,
+                    SandboxState::Running | SandboxState::Pending | SandboxState::Draining
+                ) {
+                    let delta = now
+                        .checked_duration_since(existing.last_billed_at)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    existing.last_billed_at = now;
+                    delta
+                } else {
+                    existing.last_billed_at = now;
+                    0
+                };
                 (
                     existing.observed_resources.clone(),
                     existing.resources.clone(),
+                    active_ms,
+                    delta_ms,
                 )
             } else {
                 let obs = parsed_partial.resolve(fallback_gpu);
@@ -1469,10 +1497,11 @@ impl SandboxProvider for DaytonaProvider {
                         resources: metered.clone(),
                         partial_resources: parsed_partial,
                         observed_resources: obs.clone(),
-                        created_at: Instant::now(),
+                        created_at: now,
+                        last_billed_at: now,
                     },
                 );
-                (obs, metered)
+                (obs, metered, 1, 0)
             }
         };
         if let Some(entry) = self
@@ -1483,15 +1512,11 @@ impl SandboxProvider for DaytonaProvider {
         {
             entry.1 = metered_resources.clone();
         }
-        let active_ms = session
-            .as_ref()
-            .map(|s| elapsed_ms(s.created_at).max(1))
-            .unwrap_or(1);
         let status_out = SandboxStatus {
             sandbox_id: parsed.id,
             provider_id: PROVIDER_ID.to_string(),
             mode,
-            state: map_daytona_state(parsed.state.as_deref()),
+            state,
             exit_code: None,
             active_duration_ms: Some(active_ms),
             failure_code: None,
@@ -1508,7 +1533,7 @@ impl SandboxProvider for DaytonaProvider {
             SandboxOperation::Status,
             false,
             &metered_resources,
-            active_ms,
+            metered_ms,
             timings,
             ReceiptOutcome::success(),
         );
@@ -2680,10 +2705,13 @@ mod tests {
         let mut req = CreateSandboxRequest::command("nvidia/cuda:12.6.0-base-ubuntu24.04");
         req.resources = ResourceSpec::new(8.0, 32_768).with_gpu(GpuSpec::new("H100", 2));
 
-        // 1. Explicit `gpu: 0` from upstream cleans up immediately and returns CapabilityUnsatisfied.
+        // 1. Explicit `gpu: 0` from upstream cleans up immediately and returns CapabilityUnsatisfied
+        //    with a CPU-only rejection receipt (never billing unallocated GPUs).
         let err0 = provider.create(&req).await.unwrap_err();
         assert_eq!(err0.failure_code(), FailureCode::CapabilityUnsatisfied);
         assert_eq!(delete_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(err0.receipt().unwrap().resources.gpu_count, None);
+        assert_eq!(err0.receipt().unwrap().resources.gpu_model, None);
 
         // 2. Under-provisioned `gpu: 1` (when 2 requested) cleans up and fails closed.
         *create_response.lock().unwrap() = json!({
@@ -2711,7 +2739,8 @@ mod tests {
         assert_eq!(err_sku.failure_code(), FailureCode::CapabilityUnsatisfied);
         assert_eq!(delete_calls.load(Ordering::SeqCst), 3);
 
-        // 4. Valid `gpu: 2` succeeds; subsequent `status()` reporting `gpu: 0` clears `resources.gpu`.
+        // 4. Valid `gpu: 2` succeeds; repeated `status()` polls meter ONLY incremental uptime delta
+        //    (never double-counting cumulative lifetime), and subsequent `gpu: 0` clears `resources.gpu`.
         *create_response.lock().unwrap() = json!({
             "id": "dtn_gpu_resize_01",
             "state": "started",
@@ -2720,7 +2749,35 @@ mod tests {
             "gpu": 2,
             "gpuType": ["H100"]
         });
+        *status_response.lock().unwrap() = json!({
+            "id": "dtn_gpu_resize_01",
+            "state": "started",
+            "cpu": 8.0,
+            "memory": 32.0,
+            "gpu": 2,
+            "gpuType": ["H100"]
+        });
         provider.create(&req).await.expect("valid 2x H100 create");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let st_poll_1 = provider.status("dtn_gpu_resize_01").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let st_poll_2 = provider.status("dtn_gpu_resize_01").await.unwrap();
+        let sum_gpu_s = st_poll_1.receipt.resources.gpu_seconds.unwrap()
+            + st_poll_2.receipt.resources.gpu_seconds.unwrap();
+        let total_active_s = st_poll_2.data.active_duration_ms.unwrap() as f64 / 1000.0;
+        assert!(
+            sum_gpu_s <= 2.0 * total_active_s + 0.005,
+            "summed Daytona status gpu_seconds ({sum_gpu_s}) must not exceed 2 * active_duration ({}) by double-counting cumulative uptime",
+            2.0 * total_active_s
+        );
+
+        *status_response.lock().unwrap() = json!({
+            "id": "dtn_gpu_resize_01",
+            "state": "started",
+            "cpu": 8.0,
+            "memory": 32.0,
+            "gpu": 0
+        });
         let st_zero = provider
             .status("dtn_gpu_resize_01")
             .await

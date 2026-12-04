@@ -1395,7 +1395,6 @@ impl SandboxProvider for StatelessCliDockerProvider {
                     };
                     let failure_code = inspected.oom_killed.then_some(FailureCode::OomKilled);
                     let exit_code = (!inspected.running).then_some(inspected.exit_code);
-                    let active_ms = inspected.active_duration_ms.unwrap_or(1);
                     let peak_memory_mb = self
                         .runtime
                         .read_peak_memory_mb(
@@ -1421,7 +1420,7 @@ impl SandboxProvider for StatelessCliDockerProvider {
                         mode,
                         SandboxOperation::Status,
                         &resources,
-                        active_ms.max(1),
+                        0,
                         peak_memory_mb,
                         ReceiptTimings {
                             active_duration_ms: inspected.active_duration_ms,

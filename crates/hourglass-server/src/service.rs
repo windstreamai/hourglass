@@ -608,8 +608,29 @@ impl GatewayService {
             let event_stream = match streaming_backend.exec_stream(id, &req).await {
                 Ok(stream) => stream,
                 Err(err) => {
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
+                    let pre_header_exec_ms = match err.receipt().and_then(|r| r.timings.exec_ms) {
+                        Some(adapter_ms) => adapter_ms,
+                        None if err.receipt().is_none()
+                            && err.config_error.is_none()
+                            && err.diagnostic_step() == DiagnosticStep::Exec
+                            && matches!(
+                                err.failure_code(),
+                                FailureCode::ExecTimeout | FailureCode::Provider5xx
+                            ) =>
+                        {
+                            elapsed_ms
+                        }
+                        None => 0,
+                    };
                     return Err(self
-                        .emit_stream_failure_receipt(err, id, &provider_id, &tracked_spec)
+                        .emit_stream_failure_receipt(
+                            err,
+                            id,
+                            &provider_id,
+                            &tracked_spec,
+                            pre_header_exec_ms,
+                        )
                         .await);
                 }
             };
@@ -852,6 +873,7 @@ impl GatewayService {
         sandbox_id: &str,
         provider_id: &str,
         spec: &ResourceSpec,
+        elapsed_exec_ms: u64,
     ) -> HourglassError {
         let receipt = enrich_gateway_stream_error_receipt(
             err.receipt(),
@@ -859,7 +881,7 @@ impl GatewayService {
             provider_id,
             sandbox_id,
             spec,
-            0,
+            elapsed_exec_ms,
             err.to_receipt_outcome(),
         );
         let _ = self.sink.emit(&receipt).await;

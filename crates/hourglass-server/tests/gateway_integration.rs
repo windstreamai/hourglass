@@ -1404,6 +1404,22 @@ async fn modal_gpu_sse_midstream_error_records_elapsed_gpu_seconds_and_sku_cost(
                 .insert_header("content-type", "text/event-stream")
                 .set_body_string(sse_err),
         )
+        .up_to_n_times(1)
+        .mount(&bridge)
+        .await;
+
+    // Pre-header SDK execution failure (`modal-node` runs `sandbox.exec`, throws after 65ms,
+    // and returns HTTP 500 JSON before SSE headers are sent):
+    Mock::given(method("POST"))
+        .and(path("/v1/sandbox/sb_modal_sse_gpu_01/exec"))
+        .and(header("accept", "text/event-stream"))
+        .respond_with(
+            ResponseTemplate::new(500)
+                .set_delay(Duration::from_millis(65))
+                .set_body_json(json!({
+                    "error": format!("modal sdk post-start failure {canary}")
+                })),
+        )
         .mount(&bridge)
         .await;
 
@@ -1497,6 +1513,42 @@ async fn modal_gpu_sse_midstream_error_records_elapsed_gpu_seconds_and_sku_cost(
         "expected non-zero H100 catalog cost on mid-stream SSE error, got {}",
         rcpt.cost.catalog_estimated_cost_usd
     );
+
+    // 2. Pre-header HTTP 500 failure after 65ms of `modal-node` guest execution (`emit_stream_failure_receipt` path)
+    //    must preserve elapsed `exec_ms`, `gpu_seconds > 0.0`, and H100 catalog cost!
+    let pre_hdr_resp = client
+        .post(format!("{base_url}/v1/sandboxes/sb_modal_sse_gpu_01/exec"))
+        .header(reqwest::header::ACCEPT, "text/event-stream")
+        .json(&json!({ "argv": ["python3", "crash_before_headers.py"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pre_hdr_resp.status(), 502);
+    let pre_hdr_body = pre_hdr_resp.text().await.unwrap();
+    assert!(!pre_hdr_body.contains(canary));
+    let pre_hdr_err: ApiErrorResponse = serde_json::from_str(&pre_hdr_body).unwrap();
+    let pre_hdr_rcpt = pre_hdr_err
+        .receipt
+        .expect("pre-header execution failure receipt");
+    assert!(!pre_hdr_rcpt.outcome.ok);
+    assert!(pre_hdr_rcpt.timings.exec_ms.unwrap_or(0) >= 50);
+    assert_eq!(pre_hdr_rcpt.resources.gpu_model.as_deref(), Some("H100"));
+    assert_eq!(pre_hdr_rcpt.resources.gpu_count, Some(2));
+    assert!(pre_hdr_rcpt.resources.gpu_seconds.unwrap_or(0.0) >= 0.1);
+    assert!(pre_hdr_rcpt.cost.catalog_estimated_cost_usd > 0.0);
+
+    // 3. Pre-execution validation failure (`argv: []`) must preserve zero usage (`gpu_seconds == 0.0`).
+    let val_resp = client
+        .post(format!("{base_url}/v1/sandboxes/sb_modal_sse_gpu_01/exec"))
+        .header(reqwest::header::ACCEPT, "text/event-stream")
+        .json(&json!({ "argv": [] }))
+        .send()
+        .await
+        .unwrap();
+    let val_err: ApiErrorResponse = val_resp.json().await.unwrap();
+    let val_rcpt = val_err.receipt.expect("validation failure receipt");
+    assert_eq!(val_rcpt.resources.gpu_seconds, Some(0.0));
+    assert_eq!(val_rcpt.cost.catalog_estimated_cost_usd, 0.0);
 
     server_task.abort();
 }

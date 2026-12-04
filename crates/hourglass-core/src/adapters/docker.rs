@@ -2127,7 +2127,7 @@ impl SandboxProvider for DockerProvider {
             SandboxOperation::Status,
             false,
             &record.resources,
-            active_duration_ms.max(1),
+            0,
             peak_memory_mb,
             ReceiptTimings {
                 active_duration_ms: Some(active_duration_ms),
@@ -2217,7 +2217,7 @@ impl SandboxProvider for DockerProvider {
                     SandboxOperation::Drain,
                     false,
                     &record.resources,
-                    active_duration_ms.max(1),
+                    drain_ms.max(1),
                     peak_memory_mb,
                     ReceiptTimings {
                         drain_ms: Some(drain_ms),
@@ -2771,8 +2771,13 @@ mod tests {
             assert_eq!(rcpt.measurement_vantage, MeasurementVantage::InPath);
             assert_eq!(rcpt.cost.billing_model, BillingModel::Local);
             assert_eq!(rcpt.cost.catalog_estimated_cost_usd, 0.0);
-            assert!(rcpt.resources.vcpu_seconds > 0.0);
-            assert!(rcpt.resources.memory_gb_seconds > 0.0);
+            if rcpt.operation == SandboxOperation::Status {
+                assert_eq!(rcpt.resources.vcpu_seconds, 0.0);
+                assert_eq!(rcpt.resources.memory_gb_seconds, 0.0);
+            } else {
+                assert!(rcpt.resources.vcpu_seconds > 0.0);
+                assert!(rcpt.resources.memory_gb_seconds > 0.0);
+            }
         }
         for rcpt in &receipts[6..] {
             assert_eq!(rcpt.provider, "docker");
@@ -3493,6 +3498,22 @@ fi
         assert_eq!(created.receipt.resources.gpu_count, Some(1));
         assert!(created.receipt.resources.gpu_seconds.unwrap() > 0.0);
         assert_eq!(created.receipt.cost.catalog_estimated_cost_usd, 0.0);
+
+        // Observational `status` polls on local Docker GPU containers keep cumulative `active_duration_ms`
+        // metadata while metering 0.0 incremental `gpu_seconds` / `vcpu_seconds`.
+        for _ in 0..2 {
+            let st_gpu = gpu_provider
+                .status(&created.data.sandbox_id)
+                .await
+                .expect("docker GPU status");
+            assert_eq!(st_gpu.receipt.resources.vcpu_seconds, 0.0);
+            assert_eq!(
+                st_gpu.receipt.resources.gpu_model.as_deref(),
+                Some("RTX-4090")
+            );
+            assert_eq!(st_gpu.receipt.resources.gpu_count, Some(1));
+            assert_eq!(st_gpu.receipt.resources.gpu_seconds, Some(0.0));
+        }
 
         // Heterogeneous GPU SKU lists, zero `max_gpus`, zero `gpu_vram_gb`, or VRAM > known SKU
         // capacity must fail closed when constructing `DockerProvider::with_docker_config`.
