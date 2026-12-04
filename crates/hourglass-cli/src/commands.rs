@@ -2408,6 +2408,41 @@ impl ReconcileReceiptTarget<'_> {
             }
         }
     }
+
+    fn subtract_prefix(
+        &mut self,
+        catalog: Option<&PricingCatalog>,
+        prior_spec: &ResourceSpec,
+        post_spec: Option<&ResourceSpec>,
+        overlap_us: u64,
+        remaining_us: u64,
+    ) {
+        match self {
+            Self::Ok(rcpt) => {
+                subtract_settled_prefix_us(
+                    rcpt,
+                    catalog,
+                    prior_spec,
+                    post_spec,
+                    overlap_us,
+                    remaining_us,
+                );
+            }
+            Self::Err(err) => {
+                if let Some(mut rcpt) = err.receipt().cloned() {
+                    subtract_settled_prefix_us(
+                        &mut rcpt,
+                        catalog,
+                        prior_spec,
+                        post_spec,
+                        overlap_us,
+                        remaining_us,
+                    );
+                    **err = err.clone().with_receipt(rcpt);
+                }
+            }
+        }
+    }
 }
 
 fn reconcile_target<T>(
@@ -2529,20 +2564,54 @@ async fn reconcile_and_persist_cli_op(
                         let delta_us = loc_rt
                             .settled_runtime_us
                             .saturating_sub(lv_rt.settled_runtime_us);
-                        let eff_spec = if authoritative_status_or_drain {
-                            local_res.as_ref().unwrap_or(&live_rec.resources)
+                        let overlap_us = lv_rt
+                            .settled_runtime_us
+                            .saturating_sub(b_rt.settled_runtime_us);
+                        let live_matches_baseline_res =
+                            baseline.is_some_and(|b| live_rec.resources == b.resources);
+                        let multi_segment_op_resize = !authoritative_status_or_drain
+                            && live_matches_baseline_res
+                            && local_res
+                                .as_ref()
+                                .is_some_and(|obs| *obs != live_rec.resources);
+
+                        if multi_segment_op_resize && delta_us > 0 {
+                            outcome_receipt.subtract_prefix(
+                                router.pricing_catalog(),
+                                &live_rec.resources,
+                                local_res.as_ref(),
+                                overlap_us,
+                                delta_us,
+                            );
+                            for rcpt in &mut deferred_receipts {
+                                if rcpt.sandbox_id.as_deref() == Some(sandbox_id) {
+                                    subtract_settled_prefix_us(
+                                        rcpt,
+                                        router.pricing_catalog(),
+                                        &live_rec.resources,
+                                        local_res.as_ref(),
+                                        overlap_us,
+                                        delta_us,
+                                    );
+                                }
+                            }
                         } else {
-                            &live_rec.resources
-                        };
-                        outcome_receipt.apply(router.pricing_catalog(), Some(eff_spec), delta_us);
-                        for rcpt in &mut deferred_receipts {
-                            if rcpt.sandbox_id.as_deref() == Some(sandbox_id) {
-                                apply_reconciled_duration_us(
-                                    rcpt,
-                                    router.pricing_catalog(),
-                                    Some(eff_spec),
-                                    delta_us,
-                                );
+                            // Runtime accrued up to this observation ran under `live_rec.resources`;
+                            // any newly observed `local_res` applies only to subsequent runtime.
+                            outcome_receipt.apply(
+                                router.pricing_catalog(),
+                                Some(&live_rec.resources),
+                                delta_us,
+                            );
+                            for rcpt in &mut deferred_receipts {
+                                if rcpt.sandbox_id.as_deref() == Some(sandbox_id) {
+                                    apply_reconciled_duration_us(
+                                        rcpt,
+                                        router.pricing_catalog(),
+                                        Some(&live_rec.resources),
+                                        delta_us,
+                                    );
+                                }
                             }
                         }
                         if is_destroy_success {
@@ -2566,7 +2635,9 @@ async fn reconcile_and_persist_cli_op(
                                 destroyed: loc_rt.destroyed || lv_rt.destroyed,
                                 generation: merged_gen,
                             });
-                            if authoritative_status_or_drain {
+                            if (authoritative_status_or_drain || multi_segment_op_resize)
+                                && loc_rt.settled_runtime_us >= lv_rt.settled_runtime_us
+                            {
                                 if let Some(obs) = local_res {
                                     live_rec.resources = obs;
                                 }
@@ -2631,6 +2702,66 @@ fn apply_reconciled_duration_us(
             }
         }
     }
+    if let Some(cat) = catalog {
+        if let Some(card) = cat.providers.get(&rcpt.provider) {
+            rcpt.cost.catalog_estimated_cost_usd = card.estimate_cost_usd(&rcpt.resources);
+        }
+    }
+}
+
+fn subtract_settled_prefix_us(
+    rcpt: &mut Receipt,
+    catalog: Option<&PricingCatalog>,
+    prior_spec: &ResourceSpec,
+    post_spec: Option<&ResourceSpec>,
+    overlap_us: u64,
+    remaining_us: u64,
+) {
+    if remaining_us == 0 {
+        apply_reconciled_duration_us(rcpt, catalog, Some(prior_spec), 0);
+        return;
+    }
+    if overlap_us == 0 {
+        return;
+    }
+    let overlap_secs = (overlap_us as f64) / 1_000_000.0;
+    let remaining_secs = (remaining_us as f64) / 1_000_000.0;
+    let post_has_gpu = post_spec
+        .and_then(|s| s.gpu.as_ref())
+        .is_some_and(|g| g.is_valid());
+
+    if let Some(prior_gpu) = prior_spec.gpu.as_ref().filter(|g| g.is_valid()) {
+        let prior_overlap_gpu_secs = (prior_gpu.count as f64) * overlap_secs;
+        let prev_gpu_secs = rcpt.resources.gpu_seconds.unwrap_or(0.0);
+        let rem_gpu_secs = (prev_gpu_secs - prior_overlap_gpu_secs).max(0.0);
+        if rem_gpu_secs <= 1e-12 && !post_has_gpu {
+            rcpt.resources.gpu_model = None;
+            rcpt.resources.gpu_count = None;
+            rcpt.resources.gpu_seconds = None;
+        } else {
+            rcpt.resources.gpu_seconds = Some(rem_gpu_secs);
+        }
+    } else if let Some(count) = rcpt.resources.gpu_count {
+        if let Some(prev_gpu_secs) = rcpt.resources.gpu_seconds {
+            rcpt.resources.gpu_seconds =
+                Some(prev_gpu_secs.min((count as f64) * remaining_secs).max(0.0));
+        }
+    }
+
+    if rcpt.cost.billing_model == BillingModel::Uptime {
+        rcpt.resources.vcpu_seconds =
+            (rcpt.resources.vcpu_seconds - prior_spec.vcpu * overlap_secs).max(0.0);
+        rcpt.resources.memory_gb_seconds = (rcpt.resources.memory_gb_seconds
+            - ((prior_spec.memory_mb as f64) / 1024.0) * overlap_secs)
+            .max(0.0);
+        if let (Some(prev_disk), Some(disk_mb)) =
+            (rcpt.resources.disk_gb_seconds, prior_spec.disk_mb)
+        {
+            rcpt.resources.disk_gb_seconds =
+                Some((prev_disk - ((disk_mb as f64) / 1024.0) * overlap_secs).max(0.0));
+        }
+    }
+
     if let Some(cat) = catalog {
         if let Some(card) = cat.providers.get(&rcpt.provider) {
             rcpt.cost.catalog_estimated_cost_usd = card.estimate_cost_usd(&rcpt.resources);
@@ -3527,5 +3658,328 @@ mod tests {
             })
             .expect("sb_modal_conc_1 exec receipt in ledger");
         assert_eq!(sbx1_exec.resources.gpu_seconds, Some(0.0));
+    }
+
+    #[tokio::test]
+    async fn concurrent_daytona_cli_exec_and_status_resize_preserve_prior_allocation_without_retroactive_pricing(
+    ) {
+        const DTN_KEY: &str = "dtn_cli_conc_resize_key_88";
+
+        let server = MockServer::start().await;
+        let get_state = Arc::new(Mutex::new(serde_json::json!({
+            "id": "dtn_cli_resize_01",
+            "state": "started",
+            "cpu": 4.0,
+            "memory": 16.0,
+            "gpu": 2,
+            "gpuType": ["H100"]
+        })));
+        let status_delay_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let status_entered = Arc::new(tokio::sync::Notify::new());
+
+        struct DynGet {
+            body: Arc<Mutex<serde_json::Value>>,
+            delay_ms: Arc<std::sync::atomic::AtomicU64>,
+            entered: Arc<tokio::sync::Notify>,
+        }
+        impl Respond for DynGet {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                let d = self.delay_ms.load(Ordering::SeqCst);
+                if d > 0 {
+                    self.entered.notify_waiters();
+                }
+                let mut tpl =
+                    ResponseTemplate::new(200).set_body_json(self.body.lock().unwrap().clone());
+                if d > 0 {
+                    tpl = tpl.set_delay(Duration::from_millis(d));
+                }
+                tpl
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path("/api/sandbox"))
+            .and(bearer_token(DTN_KEY))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": "dtn_cli_resize_01",
+                "state": "started",
+                "cpu": 4.0,
+                "memory": 16.0,
+                "gpu": 2,
+                "gpuType": ["H100"]
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/api/sandbox/dtn_cli_resize_01"))
+            .and(bearer_token(DTN_KEY))
+            .respond_with(DynGet {
+                body: Arc::clone(&get_state),
+                delay_ms: Arc::clone(&status_delay_ms),
+                entered: Arc::clone(&status_entered),
+            })
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/toolbox/dtn_cli_resize_01/process/execute"))
+            .and(bearer_token(DTN_KEY))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(20))
+                    .set_body_json(serde_json::json!({
+                        "exitCode": 0,
+                        "result": "ok\n"
+                    })),
+            )
+            .mount(&server)
+            .await;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let ledger_path = tmp.path().join("dtn_resize_cli.db");
+        let catalog = PricingCatalog::builtin().unwrap();
+        let uri = server.uri();
+
+        let run_fresh_daytona_cli = |args: SandboxCommandArgs| {
+            let ledger_path = ledger_path.clone();
+            let catalog = catalog.clone();
+            let uri = uri.clone();
+            async move {
+                let mut cfg = HourglassConfig::default();
+                cfg.providers.daytona.enabled = true;
+                cfg.providers.daytona.api_base_url = Some(format!("{uri}/api"));
+                cfg.providers.daytona.toolbox_base_url = Some(format!("{uri}/toolbox"));
+                let env_map =
+                    BTreeMap::from([("DAYTONA_API_KEY".to_string(), DTN_KEY.to_string())]);
+                let creds: Arc<dyn CredentialSource> = Arc::new(
+                    EnvConfigCredentialSource::with_env_map(cfg.clone(), env_map).unwrap(),
+                );
+                let daytona: Arc<dyn SandboxProvider> = Arc::new(DaytonaProvider::with_config(
+                    creds,
+                    cfg.providers.daytona,
+                    Some(catalog.clone()),
+                ));
+                let real_sink: Arc<dyn ReceiptSink> =
+                    Arc::new(LocalLedgerSink::open(&ledger_path).unwrap());
+                let store = CliSandboxStateStore::from_ledger_path(&ledger_path).unwrap();
+                let deferred = Arc::new(DeferredCliReceiptSink::default());
+                let router = SandboxRouter::builder()
+                    .providers([daytona])
+                    .receipt_sink(Arc::clone(&deferred) as Arc<dyn ReceiptSink>)
+                    .pricing_catalog(catalog)
+                    .default_strategy(RoutingStrategySpec::Explicit {
+                        provider: "daytona".to_string(),
+                    })
+                    .build();
+                run_sandbox_with_router_inner(
+                    &args,
+                    &router,
+                    Some(&store),
+                    Some((&deferred, &real_sink)),
+                )
+                .await
+            }
+        };
+
+        // 1. Create `2x H100` Daytona sandbox.
+        run_fresh_daytona_cli(SandboxCommandArgs {
+            format: EnvelopeOutputFormat::Json,
+            ledger: None,
+            action: SandboxSubcommand::Create(SandboxCreateArgs {
+                provider: Some("daytona".to_string()),
+                mode: CliWorkloadMode::Command,
+                image: "nvidia/cuda:12.6.0-base-ubuntu24.04".to_string(),
+                entrypoint: Vec::new(),
+                env_vars: Vec::new(),
+                egress: CliEgressMode::None,
+                egress_allowlist: Vec::new(),
+                vcpu: 4.0,
+                memory_mb: 16_384,
+                ttl_secs: 300,
+                drain_grace_secs: None,
+                min_isolation: None,
+                os: None,
+                gpu: Some("H100:2".to_string()),
+                min_vram_gb: None,
+            }),
+        })
+        .await
+        .expect("create daytona 2x H100");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // 2. Overlapping `exec` + `status` load the SAME persisted snapshot (`2x H100`, `settled = 0`).
+        //    `exec` finishes first (while `GET` still reports `2x H100`), then `status` (140ms) finishes
+        //    observing `gpu: 0`. `status` MUST price `[lv_rt, loc_rt]` under `2x H100` (not `gpu: 0`)
+        //    and then persist `gpu: None` for subsequent operations!
+        let exec_json = run_fresh_daytona_cli(SandboxCommandArgs {
+            format: EnvelopeOutputFormat::Json,
+            ledger: None,
+            action: SandboxSubcommand::Exec(SandboxExecArgs {
+                sandbox_id: "dtn_cli_resize_01".to_string(),
+                provider: None,
+                cwd: None,
+                env_vars: Vec::new(),
+                timeout_ms: None,
+                argv: vec!["echo".to_string(), "warmup".to_string()],
+            }),
+        })
+        .await
+        .expect("warmup exec");
+        let warmup_env: OutcomeEnvelope<CliExecOutputData> =
+            serde_json::from_str(&exec_json).unwrap();
+        assert_eq!(
+            warmup_env.receipt.resources.gpu_model.as_deref(),
+            Some("H100")
+        );
+
+        // Now launch `status` (140ms delay, returning `gpu: 0`) concurrently with `exec` (faster):
+        // Wait until `status` has loaded the baseline and entered HTTP wait, then switch GET back
+        // to `2x H100`? Even simpler: `status` reads `gpu: 0` with 140ms delay while `exec` reads
+        // `2x H100`? Both hit GET `/api/sandbox/...`, so have `exec` start first with `delay=0`
+        // (`2x H100`) AFTER `status` already captured `gpu: 0` response body!
+        *get_state.lock().unwrap() = serde_json::json!({
+            "id": "dtn_cli_resize_01",
+            "state": "started",
+            "cpu": 4.0,
+            "memory": 16.0,
+            "gpu": 0
+        });
+        status_delay_ms.store(140, Ordering::SeqCst);
+        let st_wait = status_entered.notified();
+        let st_fut = tokio::spawn(run_fresh_daytona_cli(SandboxCommandArgs {
+            format: EnvelopeOutputFormat::Json,
+            ledger: None,
+            action: SandboxSubcommand::Status(SandboxTargetArgs {
+                sandbox_id: "dtn_cli_resize_01".to_string(),
+                provider: None,
+            }),
+        }));
+        st_wait.await;
+
+        // `status` has already captured the `gpu: 0` response and is sleeping 140ms before settling;
+        // run a fast `exec` (observing `2x H100`) that persists `live_rec` (`2x H100`) first!
+        *get_state.lock().unwrap() = serde_json::json!({
+            "id": "dtn_cli_resize_01",
+            "state": "started",
+            "cpu": 4.0,
+            "memory": 16.0,
+            "gpu": 2,
+            "gpuType": ["H100"]
+        });
+        status_delay_ms.store(0, Ordering::SeqCst);
+        let fast_exec_json = run_fresh_daytona_cli(SandboxCommandArgs {
+            format: EnvelopeOutputFormat::Json,
+            ledger: None,
+            action: SandboxSubcommand::Exec(SandboxExecArgs {
+                sandbox_id: "dtn_cli_resize_01".to_string(),
+                provider: None,
+                cwd: None,
+                env_vars: Vec::new(),
+                timeout_ms: None,
+                argv: vec!["echo".to_string(), "before-detach".to_string()],
+            }),
+        })
+        .await
+        .expect("fast exec before status finishes");
+        let fast_exec_env: OutcomeEnvelope<CliExecOutputData> =
+            serde_json::from_str(&fast_exec_json).unwrap();
+        assert_eq!(
+            fast_exec_env.receipt.resources.gpu_model.as_deref(),
+            Some("H100")
+        );
+
+        let st_detach_json = st_fut.await.unwrap().expect("status observing gpu: 0");
+        let st_detach_env: OutcomeEnvelope<SandboxStatus> =
+            serde_json::from_str(&st_detach_json).unwrap();
+        assert_eq!(
+            st_detach_env.receipt.resources.gpu_model.as_deref(),
+            Some("H100"),
+            "status observing gpu:0 must price preceding unsettled delta under prior 2x H100"
+        );
+        assert_eq!(st_detach_env.receipt.resources.gpu_count, Some(2));
+        assert!(
+            st_detach_env.receipt.resources.gpu_seconds.unwrap_or(0.0) >= 0.15,
+            "expected >=0.15 GPU-s on reconciled status receipt, got {:?}",
+            st_detach_env.receipt.resources.gpu_seconds
+        );
+
+        let store = CliSandboxStateStore::from_ledger_path(&ledger_path).unwrap();
+        assert_eq!(
+            store.get("dtn_cli_resize_01").unwrap().resources.gpu,
+            None,
+            "persisted resources after status(gpu:0) must be CPU-only for subsequent runtime"
+        );
+
+        // 3. Inverse direction: sandbox is now persisted as CPU-only (`gpu: None`). Launch `status`
+        //    observing `1x H100` (140ms delay) while a fast CPU-only `exec` persists first: `status`
+        //    must NOT retroactively charge H100 for the preceding CPU-only delta!
+        *get_state.lock().unwrap() = serde_json::json!({
+            "id": "dtn_cli_resize_01",
+            "state": "started",
+            "cpu": 4.0,
+            "memory": 16.0,
+            "gpu": 1,
+            "gpuType": ["H100"]
+        });
+        status_delay_ms.store(140, Ordering::SeqCst);
+        let st2_wait = status_entered.notified();
+        let st2_fut = tokio::spawn(run_fresh_daytona_cli(SandboxCommandArgs {
+            format: EnvelopeOutputFormat::Json,
+            ledger: None,
+            action: SandboxSubcommand::Status(SandboxTargetArgs {
+                sandbox_id: "dtn_cli_resize_01".to_string(),
+                provider: None,
+            }),
+        }));
+        st2_wait.await;
+
+        *get_state.lock().unwrap() = serde_json::json!({
+            "id": "dtn_cli_resize_01",
+            "state": "started",
+            "cpu": 4.0,
+            "memory": 16.0,
+            "gpu": 0
+        });
+        status_delay_ms.store(0, Ordering::SeqCst);
+        let cpu_exec_json = run_fresh_daytona_cli(SandboxCommandArgs {
+            format: EnvelopeOutputFormat::Json,
+            ledger: None,
+            action: SandboxSubcommand::Exec(SandboxExecArgs {
+                sandbox_id: "dtn_cli_resize_01".to_string(),
+                provider: None,
+                cwd: None,
+                env_vars: Vec::new(),
+                timeout_ms: None,
+                argv: vec!["echo".to_string(), "cpu-only".to_string()],
+            }),
+        })
+        .await
+        .expect("cpu exec");
+        let cpu_exec_env: OutcomeEnvelope<CliExecOutputData> =
+            serde_json::from_str(&cpu_exec_json).unwrap();
+        assert_eq!(cpu_exec_env.receipt.resources.gpu_model, None);
+        assert_eq!(cpu_exec_env.receipt.resources.gpu_seconds, None);
+
+        let st_attach_json = st2_fut.await.unwrap().expect("status observing 1x H100");
+        let st_attach_env: OutcomeEnvelope<SandboxStatus> =
+            serde_json::from_str(&st_attach_json).unwrap();
+        assert_eq!(
+            st_attach_env.receipt.resources.gpu_model,
+            None,
+            "status observing newly attached GPU must not retroactively bill preceding CPU-only delta"
+        );
+        assert_eq!(st_attach_env.receipt.resources.gpu_seconds, None);
+        assert_eq!(
+            store
+                .get("dtn_cli_resize_01")
+                .unwrap()
+                .resources
+                .gpu
+                .unwrap()
+                .model
+                .as_deref(),
+            Some("H100")
+        );
     }
 }

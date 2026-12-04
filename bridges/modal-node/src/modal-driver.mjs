@@ -155,7 +155,9 @@ export function createModalBridgeDriver({
       stoppedAt: null,
       exitCode: null,
       watchTimer: null,
-      destroying: false,
+      activeDestroyCount: 0,
+      waitActive: false,
+      ensureExitWatcher: null,
     };
     function startPollExitWatcher() {
       if (
@@ -163,13 +165,13 @@ export function createModalBridgeDriver({
         typeof sb.poll !== "function" ||
         entry.watchTimer !== null ||
         entry.stoppedAt !== null ||
-        entry.destroying
+        entry.activeDestroyCount > 0
       ) {
         return;
       }
       let pollInFlight = false;
       const timer = setInterval(() => {
-        if (pollInFlight || entry.stoppedAt !== null || entry.destroying) {
+        if (pollInFlight || entry.stoppedAt !== null || entry.activeDestroyCount > 0) {
           return;
         }
         pollInFlight = true;
@@ -191,11 +193,14 @@ export function createModalBridgeDriver({
       timer.unref?.();
       entry.watchTimer = timer;
     }
+    entry.ensureExitWatcher = startPollExitWatcher;
 
     if (typeof sb.wait === "function") {
+      entry.waitActive = true;
       Promise.resolve()
         .then(() => sb.wait())
         .then((code) => {
+          entry.waitActive = false;
           if (Number.isInteger(code) && entry.stoppedAt === null) {
             entry.stoppedAt = performance.now();
             entry.exitCode = code;
@@ -203,11 +208,12 @@ export function createModalBridgeDriver({
               clearInterval(entry.watchTimer);
               entry.watchTimer = null;
             }
-          } else if (entry.stoppedAt === null && !entry.destroying) {
+          } else if (entry.stoppedAt === null) {
             startPollExitWatcher();
           }
         })
         .catch(() => {
+          entry.waitActive = false;
           startPollExitWatcher();
         });
     } else {
@@ -326,44 +332,61 @@ export function createModalBridgeDriver({
 
   async function destroySandbox(id) {
     const entry = requireSession(id, "teardown");
-    entry.destroying = true;
+    entry.activeDestroyCount += 1;
     if (entry.watchTimer !== null) {
       clearInterval(entry.watchTimer);
       entry.watchTimer = null;
     }
     const started = performance.now();
-    await entry.sb.terminate();
-
-    let confirmed = false;
-    for (let attempt = 0; attempt < teardownPollAttempts; attempt++) {
-      const pollExit = await entry.sb.poll();
-      if (Number.isInteger(pollExit)) {
-        confirmed = true;
-        break;
-      }
-      if (attempt + 1 < teardownPollAttempts) {
-        await new Promise((r) => setTimeout(r, teardownPollIntervalMs));
-      }
-    }
-
     try {
-      entry.sb.detach?.();
-    } catch {
-      // Ignore local gRPC stream detach cleanup errors after termination poll.
-    }
+      await entry.sb.terminate();
 
-    if (!confirmed) {
-      throw new BridgeHttpError(502, "teardown_unconfirmed", "teardown");
+      let confirmed = false;
+      for (let attempt = 0; attempt < teardownPollAttempts; attempt++) {
+        const pollExit = await entry.sb.poll();
+        if (Number.isInteger(pollExit)) {
+          if (entry.stoppedAt === null) {
+            entry.stoppedAt = performance.now();
+          }
+          entry.exitCode = pollExit;
+          confirmed = true;
+          break;
+        }
+        if (attempt + 1 < teardownPollAttempts) {
+          await new Promise((r) => setTimeout(r, teardownPollIntervalMs));
+        }
+      }
+
+      if (!confirmed) {
+        throw new BridgeHttpError(502, "teardown_unconfirmed", "teardown");
+      }
+
+      try {
+        entry.sb.detach?.();
+      } catch {
+        // Ignore local gRPC stream detach cleanup errors after confirmed termination.
+      }
+
+      const effectiveEnd = entry.stoppedAt ?? performance.now();
+      const rawActiveMs = Math.max(1, Math.round(effectiveEnd - entry.createdAt));
+      const activeDurationMs = Math.min(rawActiveMs, entry.ttlMs);
+      sessions.delete(id);
+      return {
+        destroyed: true,
+        teardown_ms: Math.max(1, Math.round(performance.now() - started)),
+        active_duration_ms: activeDurationMs,
+      };
+    } finally {
+      entry.activeDestroyCount = Math.max(0, entry.activeDestroyCount - 1);
+      if (
+        entry.activeDestroyCount === 0 &&
+        sessions.has(id) &&
+        entry.stoppedAt === null &&
+        !entry.waitActive
+      ) {
+        entry.ensureExitWatcher?.();
+      }
     }
-    const effectiveEnd = entry.stoppedAt ?? performance.now();
-    const rawActiveMs = Math.max(1, Math.round(effectiveEnd - entry.createdAt));
-    const activeDurationMs = Math.min(rawActiveMs, entry.ttlMs);
-    sessions.delete(id);
-    return {
-      destroyed: true,
-      teardown_ms: Math.max(1, Math.round(performance.now() - started)),
-      active_duration_ms: activeDurationMs,
-    };
   }
 
   async function observeStoppedDurationMs(id) {

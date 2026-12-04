@@ -623,13 +623,13 @@ impl DaytonaProvider {
     ) -> (ResourceSpec, Option<u64>, u64, Vec<(ResourceSpec, u64)>) {
         let now = Instant::now();
         let drain_us = drain_ms.saturating_mul(1_000);
-        let seeded_rt = self
-            .seeded_runtime_states
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(sandbox_id);
         let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
         if !guard.contains_key(sandbox_id) {
+            let seeded_rt = self
+                .seeded_runtime_states
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(sandbox_id);
             if let Some(rt) = seeded_rt {
                 guard.insert(
                     sandbox_id.to_string(),
@@ -726,16 +726,16 @@ impl DaytonaProvider {
             }
             tombstones.insert(sandbox_id.to_string(), provisional_snap);
         }
-        let removed = self
-            .sessions
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(sandbox_id);
-        let removed_seeded_rt = self
-            .seeded_runtime_states
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(sandbox_id);
+        let (removed, removed_seeded_rt) = {
+            let mut sessions = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+            let rem_sess = sessions.remove(sandbox_id);
+            let rem_rt = self
+                .seeded_runtime_states
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(sandbox_id);
+            (rem_sess, rem_rt)
+        };
         self.seeded_fallbacks
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -909,14 +909,14 @@ impl DaytonaProvider {
         let now = Instant::now();
         let state = map_daytona_state(parsed.state.as_deref());
         let is_inactive = matches!(state, SandboxState::Stopped | SandboxState::Failed);
-        let seeded_rt = self
-            .seeded_runtime_states
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(sandbox_id);
 
         let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
         if !guard.contains_key(sandbox_id) {
+            let seeded_rt = self
+                .seeded_runtime_states
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(sandbox_id);
             if let Some(rt) = seeded_rt {
                 guard.insert(
                     sandbox_id.to_string(),
@@ -1385,7 +1385,6 @@ impl SandboxProvider for DaytonaProvider {
             existing.apply_seeded_runtime(seeded_rt);
             return;
         }
-        drop(sessions);
         self.seeded_runtime_states
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -1403,12 +1402,8 @@ impl SandboxProvider for DaytonaProvider {
         {
             return Some(snap);
         }
-        if let Some(session) = self
-            .sessions
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(sandbox_id)
-        {
+        let sessions = self.sessions.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(session) = sessions.get(sandbox_id) {
             return Some(session.runtime_snapshot(now));
         }
         self.seeded_runtime_states
@@ -1632,14 +1627,13 @@ impl SandboxProvider for DaytonaProvider {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&created.id);
-        self.seeded_runtime_states
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&created.id);
-        self.sessions
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
+        {
+            let mut sessions = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+            self.seeded_runtime_states
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&created.id);
+            sessions.insert(
                 created.id.clone(),
                 DaytonaSession {
                     mode: req.mode,
@@ -1656,6 +1650,7 @@ impl SandboxProvider for DaytonaProvider {
                     generation: 0,
                 },
             );
+        }
 
         let handle = SandboxHandle {
             sandbox_id: created.id.clone(),
@@ -2423,11 +2418,6 @@ impl SandboxProvider for DaytonaProvider {
         let state = map_daytona_state(parsed.state.as_deref());
         let is_inactive = matches!(state, SandboxState::Stopped | SandboxState::Failed);
         let now = Instant::now();
-        let seeded_rt = self
-            .seeded_runtime_states
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(sandbox_id);
         let (
             known_resources,
             current_resources,
@@ -2438,6 +2428,11 @@ impl SandboxProvider for DaytonaProvider {
         ) = {
             let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
             if !guard.contains_key(sandbox_id) {
+                let seeded_rt = self
+                    .seeded_runtime_states
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(sandbox_id);
                 if let Some(rt) = seeded_rt {
                     guard.insert(
                         sandbox_id.to_string(),
@@ -4425,5 +4420,78 @@ mod tests {
         );
         assert_eq!(inflight_exec.receipt.resources.gpu_count, None);
         assert_eq!(inflight_exec.receipt.resources.gpu_seconds, None);
+    }
+
+    #[tokio::test]
+    async fn daytona_concurrent_cold_recovery_atomically_adopts_seeded_runtime_without_loss_or_double_charge(
+    ) {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/sandbox/dtn_cold_seed_01"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(20))
+                    .set_body_json(json!({
+                        "id": "dtn_cold_seed_01",
+                        "state": "started",
+                        "cpu": 4.0,
+                        "memory": 16.0,
+                        "gpu": 2,
+                        "gpuType": ["H100"]
+                    })),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/toolbox/dtn_cold_seed_01/process/execute"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(30))
+                    .set_body_json(json!({
+                        "exitCode": 0,
+                        "result": "ok\n"
+                    })),
+            )
+            .mount(&server)
+            .await;
+
+        let provider = Arc::new(daytona_for(&server.uri()));
+        let spec = ResourceSpec::new(4.0, 16_384).with_gpu(GpuSpec::new("H100", 2));
+        provider.seed_known_sandbox("dtn_cold_seed_01", WorkloadMode::Command, &spec);
+        // Seed 500ms of prior unsettled GPU runtime (`2x H100` -> `1.0` GPU-seconds).
+        provider.seed_gpu_runtime_state(
+            "dtn_cold_seed_01",
+            GpuRuntimeStateSnapshot {
+                created_at_epoch_us: Some(unix_now_us().saturating_sub(500_000)),
+                settled_runtime_us: 0,
+                ttl_secs: None,
+                active: true,
+                destroyed: false,
+                generation: 0,
+            },
+        );
+
+        let started = Instant::now();
+        let p1 = Arc::clone(&provider);
+        let p2 = Arc::clone(&provider);
+        let exec_req = ExecRequest::new(["echo", "ok"]);
+        let (st_res, ex_res) = tokio::join!(
+            p1.status("dtn_cold_seed_01"),
+            p2.exec("dtn_cold_seed_01", &exec_req)
+        );
+        let wall_secs = started.elapsed().as_secs_f64();
+        let st_gpu = st_res.unwrap().receipt.resources.gpu_seconds.unwrap();
+        let ex_gpu = ex_res.unwrap().receipt.resources.gpu_seconds.unwrap();
+        let total_gpu = st_gpu + ex_gpu;
+        // Total across both concurrent cold callers must preserve the 1.0 GPU-s seeded runtime
+        // plus ~2 * wall_secs without dropping or double-charging the 1.0 GPU-s carry.
+        assert!(
+            total_gpu >= 1.0,
+            "expected seeded 1.0 GPU-s preserved across concurrent cold recovery, got {total_gpu}"
+        );
+        assert!(
+            total_gpu <= 1.0 + (2.0 * wall_secs) + 0.08,
+            "expected seeded 1.0 GPU-s settled at most once, got {total_gpu} (wall={wall_secs})"
+        );
     }
 }

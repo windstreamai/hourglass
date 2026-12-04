@@ -434,3 +434,68 @@ test("Modal bridge falls back to poll() exit watcher when sb.wait() rejects tran
     `expected poll() fallback to latch 20ms exit (<65ms) after wait() rejection, got ${st.active_duration_ms}ms`,
   );
 });
+
+test("Modal bridge rearms poll() exit watcher when destroySandbox fails before confirmation", async () => {
+  let createdMono = 0;
+  let terminateAttempt = 0;
+  let detached = false;
+  const modalClient = {
+    apps: { async fromName(name) { return { appId: `ap_${name}` }; } },
+    images: { fromRegistry(tag) { return { tag }; } },
+    sandboxes: {
+      async create() {
+        createdMono = performance.now();
+        return {
+          sandboxId: "sb-failed-teardown-rearm",
+          async exec() {
+            return {
+              stdout: { async readText() { return ""; } },
+              stderr: { async readText() { return ""; } },
+              async wait() { return 0; },
+            };
+          },
+          async terminate() {
+            terminateAttempt += 1;
+            if (terminateAttempt === 1) {
+              throw new Error("transient terminate RPC error");
+            }
+          },
+          async poll() {
+            return performance.now() - createdMono >= 45 ? 137 : null;
+          },
+          detach() {
+            detached = true;
+          },
+        };
+      },
+    },
+  };
+  const driver = createModalBridgeDriver({
+    modalClient,
+    teardownPollAttempts: 2,
+    teardownPollIntervalMs: 5,
+  });
+  const created = await driver.createSandbox({ mode: "worker", gpu: "H100" });
+
+  // 1st teardown fails in terminate(); 2nd teardown fails confirmation (<45ms). Neither may detach
+  // or permanently disable background exit latching!
+  await assert.rejects(() => driver.destroySandbox(created.id));
+  await assert.rejects(() => driver.destroySandbox(created.id), {
+    status: 502,
+    code: "teardown_unconfirmed",
+  });
+  assert.equal(detached, false, "unconfirmed teardown must not detach live sandbox streams");
+
+  // Sandbox exits at ~45ms; wait 180ms before checking status & retrying destroy.
+  await new Promise((r) => setTimeout(r, 180));
+  const st = await driver.getStatus(created.id);
+  assert.equal(st.status, "stopped");
+  assert.ok(
+    st.active_duration_ms < 90,
+    `expected rearmed poll() watcher to latch ~45ms stop (<90ms), got ${st.active_duration_ms}ms`,
+  );
+  const destroyed = await driver.destroySandbox(created.id);
+  assert.equal(destroyed.destroyed, true);
+  assert.equal(detached, true);
+  assert.ok(destroyed.active_duration_ms < 90);
+});
