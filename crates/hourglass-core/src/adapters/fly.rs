@@ -245,6 +245,8 @@ struct FlyMachineEventWire {
     #[serde(default, rename = "type")]
     event_type: String,
     #[serde(default)]
+    timestamp: Option<i64>,
+    #[serde(default)]
     request: Option<FlyMachineEventRequestWire>,
 }
 
@@ -2042,8 +2044,37 @@ fn count_exit_events(events: &[FlyMachineEventWire]) -> usize {
         .count()
 }
 
+fn is_run_boundary_event(event_type: &str) -> bool {
+    event_type.eq_ignore_ascii_case("exit")
+        || event_type.eq_ignore_ascii_case("start")
+        || event_type.eq_ignore_ascii_case("restart")
+        || event_type.eq_ignore_ascii_case("launch")
+}
+
 fn extract_latest_exit_metadata(events: &[FlyMachineEventWire]) -> (Option<i32>, bool) {
-    for ev in events.iter().rev() {
+    // Fly's Machines API returns `events` newest-first (`events[0]` is most recent) and
+    // attaches a millisecond `timestamp` to each event. Prefer explicit timestamps when
+    // present across all run-boundary events (breaking ties by earliest newest-first index),
+    // and otherwise select the first run-boundary event in upstream newest-first order.
+    // If a `start`/`restart`/`launch` event is newer than any historical `exit`, the
+    // current machine execution has not produced an exit event yet.
+    let boundary_events: Vec<(usize, &FlyMachineEventWire)> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, ev)| is_run_boundary_event(&ev.event_type))
+        .collect();
+    let newest = if !boundary_events.is_empty()
+        && boundary_events.iter().all(|(_, ev)| ev.timestamp.is_some())
+    {
+        boundary_events
+            .into_iter()
+            .max_by_key(|(idx, ev)| (ev.timestamp.unwrap_or_default(), std::cmp::Reverse(*idx)))
+            .map(|(_, ev)| ev)
+    } else {
+        boundary_events.first().map(|(_, ev)| *ev)
+    };
+
+    if let Some(ev) = newest {
         if ev.event_type.eq_ignore_ascii_case("exit") {
             if let Some(req) = &ev.request {
                 if let Some(exit_ev) = &req.exit_event {
@@ -2185,11 +2216,22 @@ mod tests {
     #[derive(Default)]
     struct MockFlyServerState {
         next_id: u64,
+        next_event_ts_ms: i64,
         apps: BTreeMap<String, String>,
         machines: BTreeMap<(String, String), MockFlyMachineRecord>,
         requests: Vec<RecordedFlyRequest>,
         faults: Vec<FaultRule>,
         stop_delay: Option<(Duration, bool)>,
+    }
+
+    impl MockFlyServerState {
+        fn alloc_event_ts_ms(&mut self) -> i64 {
+            if self.next_event_ts_ms == 0 {
+                self.next_event_ts_ms = 1_700_000_000_000;
+            }
+            self.next_event_ts_ms += 100;
+            self.next_event_ts_ms
+        }
     }
 
     impl StatefulMockFlyServer {
@@ -2232,6 +2274,7 @@ mod tests {
             oom_killed: Option<bool>,
         ) {
             let mut guard = self.state.lock().expect("mock state lock");
+            let ts = guard.alloc_event_ts_ms();
             let record = guard
                 .machines
                 .get_mut(&(app_name.to_string(), machine_id.to_string()))
@@ -2244,26 +2287,52 @@ mod tests {
             if let Some(oom) = oom_killed {
                 exit_event.insert("oom_killed".to_string(), json!(oom));
             }
-            record.events.push(json!({
-                "type": "exit",
-                "status": new_state,
-                "request": {
-                    "exit_event": Value::Object(exit_event)
-                }
-            }));
+            // Fly's Machines API returns `events` newest-first (`events[0]` is most recent).
+            record.events.insert(
+                0,
+                json!({
+                    "type": "exit",
+                    "status": new_state,
+                    "timestamp": ts,
+                    "request": {
+                        "exit_event": Value::Object(exit_event)
+                    }
+                }),
+            );
         }
 
         fn set_machine_restarted(&self, app_name: &str, machine_id: &str) {
             let mut guard = self.state.lock().expect("mock state lock");
+            let ts = guard.alloc_event_ts_ms();
             let record = guard
                 .machines
                 .get_mut(&(app_name.to_string(), machine_id.to_string()))
                 .expect("mock machine exists");
             record.state = "started".to_string();
-            record.events.push(json!({
-                "type": "start",
-                "status": "started"
-            }));
+            record.events.insert(
+                0,
+                json!({
+                    "type": "start",
+                    "status": "started",
+                    "timestamp": ts
+                }),
+            );
+        }
+
+        fn set_machine_state_and_raw_events(
+            &self,
+            app_name: &str,
+            machine_id: &str,
+            new_state: &str,
+            events: Vec<Value>,
+        ) {
+            let mut guard = self.state.lock().expect("mock state lock");
+            let record = guard
+                .machines
+                .get_mut(&(app_name.to_string(), machine_id.to_string()))
+                .expect("mock machine exists");
+            record.state = new_state.to_string();
+            record.events = events;
         }
     }
 
@@ -2348,13 +2417,18 @@ mod tests {
                         .and_then(|e| serde_json::from_value(e.clone()).ok())
                         .unwrap_or_default();
 
+                    let start_ts = state.alloc_event_ts_ms();
                     let record = MockFlyMachineRecord {
                         id: machine_id.clone(),
                         state: "created".to_string(),
                         image: image.clone(),
                         env: env.clone(),
                         files: BTreeMap::new(),
-                        events: vec![json!({ "type": "start", "status": "started" })],
+                        events: vec![json!({
+                            "type": "start",
+                            "status": "started",
+                            "timestamp": start_ts
+                        })],
                         last_stop_signal: None,
                         last_stop_timeout: None,
                     };
@@ -3609,5 +3683,163 @@ mod tests {
             Some(FailureCode::WorkerEntrypointFailed)
         );
         assert!(!unpolled_crash.receipt.outcome.ok);
+
+        // 5. Multi-exit newest-first histories (timestamped and untimestamped):
+        //    5a. Clean exit 0 followed by restart + exit 42 -> Failed / WorkerEntrypointFailed.
+        let clean_then_fail = provider
+            .spawn_worker(&make_worker_req())
+            .await
+            .expect("spawn clean->fail worker");
+        let ctf_id = clean_then_fail.data.sandbox_id;
+        let ctf_mid = clean_then_fail
+            .data
+            .provider_instance_id
+            .expect("machine id");
+        fly_api.set_machine_exit(
+            "hg-drain-recovery",
+            &ctf_mid,
+            "stopped",
+            Some(0),
+            Some(false),
+        );
+        fly_api.set_machine_restarted("hg-drain-recovery", &ctf_mid);
+        fly_api.set_machine_exit(
+            "hg-drain-recovery",
+            &ctf_mid,
+            "stopped",
+            Some(42),
+            Some(false),
+        );
+        let ctf_status = provider
+            .status(&ctf_id)
+            .await
+            .expect("status after clean->fail newest-first history");
+        assert_eq!(ctf_status.data.state, SandboxState::Failed);
+        assert_eq!(
+            ctf_status.data.failure_code,
+            Some(FailureCode::WorkerEntrypointFailed)
+        );
+        assert_eq!(ctf_status.data.exit_code, Some(42));
+        assert!(!ctf_status.receipt.outcome.ok);
+
+        // Same clean->fail history without timestamps in Fly's newest-first slice order:
+        fly_api.set_machine_state_and_raw_events(
+            "hg-drain-recovery",
+            &ctf_mid,
+            "stopped",
+            vec![
+                json!({
+                    "type": "exit",
+                    "status": "stopped",
+                    "request": { "exit_event": { "exit_code": 42, "oom_killed": false } }
+                }),
+                json!({ "type": "start", "status": "started" }),
+                json!({
+                    "type": "exit",
+                    "status": "stopped",
+                    "request": { "exit_event": { "exit_code": 0, "oom_killed": false } }
+                }),
+                json!({ "type": "start", "status": "started" }),
+            ],
+        );
+        let ctf_untimestamped = provider
+            .status(&ctf_id)
+            .await
+            .expect("untimestamped newest-first clean->fail status");
+        assert_eq!(ctf_untimestamped.data.state, SandboxState::Failed);
+        assert_eq!(
+            ctf_untimestamped.data.failure_code,
+            Some(FailureCode::WorkerEntrypointFailed)
+        );
+        assert_eq!(ctf_untimestamped.data.exit_code, Some(42));
+
+        //    5b. Historical OOM (137, oom_killed=true) followed by restart + clean exit 0 -> Stopped / None.
+        let oom_then_clean = provider
+            .spawn_worker(&make_worker_req())
+            .await
+            .expect("spawn oom->clean worker");
+        let otc_id = oom_then_clean.data.sandbox_id;
+        let otc_mid = oom_then_clean
+            .data
+            .provider_instance_id
+            .expect("machine id");
+        fly_api.set_machine_exit(
+            "hg-drain-recovery",
+            &otc_mid,
+            "stopped",
+            Some(137),
+            Some(true),
+        );
+        fly_api.set_machine_restarted("hg-drain-recovery", &otc_mid);
+        fly_api.set_machine_exit(
+            "hg-drain-recovery",
+            &otc_mid,
+            "stopped",
+            Some(0),
+            Some(false),
+        );
+        let otc_status = provider
+            .status(&otc_id)
+            .await
+            .expect("status after oom->clean newest-first history");
+        assert_eq!(otc_status.data.state, SandboxState::Stopped);
+        assert_eq!(otc_status.data.failure_code, None);
+        assert_eq!(otc_status.data.exit_code, Some(0));
+        assert!(otc_status.receipt.outcome.ok);
+
+        // Same OOM->clean history without timestamps in newest-first order:
+        fly_api.set_machine_state_and_raw_events(
+            "hg-drain-recovery",
+            &otc_mid,
+            "stopped",
+            vec![
+                json!({
+                    "type": "exit",
+                    "status": "stopped",
+                    "request": { "exit_event": { "exit_code": 0, "oom_killed": false } }
+                }),
+                json!({ "type": "start", "status": "started" }),
+                json!({
+                    "type": "exit",
+                    "status": "stopped",
+                    "request": { "exit_event": { "exit_code": 137, "oom_killed": true } }
+                }),
+                json!({ "type": "start", "status": "started" }),
+            ],
+        );
+        let otc_untimestamped = provider
+            .status(&otc_id)
+            .await
+            .expect("untimestamped newest-first oom->clean status");
+        assert_eq!(otc_untimestamped.data.state, SandboxState::Stopped);
+        assert_eq!(otc_untimestamped.data.failure_code, None);
+        assert_eq!(otc_untimestamped.data.exit_code, Some(0));
+        assert!(otc_untimestamped.receipt.outcome.ok);
+
+        //    5c. Historical OOM followed by restart + suspend (no exit on current run) -> Stopped / None.
+        fly_api.set_machine_state_and_raw_events(
+            "hg-drain-recovery",
+            &otc_mid,
+            "suspended",
+            vec![
+                json!({ "type": "suspend", "status": "suspended", "timestamp": 4_000 }),
+                json!({ "type": "start", "status": "started", "timestamp": 3_000 }),
+                json!({
+                    "type": "exit",
+                    "status": "stopped",
+                    "timestamp": 2_000,
+                    "request": { "exit_event": { "exit_code": 137, "oom_killed": true } }
+                }),
+                json!({ "type": "start", "status": "started", "timestamp": 1_000 }),
+            ],
+        );
+        let suspended_after_restart = provider
+            .status(&otc_id)
+            .await
+            .expect("suspended after restart should not inherit prior OOM");
+        assert_eq!(suspended_after_restart.data.state, SandboxState::Stopped);
+        assert_eq!(suspended_after_restart.data.failure_code, None);
+        assert_eq!(suspended_after_restart.data.exit_code, None);
+        assert!(suspended_after_restart.receipt.outcome.ok);
     }
 }
