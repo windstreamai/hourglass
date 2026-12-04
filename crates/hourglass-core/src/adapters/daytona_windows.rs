@@ -2530,7 +2530,17 @@ impl SandboxProvider for DaytonaWindowsProvider {
                     .resolve_with_tier(known_tier.as_ref())
                     .or(observed);
                 if info.state.is_some() {
-                    let st = map_daytona_state(info.state.as_deref());
+                    let raw_st = map_daytona_state(info.state.as_deref());
+                    let has_err = info
+                        .error_reason
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|r| !r.is_empty());
+                    let st = if raw_st == SandboxState::Stopped && has_err {
+                        SandboxState::Failed
+                    } else {
+                        raw_st
+                    };
                     if matches!(st, SandboxState::Stopped | SandboxState::Failed) {
                         if st == SandboxState::Failed {
                             failed_code = Some(classify_daytona_failed_state(
@@ -2582,7 +2592,17 @@ impl SandboxProvider for DaytonaWindowsProvider {
                     .resolve_with_tier(known_tier.as_ref())
                     .or(observed);
                 if info.state.is_some() {
-                    let st = map_daytona_state(info.state.as_deref());
+                    let raw_st = map_daytona_state(info.state.as_deref());
+                    let has_err = info
+                        .error_reason
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|r| !r.is_empty());
+                    let st = if raw_st == SandboxState::Stopped && has_err {
+                        SandboxState::Failed
+                    } else {
+                        raw_st
+                    };
                     if matches!(st, SandboxState::Stopped | SandboxState::Failed) {
                         if st == SandboxState::Failed {
                             failed_code = Some(classify_daytona_failed_state(

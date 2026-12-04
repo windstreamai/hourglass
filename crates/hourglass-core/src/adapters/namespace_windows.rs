@@ -105,6 +105,7 @@ struct NamespaceWindowsSession {
     observed_resources: Option<ResourceSpec>,
     guest_env: BTreeMap<String, String>,
     guest_env_loaded: bool,
+    drain_requested: bool,
     accumulated_active_ms: u64,
     active_since: Option<Instant>,
     last_billed_at: Option<Instant>,
@@ -728,6 +729,7 @@ impl NamespaceWindowsProvider {
             observed_resources: observed_resources.clone(),
             guest_env: BTreeMap::new(),
             guest_env_loaded: observed_mode != Some(WorkloadMode::Command),
+            drain_requested: false,
             accumulated_active_ms: 0,
             active_since: should_meter.then_some(now),
             last_billed_at: should_meter.then_some(now),
@@ -863,6 +865,7 @@ impl NamespaceWindowsProvider {
         let now = Instant::now();
         let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = guard.get_mut(sandbox_id) {
+            existing.drain_requested = true;
             existing.partial_resources.merge_from(partial_resources);
             if let Some(obs) = existing.partial_resources.resolve().or(observed_resources) {
                 existing.observed_resources = Some(obs);
@@ -898,6 +901,7 @@ impl NamespaceWindowsProvider {
                     observed_resources,
                     guest_env: BTreeMap::new(),
                     guest_env_loaded: true,
+                    drain_requested: true,
                     accumulated_active_ms: drain_ms.max(1),
                     active_since: None,
                     last_billed_at: None,
@@ -919,6 +923,7 @@ impl NamespaceWindowsProvider {
         let now = Instant::now();
         let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = guard.get_mut(sandbox_id) {
+            existing.drain_requested = true;
             existing.partial_resources.merge_from(partial_resources);
             if let Some(obs) = existing.partial_resources.resolve().or(observed_resources) {
                 existing.observed_resources = Some(obs);
@@ -954,6 +959,7 @@ impl NamespaceWindowsProvider {
                     observed_resources,
                     guest_env: BTreeMap::new(),
                     guest_env_loaded: true,
+                    drain_requested: true,
                     accumulated_active_ms: 0,
                     active_since: Some(now),
                     last_billed_at: Some(now),
@@ -1462,7 +1468,7 @@ fn resolve_namespace_status_and_diagnostics(
                 && vm_state == SandboxState::Stopped
                 && !app_is_explicit_fail
                 && !app_error_present
-                && app.exit_code != Some(137);
+                && matches!(app.exit_code, None | Some(0 | 143));
 
             if !is_graceful_drained_stop
                 && (app_is_explicit_fail
@@ -1771,6 +1777,18 @@ impl SandboxProvider for NamespaceWindowsProvider {
         })?;
         effective_resources = extract_resources_from_envelope(&created, &effective_resources);
         let mut lifecycle = created.metadata.as_ref().and_then(|m| m.lifecycle.clone());
+        let mut boot_worker_failure = (req.mode == WorkloadMode::Worker)
+            .then(|| {
+                let (st, _, fc) = resolve_namespace_status_and_diagnostics(
+                    req.mode,
+                    lifecycle.as_deref(),
+                    &created,
+                    false,
+                );
+                (st == SandboxState::Failed)
+                    .then_some(fc.unwrap_or(FailureCode::WorkerEntrypointFailed))
+            })
+            .flatten();
         let mut command_endpoint = normalize_endpoint(
             created
                 .extended_metadata
@@ -1884,7 +1902,18 @@ impl SandboxProvider for NamespaceWindowsProvider {
             };
 
             effective_resources = extract_resources_from_envelope(&wait_env, &effective_resources);
-            lifecycle = wait_env.metadata.and_then(|m| m.lifecycle);
+            let wait_lc = wait_env.metadata.as_ref().and_then(|m| m.lifecycle.clone());
+            if req.mode == WorkloadMode::Worker {
+                let (st, _, fc) = resolve_namespace_status_and_diagnostics(
+                    req.mode,
+                    wait_lc.as_deref(),
+                    &wait_env,
+                    false,
+                );
+                boot_worker_failure = (st == SandboxState::Failed)
+                    .then_some(fc.unwrap_or(FailureCode::WorkerEntrypointFailed));
+            }
+            lifecycle = wait_lc;
             if command_endpoint.is_none() {
                 command_endpoint = normalize_endpoint(
                     wait_env
@@ -1903,6 +1932,24 @@ impl SandboxProvider for NamespaceWindowsProvider {
                 _ => FailureCode::ProvisionTimeout,
             };
             let err = HourglassError::provider(PROVIDER_ID, code, DiagnosticStep::Provision);
+            return Err(self.attach_failure_receipt(
+                err,
+                Some(instance_id),
+                req.mode,
+                operation,
+                &effective_resources,
+            ));
+        }
+
+        if let Some(fc) = boot_worker_failure {
+            self.best_effort_destroy_instance(&base_url, &token, &instance_id)
+                .await;
+            let step = if fc == FailureCode::ImagePullFailed {
+                DiagnosticStep::Provision
+            } else {
+                DiagnosticStep::WorkerBoot
+            };
+            let err = HourglassError::provider(PROVIDER_ID, fc, step);
             return Err(self.attach_failure_receipt(
                 err,
                 Some(instance_id),
@@ -1969,6 +2016,7 @@ impl SandboxProvider for NamespaceWindowsProvider {
                     observed_resources: Some(effective_resources.clone()),
                     guest_env: guest_env_ref.clone(),
                     guest_env_loaded: true,
+                    drain_requested: false,
                     accumulated_active_ms: 0,
                     active_since: Some(ready_at),
                     last_billed_at: Some(ready_at),
@@ -2551,12 +2599,15 @@ impl SandboxProvider for NamespaceWindowsProvider {
         let vm_state = map_namespace_state(lifecycle.as_deref());
         let is_inactive = matches!(vm_state, SandboxState::Stopped | SandboxState::Failed);
         let should_start_meter = has_explicit_lifecycle && !is_inactive;
-        let was_drained = session.as_ref().is_some_and(|s| s.paused_at.is_some());
+        let was_drained = session.as_ref().is_some_and(|s| s.drain_requested);
 
         let (resolved_mode, active_ms, metered_ms, final_observed_resources, final_resources_spec) = {
             let now = Instant::now();
             let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = guard.get_mut(sandbox_id) {
+                if existing.paused_at.is_some() && vm_state == SandboxState::Running {
+                    existing.drain_requested = false;
+                }
                 existing.partial_resources.merge_from(parsed_partial);
                 if let Some(obs) = existing.partial_resources.resolve() {
                     existing.observed_resources = Some(obs);
@@ -2625,6 +2676,7 @@ impl SandboxProvider for NamespaceWindowsProvider {
                         observed_resources: observed_resources.clone(),
                         guest_env: BTreeMap::new(),
                         guest_env_loaded: observed_mode != Some(WorkloadMode::Command),
+                        drain_requested: false,
                         accumulated_active_ms: u64::from(is_inactive),
                         active_since: should_start_meter.then_some(now),
                         last_billed_at: should_start_meter.then_some(now),
@@ -2765,8 +2817,9 @@ impl SandboxProvider for NamespaceWindowsProvider {
         }
         let suspend_bytes = response.bytes().await.unwrap_or_default();
         let mut resources_spec = resources_spec;
-        let mut confirmed_inactive = None;
+        let mut vm_confirmed_inactive = false;
         let mut failed_details: Option<(FailureCode, Option<i32>)> = None;
+        let mut observed_exit_code: Option<i32> = None;
         if !suspend_bytes.is_empty() {
             if let Ok(env) = serde_json::from_slice::<NamespaceInstanceEnvelope>(&suspend_bytes) {
                 partial_acc.merge_from(parse_partial_namespace_resources(&env));
@@ -2775,22 +2828,28 @@ impl SandboxProvider for NamespaceWindowsProvider {
                     .clone()
                     .unwrap_or_else(|| extract_resources_from_envelope(&env, &resources_spec));
                 let lc = env.metadata.as_ref().and_then(|m| m.lifecycle.as_deref());
-                if lc.is_some() {
-                    let st = map_namespace_state(lc);
-                    if matches!(st, SandboxState::Stopped | SandboxState::Failed) {
-                        if st == SandboxState::Failed {
-                            let ec = extract_namespace_app_exit_code(&env, WorkloadMode::Worker);
-                            let fc =
-                                classify_namespace_failed_state(WorkloadMode::Worker, lc, &env, ec);
-                            failed_details = Some((fc, ec));
-                        }
-                        confirmed_inactive = Some(st);
-                    }
+                let (resolved_st, resolved_ec, resolved_fc) =
+                    resolve_namespace_status_and_diagnostics(WorkloadMode::Worker, lc, &env, true);
+                if resolved_st == SandboxState::Failed {
+                    failed_details = Some((
+                        resolved_fc.unwrap_or(FailureCode::WorkerEntrypointFailed),
+                        resolved_ec,
+                    ));
+                } else {
+                    observed_exit_code = resolved_ec;
+                }
+                if lc.is_some()
+                    && matches!(
+                        map_namespace_state(lc),
+                        SandboxState::Stopped | SandboxState::Failed
+                    )
+                {
+                    vm_confirmed_inactive = true;
                 }
             }
         }
 
-        if confirmed_inactive.is_none() {
+        if !vm_confirmed_inactive {
             let desc_url = format!("{base_url}{DESCRIBE_INSTANCE_PATH}");
             let poll_cap = self.teardown_max_polls.clamp(1, 5);
             for attempt in 0..poll_cap {
@@ -2809,13 +2868,13 @@ impl SandboxProvider for NamespaceWindowsProvider {
                 };
                 if desc_resp.status() == reqwest::StatusCode::NOT_FOUND {
                     let _ = desc_resp.bytes().await;
-                    confirmed_inactive = Some(SandboxState::Stopped);
+                    vm_confirmed_inactive = true;
                     break;
                 }
                 if !desc_resp.status().is_success() {
                     let body = desc_resp.bytes().await.unwrap_or_default();
                     if is_connect_not_found_body(&body) {
-                        confirmed_inactive = Some(SandboxState::Stopped);
+                        vm_confirmed_inactive = true;
                     }
                     break;
                 }
@@ -2828,18 +2887,24 @@ impl SandboxProvider for NamespaceWindowsProvider {
                     .clone()
                     .unwrap_or_else(|| extract_resources_from_envelope(&env, &resources_spec));
                 let lc = env.metadata.as_ref().and_then(|m| m.lifecycle.as_deref());
-                if lc.is_some() {
-                    let st = map_namespace_state(lc);
-                    if matches!(st, SandboxState::Stopped | SandboxState::Failed) {
-                        if st == SandboxState::Failed {
-                            let ec = extract_namespace_app_exit_code(&env, WorkloadMode::Worker);
-                            let fc =
-                                classify_namespace_failed_state(WorkloadMode::Worker, lc, &env, ec);
-                            failed_details = Some((fc, ec));
-                        }
-                        confirmed_inactive = Some(st);
-                        break;
-                    }
+                let (resolved_st, resolved_ec, resolved_fc) =
+                    resolve_namespace_status_and_diagnostics(WorkloadMode::Worker, lc, &env, true);
+                if resolved_st == SandboxState::Failed {
+                    failed_details = Some((
+                        resolved_fc.unwrap_or(FailureCode::WorkerEntrypointFailed),
+                        resolved_ec,
+                    ));
+                } else if failed_details.is_none() {
+                    observed_exit_code = resolved_ec;
+                }
+                if lc.is_some()
+                    && matches!(
+                        map_namespace_state(lc),
+                        SandboxState::Stopped | SandboxState::Failed
+                    )
+                {
+                    vm_confirmed_inactive = true;
+                    break;
                 }
                 if attempt + 1 < poll_cap {
                     tokio::time::sleep(self.teardown_poll_interval).await;
@@ -2848,27 +2913,29 @@ impl SandboxProvider for NamespaceWindowsProvider {
         }
 
         let drain_ms = elapsed_ms(started).max(1);
-        let (state, active_duration_ms, metered_ms) = match confirmed_inactive {
-            Some(inactive_state) => {
-                let (active_ms, billed_ms) = self.pause_session_on_drain(
-                    sandbox_id,
-                    drain_ms,
-                    resources_spec.clone(),
-                    partial_acc,
-                    observed_resources.clone(),
-                );
-                (inactive_state, active_ms, billed_ms)
-            }
-            None => {
-                let (active_ms, billed_ms) = self.record_draining_session_ms(
-                    sandbox_id,
-                    drain_ms,
-                    resources_spec.clone(),
-                    partial_acc,
-                    observed_resources.clone(),
-                );
-                (SandboxState::Draining, active_ms, billed_ms)
-            }
+        let (active_duration_ms, metered_ms) = if vm_confirmed_inactive {
+            self.pause_session_on_drain(
+                sandbox_id,
+                drain_ms,
+                resources_spec.clone(),
+                partial_acc,
+                observed_resources.clone(),
+            )
+        } else {
+            self.record_draining_session_ms(
+                sandbox_id,
+                drain_ms,
+                resources_spec.clone(),
+                partial_acc,
+                observed_resources.clone(),
+            )
+        };
+        let state = if failed_details.is_some() {
+            SandboxState::Failed
+        } else if vm_confirmed_inactive {
+            SandboxState::Stopped
+        } else {
+            SandboxState::Draining
         };
         let (failure_code, exit_code) = if state == SandboxState::Failed {
             match failed_details {
@@ -2876,7 +2943,7 @@ impl SandboxProvider for NamespaceWindowsProvider {
                 None => (Some(FailureCode::WorkerEntrypointFailed), None),
             }
         } else {
-            (None, None)
+            (None, observed_exit_code)
         };
         let outcome = match failure_code {
             Some(code) => ReceiptOutcome::failure(code, DiagnosticStep::Drain),
@@ -6435,5 +6502,235 @@ mod tests {
         assert_eq!(clean_app_st.data.exit_code, Some(0));
         assert_eq!(clean_app_st.data.failure_code, None);
         assert!(clean_app_st.receipt.outcome.ok);
+    }
+
+    #[tokio::test]
+    async fn namespace_windows_repeated_stopped_nonzero_polls_stay_failed_and_drain_surfaces_app_oom(
+    ) {
+        let canary = DEFAULT_CANARY_SECRET;
+        let server = MockServer::start().await;
+
+        let create_body: Arc<Mutex<serde_json::Value>> = Arc::new(Mutex::new(json!({
+            "metadata": {
+                "instanceId": "nsc_win_stopped_42",
+                "status": "READY",
+                "documentedPurpose": DOCUMENTED_PURPOSE_WORKER,
+                "shape": { "virtualCpu": 4, "memoryMegabytes": 8_192 },
+                "applications": [
+                    { "name": "hourglass-worker", "status": "RUNNING" }
+                ]
+            }
+        })));
+        let desc_body: Arc<Mutex<serde_json::Value>> = Arc::new(Mutex::new(json!({
+            "metadata": {
+                "instanceId": "nsc_win_stopped_42",
+                "status": "STOPPED",
+                "documentedPurpose": DOCUMENTED_PURPOSE_WORKER,
+                "shape": { "virtualCpu": 4, "memoryMegabytes": 8_192 },
+                "applications": [
+                    {
+                        "name": "hourglass-worker",
+                        "status": "EXITED",
+                        "exitCode": 42
+                    }
+                ]
+            }
+        })));
+        let suspend_body: Arc<Mutex<serde_json::Value>> = Arc::new(Mutex::new(json!({})));
+
+        struct DynamicJson(Arc<Mutex<serde_json::Value>>);
+        impl Respond for DynamicJson {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                ResponseTemplate::new(200).set_body_json(self.0.lock().unwrap().clone())
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path(CREATE_INSTANCE_PATH))
+            .respond_with(DynamicJson(Arc::clone(&create_body)))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(DESCRIBE_INSTANCE_PATH))
+            .respond_with(DynamicJson(Arc::clone(&desc_body)))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(SUSPEND_INSTANCE_PATH))
+            .respond_with(DynamicJson(Arc::clone(&suspend_body)))
+            .mount(&server)
+            .await;
+
+        let provider = Arc::new(build_test_provider(server.uri()));
+        let router = SandboxRouter::builder()
+            .provider(Arc::clone(&provider) as Arc<dyn SandboxProvider>)
+            .build();
+
+        let mut worker_req = CreateSandboxRequest::worker(
+            "mcr.microsoft.com/windows/nanoserver:ltsc2022",
+            vec![
+                "powershell.exe".into(),
+                "-NoProfile".into(),
+                "-Command".into(),
+                "exit 42".into(),
+            ],
+        );
+        worker_req.capabilities.os_environment = Some(OsEnvironment::Windows);
+        let explicit_ns = crate::types::RoutingStrategySpec::Explicit {
+            provider: PROVIDER_ID.to_string(),
+        };
+        router
+            .spawn_worker(&worker_req, Some(&explicit_ns))
+            .await
+            .expect("spawn worker nsc_win_stopped_42");
+
+        // 1. Two identical `status()` polls on a `STOPPED` VM with `exitCode: 42` and NO preceding
+        //    `drain()` must BOTH report `SandboxState::Failed` + `WorkerEntrypointFailed` + `!outcome.ok`,
+        //    both on warm sessions and on cold sessions.
+        for poll_idx in 1..=2 {
+            let st = router
+                .status("nsc_win_stopped_42")
+                .await
+                .expect("warm status on undrained STOPPED worker");
+            assert_eq!(
+                st.data.state,
+                SandboxState::Failed,
+                "warm poll #{poll_idx} must stay Failed"
+            );
+            assert_eq!(st.data.exit_code, Some(42));
+            assert_eq!(
+                st.data.failure_code,
+                Some(FailureCode::WorkerEntrypointFailed)
+            );
+            assert!(!st.receipt.outcome.ok);
+            assert_eq!(
+                st.receipt.outcome.failure_code,
+                Some(FailureCode::WorkerEntrypointFailed)
+            );
+        }
+
+        let cold_provider = build_test_provider(server.uri());
+        for poll_idx in 1..=2 {
+            let cold_st = cold_provider
+                .status("nsc_win_stopped_42")
+                .await
+                .expect("cold status on undrained STOPPED worker");
+            assert_eq!(
+                cold_st.data.state,
+                SandboxState::Failed,
+                "cold poll #{poll_idx} must stay Failed"
+            );
+            assert_eq!(cold_st.data.exit_code, Some(42));
+            assert_eq!(
+                cold_st.data.failure_code,
+                Some(FailureCode::WorkerEntrypointFailed)
+            );
+            assert!(!cold_st.receipt.outcome.ok);
+        }
+
+        // 2. `drain()` when `SuspendInstance` returns `status: "SUSPENDED"` with `hourglass-worker`
+        //    `status: "OOM_KILLED", exitCode: 137` must surface `Failed` + `OomKilled` + `!outcome.ok`.
+        *create_body.lock().unwrap() = json!({
+            "metadata": {
+                "instanceId": "nsc_win_drain_oom_direct",
+                "status": "READY",
+                "documentedPurpose": DOCUMENTED_PURPOSE_WORKER,
+                "shape": { "virtualCpu": 4, "memoryMegabytes": 8_192 },
+                "applications": [
+                    { "name": "hourglass-worker", "status": "RUNNING" }
+                ]
+            }
+        });
+        router
+            .spawn_worker(&worker_req, Some(&explicit_ns))
+            .await
+            .expect("spawn worker nsc_win_drain_oom_direct");
+
+        *suspend_body.lock().unwrap() = json!({
+            "metadata": {
+                "instanceId": "nsc_win_drain_oom_direct",
+                "status": "SUSPENDED",
+                "documentedPurpose": DOCUMENTED_PURPOSE_WORKER,
+                "shape": { "virtualCpu": 4, "memoryMegabytes": 8_192 },
+                "applications": [
+                    {
+                        "name": "hourglass-worker",
+                        "status": "OOM_KILLED",
+                        "exitCode": 137,
+                        "error": format!("container killed due to oom ({canary})")
+                    }
+                ]
+            }
+        });
+        let direct_drain = router
+            .drain("nsc_win_drain_oom_direct")
+            .await
+            .expect("drain suspended worker with OOM_KILLED app");
+        assert_no_canary_leak(&direct_drain, canary, "direct suspend OOM worker drain");
+        assert_eq!(direct_drain.data.state, SandboxState::Failed);
+        assert_eq!(direct_drain.data.exit_code, Some(137));
+        assert_eq!(direct_drain.data.failure_code, Some(FailureCode::OomKilled));
+        assert!(!direct_drain.receipt.outcome.ok);
+        assert_eq!(
+            direct_drain.receipt.outcome.failure_code,
+            Some(FailureCode::OomKilled)
+        );
+        assert_eq!(
+            direct_drain.receipt.outcome.diagnostic_step,
+            Some(DiagnosticStep::Drain)
+        );
+
+        // 3. `drain()` when `SuspendInstance` returns `{}` and follow-up `DescribeInstance` returns
+        //    `status: "SUSPENDED"` with `status: "OOM_KILLED", exitCode: 137` must also surface OOM.
+        *create_body.lock().unwrap() = json!({
+            "metadata": {
+                "instanceId": "nsc_win_drain_oom_polled",
+                "status": "READY",
+                "documentedPurpose": DOCUMENTED_PURPOSE_WORKER,
+                "shape": { "virtualCpu": 4, "memoryMegabytes": 8_192 },
+                "applications": [
+                    { "name": "hourglass-worker", "status": "RUNNING" }
+                ]
+            }
+        });
+        router
+            .spawn_worker(&worker_req, Some(&explicit_ns))
+            .await
+            .expect("spawn worker nsc_win_drain_oom_polled");
+
+        *suspend_body.lock().unwrap() = json!({});
+        *desc_body.lock().unwrap() = json!({
+            "metadata": {
+                "instanceId": "nsc_win_drain_oom_polled",
+                "status": "SUSPENDED",
+                "documentedPurpose": DOCUMENTED_PURPOSE_WORKER,
+                "shape": { "virtualCpu": 4, "memoryMegabytes": 8_192 },
+                "applications": [
+                    {
+                        "name": "hourglass-worker",
+                        "status": "OOM_KILLED",
+                        "exitCode": 137,
+                        "error": format!("polled describe oom ({canary})")
+                    }
+                ]
+            }
+        });
+        let polled_drain = router
+            .drain("nsc_win_drain_oom_polled")
+            .await
+            .expect("polled drain suspended worker with OOM_KILLED app");
+        assert_no_canary_leak(&polled_drain, canary, "polled describe OOM worker drain");
+        assert_eq!(polled_drain.data.state, SandboxState::Failed);
+        assert_eq!(polled_drain.data.exit_code, Some(137));
+        assert_eq!(polled_drain.data.failure_code, Some(FailureCode::OomKilled));
+        assert!(!polled_drain.receipt.outcome.ok);
+        assert_eq!(
+            polled_drain.receipt.outcome.failure_code,
+            Some(FailureCode::OomKilled)
+        );
+        assert_eq!(
+            polled_drain.receipt.outcome.diagnostic_step,
+            Some(DiagnosticStep::Drain)
+        );
     }
 }
