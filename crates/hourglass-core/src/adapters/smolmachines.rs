@@ -55,6 +55,8 @@ const DEFAULT_READY_POLL_ATTEMPTS: usize = 60;
 const DEFAULT_READY_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const DEFAULT_TEARDOWN_POLL_ATTEMPTS: usize = 60;
 const DEFAULT_TEARDOWN_POLL_INTERVAL: Duration = Duration::from_millis(150);
+const DEFAULT_TELEMETRY_FETCH_TIMEOUT: Duration = Duration::from_millis(2_000);
+const MAX_TELEMETRY_RESPONSE_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone)]
 struct SmolSession {
@@ -75,6 +77,7 @@ pub struct SmolMachinesProvider {
     ready_poll_interval: Duration,
     teardown_poll_attempts: usize,
     teardown_poll_interval: Duration,
+    telemetry_timeout: Duration,
     sessions: RwLock<HashMap<String, SmolSession>>,
 }
 
@@ -135,6 +138,7 @@ impl SmolMachinesProvider {
             ready_poll_interval: DEFAULT_READY_POLL_INTERVAL,
             teardown_poll_attempts: DEFAULT_TEARDOWN_POLL_ATTEMPTS,
             teardown_poll_interval: DEFAULT_TEARDOWN_POLL_INTERVAL,
+            telemetry_timeout: DEFAULT_TELEMETRY_FETCH_TIMEOUT,
             sessions: RwLock::new(HashMap::new()),
         }
     }
@@ -156,6 +160,12 @@ impl SmolMachinesProvider {
     pub fn with_teardown_poll_policy(mut self, attempts: usize, interval: Duration) -> Self {
         self.teardown_poll_attempts = attempts.max(1);
         self.teardown_poll_interval = interval;
+        self
+    }
+
+    /// Overrides the bounded wall-clock budget for optional `/usage` and `/metrics` telemetry reads.
+    pub fn with_telemetry_timeout(mut self, timeout: Duration) -> Self {
+        self.telemetry_timeout = timeout.max(Duration::from_millis(1));
         self
     }
 
@@ -251,23 +261,56 @@ impl SmolMachinesProvider {
         }
     }
 
+    async fn read_bounded_telemetry_body(mut resp: reqwest::Response) -> Option<Vec<u8>> {
+        if resp
+            .content_length()
+            .is_some_and(|len| len > MAX_TELEMETRY_RESPONSE_BYTES as u64)
+        {
+            return None;
+        }
+        let mut out = Vec::new();
+        while let Some(chunk) = resp.chunk().await.ok()? {
+            if out.len().saturating_add(chunk.len()) > MAX_TELEMETRY_RESPONSE_BYTES {
+                return None;
+            }
+            out.extend_from_slice(&chunk);
+        }
+        Some(out)
+    }
+
     async fn fetch_usage_reported_cost_usd(
         &self,
         api_base: &str,
         api_key: &str,
         machine_id: &str,
     ) -> Option<f64> {
+        if !is_valid_sandbox_id(machine_id) {
+            return None;
+        }
         let url = format!("{api_base}/v1/machines/{machine_id}/usage");
-        let resp = self.http.get(&url).bearer_auth(api_key).send().await.ok()?;
-        if !resp.status().is_success() {
-            let _ = resp.bytes().await;
-            return None;
-        }
-        let parsed: SmolUsageResponse = resp.json().await.ok()?;
-        if parsed.cost.total_micros < 0 {
-            return None;
-        }
-        Some((parsed.cost.total_micros as f64) / 1_000_000.0)
+        let budget = self.telemetry_timeout;
+        tokio::time::timeout(budget, async {
+            let resp = self
+                .http
+                .get(&url)
+                .bearer_auth(api_key)
+                .timeout(budget)
+                .send()
+                .await
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let body = Self::read_bounded_telemetry_body(resp).await?;
+            let parsed: SmolUsageResponse = serde_json::from_slice(&body).ok()?;
+            if parsed.cost.total_micros < 0 {
+                return None;
+            }
+            Some((parsed.cost.total_micros as f64) / 1_000_000.0)
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     async fn fetch_metrics_memory_mb(
@@ -280,13 +323,26 @@ impl SmolMachinesProvider {
             return None;
         }
         let url = format!("{api_base}/v1/machines/{machine_id}/metrics");
-        let resp = self.http.get(&url).bearer_auth(api_key).send().await.ok()?;
-        if !resp.status().is_success() {
-            let _ = resp.bytes().await;
-            return None;
-        }
-        let parsed: serde_json::Value = resp.json().await.ok()?;
-        extract_smol_metrics_memory_mb(&parsed)
+        let budget = self.telemetry_timeout;
+        tokio::time::timeout(budget, async {
+            let resp = self
+                .http
+                .get(&url)
+                .bearer_auth(api_key)
+                .timeout(budget)
+                .send()
+                .await
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let body = Self::read_bounded_telemetry_body(resp).await?;
+            let parsed: serde_json::Value = serde_json::from_slice(&body).ok()?;
+            extract_smol_metrics_memory_mb(&parsed)
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     fn record_session_peak_memory_mb(
@@ -2934,5 +2990,124 @@ mod tests {
             destroyed.receipt.cost.provider_reported_cost_usd,
             Some(0.0009)
         );
+    }
+
+    #[tokio::test]
+    async fn smolmachines_delayed_metrics_timeout_preserves_prior_peak_and_never_blocks_destroy() {
+        let server = MockServer::start().await;
+        let stall_telemetry = Arc::new(Mutex::new(false));
+        let delete_calls = Arc::new(Mutex::new(0usize));
+
+        Mock::given(method("POST"))
+            .and(path("/v1/machines"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "id": "smol_stall_01",
+                "state": "running",
+                "ready": true,
+                "resources": { "cpus": 2, "memoryMb": 2048, "diskGb": 10 }
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/v1/machines/smol_stall_01"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "smol_stall_01",
+                "state": "running",
+                "ready": true,
+                "resources": { "cpus": 2, "memoryMb": 2048, "diskGb": 10 }
+            })))
+            .mount(&server)
+            .await;
+
+        struct StallableMetricsResponder(Arc<Mutex<bool>>);
+        impl Respond for StallableMetricsResponder {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                let tpl = ResponseTemplate::new(200).set_body_json(json!({ "rssMb": 256 }));
+                if *self.0.lock().unwrap() {
+                    tpl.set_delay(Duration::from_secs(5))
+                } else {
+                    tpl
+                }
+            }
+        }
+
+        struct StallableUsageResponder(Arc<Mutex<bool>>);
+        impl Respond for StallableUsageResponder {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                let tpl = ResponseTemplate::new(200).set_body_json(json!({
+                    "cost": { "totalMicros": 500 }
+                }));
+                if *self.0.lock().unwrap() {
+                    tpl.set_delay(Duration::from_secs(5))
+                } else {
+                    tpl
+                }
+            }
+        }
+
+        struct CountingDeleteResponder(Arc<Mutex<usize>>);
+        impl Respond for CountingDeleteResponder {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                *self.0.lock().unwrap() += 1;
+                ResponseTemplate::new(200).set_body_json(json!({}))
+            }
+        }
+
+        Mock::given(method("GET"))
+            .and(path("/v1/machines/smol_stall_01/metrics"))
+            .respond_with(StallableMetricsResponder(Arc::clone(&stall_telemetry)))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/v1/machines/smol_stall_01/usage"))
+            .respond_with(StallableUsageResponder(Arc::clone(&stall_telemetry)))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("DELETE"))
+            .and(path("/v1/machines/smol_stall_01"))
+            .respond_with(CountingDeleteResponder(Arc::clone(&delete_calls)))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/v1/machines/smol_stall_01/deletion"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "executionGone": true
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = smol_for(&server.uri()).with_telemetry_timeout(Duration::from_millis(40));
+        let created = provider
+            .create(&CreateSandboxRequest::command("alpine:3.20"))
+            .await
+            .expect("create");
+        assert_eq!(created.data.sandbox_id, "smol_stall_01");
+
+        // 1. Initial status records `peak_memory_mb = Some(256)`.
+        let st1 = provider.status("smol_stall_01").await.expect("status 1");
+        assert_eq!(st1.data.peak_memory_mb, Some(256));
+
+        // 2. Stall both `/metrics` and `/usage` for 5s; `status` and `destroy` must complete well
+        //    within 1s, send `DELETE /v1/machines/smol_stall_01`, and retain prior `Some(256)`.
+        *stall_telemetry.lock().unwrap() = true;
+        let st_stalled =
+            tokio::time::timeout(Duration::from_secs(1), provider.status("smol_stall_01"))
+                .await
+                .expect("status must not hang on stalled /metrics")
+                .expect("status ok");
+        assert_eq!(st_stalled.data.peak_memory_mb, Some(256));
+
+        let destroyed =
+            tokio::time::timeout(Duration::from_secs(1), provider.destroy("smol_stall_01"))
+                .await
+                .expect("destroy must not hang on stalled /metrics or /usage")
+                .expect("destroy ok");
+        assert_eq!(*delete_calls.lock().unwrap(), 1);
+        assert_eq!(destroyed.receipt.resources.peak_memory_mb, Some(256));
+        assert_eq!(destroyed.receipt.cost.provider_reported_cost_usd, None);
     }
 }
