@@ -28,14 +28,16 @@ use crate::adapters::common::{
     PS_READ_FILE_SCRIPT, PS_WRITE_FILE_SCRIPT, WINDOWS_MAX_INLINE_PAYLOAD_BYTES,
     WINDOWS_WORKSPACE_ROOT,
 };
-use crate::config::{DaytonaWindowsProviderConfig, PricingCatalog};
+use crate::config::{
+    DaytonaWindowsProviderConfig, PricingCatalog, DEFAULT_PRICING_CATALOG_VERSION,
+};
 use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError};
 use crate::traits::{CredentialSource, ProviderCredentials, RequestAuthContext, SandboxProvider};
 use crate::types::{
     BillingModel, CapabilityDescriptor, CreateSandboxRequest, EgressCapability, EgressPolicy,
     ExecOutput, ExecRequest, FileReadResponse, FileWriteRequest, IsolationTier, OsEnvironment,
-    OutcomeEnvelope, Receipt, ReceiptOutcome, ReceiptTimings, ResourceSpec, SandboxHandle,
-    SandboxOperation, SandboxState, SandboxStatus, WorkloadMode,
+    OutcomeEnvelope, Receipt, ReceiptCost, ReceiptOutcome, ReceiptResources, ReceiptTimings,
+    ResourceSpec, SandboxHandle, SandboxOperation, SandboxState, SandboxStatus, WorkloadMode,
 };
 
 /// Canonical provider identifier for Daytona Sandboxes (Windows).
@@ -97,6 +99,7 @@ struct DaytonaWindowsSession {
     accumulated_active_ms: u64,
     active_since: Option<Instant>,
     last_billed_at: Option<Instant>,
+    last_disk_billed_at: Option<Instant>,
     paused_at: Option<Instant>,
 }
 
@@ -104,11 +107,35 @@ fn duration_ms_between(earlier: Instant, later: Instant) -> u64 {
     u64::try_from(later.saturating_duration_since(earlier).as_millis()).unwrap_or(u64::MAX)
 }
 
+fn resolve_metered_daytona_resources(
+    observed: Option<&ResourceSpec>,
+    partial: &PartialDaytonaResources,
+    tier: Option<&ResourceSpec>,
+) -> ResourceSpec {
+    if let Some(obs) = observed {
+        return obs.clone();
+    }
+    let baseline = default_daytona_windows_resources();
+    ResourceSpec {
+        vcpu: partial
+            .vcpu
+            .or_else(|| tier.map(|t| t.vcpu))
+            .unwrap_or(baseline.vcpu),
+        memory_mb: partial
+            .memory_mb
+            .or_else(|| tier.map(|t| t.memory_mb))
+            .unwrap_or(baseline.memory_mb),
+        disk_mb: partial.disk_mb.or_else(|| tier.and_then(|t| t.disk_mb)),
+    }
+}
+
 impl DaytonaWindowsSession {
     fn metered_resources(&self) -> ResourceSpec {
-        self.observed_resources
-            .clone()
-            .unwrap_or_else(default_daytona_windows_resources)
+        resolve_metered_daytona_resources(
+            self.observed_resources.as_ref(),
+            &self.partial_resources,
+            self.known_tier.as_ref(),
+        )
     }
 
     fn merge_observation(
@@ -314,20 +341,28 @@ impl DaytonaWindowsProvider {
         op_started: Instant,
         op_ms: u64,
         had_session: bool,
-    ) -> u64 {
+    ) -> (u64, u64) {
         let now = Instant::now();
         let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
         let Some(session) = guard.get_mut(sandbox_id) else {
-            return op_ms;
+            return (op_ms, op_ms);
         };
         if !had_session {
             if session.active_since.is_none() {
                 session.active_since = Some(op_started.min(now));
             }
             session.last_billed_at = Some(now);
-            return op_ms;
+            session.last_disk_billed_at = Some(now);
+            return (op_ms, op_ms);
         }
-        if session.active_since.is_some() {
+        let disk_delta = session
+            .last_disk_billed_at
+            .map(|t| duration_ms_between(t, now))
+            .unwrap_or(op_ms);
+        if session.last_disk_billed_at.is_none_or(|t| now > t) {
+            session.last_disk_billed_at = Some(now);
+        }
+        let compute_delta = if session.active_since.is_some() {
             let delta = session
                 .last_billed_at
                 .map(|t| duration_ms_between(t, now))
@@ -343,7 +378,8 @@ impl DaytonaWindowsProvider {
             session.active_since = Some(op_started.min(now));
             session.last_billed_at = Some(now);
             op_ms
-        }
+        };
+        (compute_delta, disk_delta)
     }
 
     fn pause_session_on_drain(
@@ -353,7 +389,7 @@ impl DaytonaWindowsProvider {
         known_tier: Option<ResourceSpec>,
         partial_resources: PartialDaytonaResources,
         observed: Option<ResourceSpec>,
-    ) -> (Option<u64>, u64) {
+    ) -> (Option<u64>, u64, u64) {
         let now = Instant::now();
         let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = guard.get_mut(sandbox_id) {
@@ -369,6 +405,13 @@ impl DaytonaWindowsProvider {
             } else if observed.is_some() {
                 existing.observed_resources = observed;
             }
+            let disk_billed = existing
+                .last_disk_billed_at
+                .map(|t| duration_ms_between(t, now))
+                .unwrap_or(drain_ms);
+            if existing.last_disk_billed_at.is_none_or(|t| now > t) {
+                existing.last_disk_billed_at = Some(now);
+            }
             if let Some(since) = existing.active_since.take() {
                 existing.accumulated_active_ms = existing
                     .accumulated_active_ms
@@ -380,13 +423,13 @@ impl DaytonaWindowsProvider {
                     .take()
                     .map(|t| duration_ms_between(t, now))
                     .unwrap_or(drain_ms);
-                (Some(existing.accumulated_active_ms), billed)
+                (Some(existing.accumulated_active_ms), billed, disk_billed)
             } else {
                 existing.last_billed_at = None;
                 if existing.paused_at.is_none() {
                     existing.paused_at = Some(now);
                 }
-                (Some(existing.accumulated_active_ms.max(1)), 0)
+                (Some(existing.accumulated_active_ms.max(1)), 0, disk_billed)
             }
         } else {
             guard.insert(
@@ -401,10 +444,11 @@ impl DaytonaWindowsProvider {
                     accumulated_active_ms: drain_ms.max(1),
                     active_since: None,
                     last_billed_at: None,
+                    last_disk_billed_at: Some(now),
                     paused_at: Some(now),
                 },
             );
-            (Some(drain_ms.max(1)), drain_ms)
+            (Some(drain_ms.max(1)), drain_ms, drain_ms)
         }
     }
 
@@ -415,7 +459,7 @@ impl DaytonaWindowsProvider {
         known_tier: Option<ResourceSpec>,
         partial_resources: PartialDaytonaResources,
         observed: Option<ResourceSpec>,
-    ) -> (Option<u64>, u64) {
+    ) -> (Option<u64>, u64, u64) {
         let now = Instant::now();
         let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = guard.get_mut(sandbox_id) {
@@ -431,6 +475,13 @@ impl DaytonaWindowsProvider {
             } else if observed.is_some() {
                 existing.observed_resources = observed;
             }
+            let disk_billed = existing
+                .last_disk_billed_at
+                .map(|t| duration_ms_between(t, now))
+                .unwrap_or(drain_ms);
+            if existing.last_disk_billed_at.is_none_or(|t| now > t) {
+                existing.last_disk_billed_at = Some(now);
+            }
             if let Some(since) = existing.active_since {
                 let active = existing
                     .accumulated_active_ms
@@ -443,12 +494,12 @@ impl DaytonaWindowsProvider {
                 if existing.last_billed_at.is_none_or(|t| now > t) {
                     existing.last_billed_at = Some(now);
                 }
-                (Some(active), billed)
+                (Some(active), billed, disk_billed)
             } else {
                 existing.paused_at = None;
                 existing.active_since = Some(now);
                 existing.last_billed_at = Some(now);
-                (Some(existing.accumulated_active_ms.max(1)), 0)
+                (Some(existing.accumulated_active_ms.max(1)), 0, disk_billed)
             }
         } else {
             guard.insert(
@@ -463,14 +514,20 @@ impl DaytonaWindowsProvider {
                     accumulated_active_ms: 0,
                     active_since: Some(now),
                     last_billed_at: Some(now),
+                    last_disk_billed_at: Some(now),
                     paused_at: None,
                 },
             );
-            (Some(drain_ms.max(1)), drain_ms)
+            (Some(drain_ms.max(1)), drain_ms, drain_ms)
         }
     }
 
-    fn finish_session_teardown_ms(&self, sandbox_id: &str, teardown_ms: u64) -> u64 {
+    fn finish_session_teardown_ms(
+        &self,
+        sandbox_id: &str,
+        teardown_ms: u64,
+        already_deleted_upstream: bool,
+    ) -> (u64, u64) {
         let now = Instant::now();
         let removed = self
             .sessions
@@ -478,12 +535,24 @@ impl DaytonaWindowsProvider {
             .unwrap_or_else(|e| e.into_inner())
             .remove(sandbox_id);
         match removed {
-            Some(s) if s.active_since.is_some() => s
-                .last_billed_at
-                .map(|t| duration_ms_between(t, now))
-                .unwrap_or(teardown_ms),
-            Some(_) => 0,
-            None => teardown_ms,
+            Some(s) => {
+                let compute_ms = if s.active_since.is_some() {
+                    s.last_billed_at
+                        .map(|t| duration_ms_between(t, now))
+                        .unwrap_or(teardown_ms)
+                } else {
+                    0
+                };
+                let disk_ms = if already_deleted_upstream && s.active_since.is_none() {
+                    0
+                } else {
+                    s.last_disk_billed_at
+                        .map(|t| duration_ms_between(t, now))
+                        .unwrap_or(teardown_ms)
+                };
+                (compute_ms, disk_ms)
+            }
+            None => (teardown_ms, teardown_ms),
         }
     }
 
@@ -720,6 +789,7 @@ impl DaytonaWindowsProvider {
             accumulated_active_ms: 0,
             active_since: should_meter.then_some(now),
             last_billed_at: should_meter.then_some(now),
+            last_disk_billed_at: Some(now),
             paused_at: is_inactive.then_some(now),
         };
 
@@ -947,17 +1017,71 @@ impl DaytonaWindowsProvider {
         timings: ReceiptTimings,
         outcome: ReceiptOutcome,
     ) -> Receipt {
-        build_provider_receipt(
-            PROVIDER_ID,
-            BillingModel::Uptime,
-            self.pricing_catalog.as_ref(),
+        self.make_receipt_with_disk(
             sandbox_id,
             mode,
             operation,
             cold_start,
             resources_spec,
             metered_ms,
+            metered_ms,
             timings,
+            outcome,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_receipt_with_disk(
+        &self,
+        sandbox_id: Option<String>,
+        mode: WorkloadMode,
+        operation: SandboxOperation,
+        cold_start: bool,
+        resources_spec: &ResourceSpec,
+        compute_ms: u64,
+        disk_ms: u64,
+        timings: ReceiptTimings,
+        outcome: ReceiptOutcome,
+    ) -> Receipt {
+        if compute_ms == disk_ms {
+            return build_provider_receipt(
+                PROVIDER_ID,
+                BillingModel::Uptime,
+                self.pricing_catalog.as_ref(),
+                sandbox_id,
+                mode,
+                operation,
+                cold_start,
+                resources_spec,
+                compute_ms,
+                timings,
+                outcome,
+            );
+        }
+        let safe_id = sandbox_id.filter(|id| is_valid_sandbox_id(id));
+        let mut resources = ReceiptResources::from_spec_and_duration_ms(resources_spec, compute_ms);
+        resources.disk_gb_seconds = resources_spec
+            .disk_mb
+            .map(|mb| ((mb as f64) / 1024.0) * ((disk_ms as f64) / 1000.0));
+        let cost = self
+            .pricing_catalog
+            .as_ref()
+            .and_then(|cat| cat.build_receipt_cost(PROVIDER_ID, &resources, None).ok())
+            .unwrap_or_else(|| ReceiptCost {
+                billing_model: BillingModel::Uptime,
+                pricing_catalog_version: DEFAULT_PRICING_CATALOG_VERSION.to_string(),
+                catalog_estimated_cost_usd: 0.0,
+                provider_reported_cost_usd: None,
+            });
+        Receipt::new(
+            safe_id,
+            PROVIDER_ID,
+            mode,
+            operation,
+            cold_start,
+            timings,
+            resources,
+            cost,
             outcome,
         )
     }
@@ -1669,6 +1793,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
                     accumulated_active_ms: 0,
                     active_since: Some(ready_at),
                     last_billed_at: Some(ready_at),
+                    last_disk_billed_at: Some(ready_at),
                     paused_at: None,
                 },
             );
@@ -1904,7 +2029,8 @@ impl SandboxProvider for DaytonaWindowsProvider {
             }
         };
         let exec_ms = elapsed_ms(started).max(1);
-        let metered_ms = self.record_active_operation_ms(sandbox_id, started, exec_ms, had_session);
+        let (compute_ms, disk_ms) =
+            self.record_active_operation_ms(sandbox_id, started, exec_ms, had_session);
 
         let output = ExecOutput {
             exit_code: parsed.exit_code,
@@ -1915,13 +2041,14 @@ impl SandboxProvider for DaytonaWindowsProvider {
             exec_ms: Some(exec_ms),
             ..ReceiptTimings::default()
         };
-        let receipt = self.make_receipt(
+        let receipt = self.make_receipt_with_disk(
             Some(sandbox_id.to_string()),
             WorkloadMode::Command,
             SandboxOperation::Exec,
             false,
             &metered_spec,
-            metered_ms,
+            compute_ms,
+            disk_ms,
             timings,
             ReceiptOutcome::success(),
         );
@@ -2013,19 +2140,20 @@ impl SandboxProvider for DaytonaWindowsProvider {
                 &metered_spec,
             )
             .await?;
-        let metered_ms =
+        let (compute_ms, disk_ms) =
             self.record_active_operation_ms(sandbox_id, started, file_io_ms, had_session);
         let timings = ReceiptTimings {
             file_io_ms: Some(file_io_ms),
             ..ReceiptTimings::default()
         };
-        let receipt = self.make_receipt(
+        let receipt = self.make_receipt_with_disk(
             Some(sandbox_id.to_string()),
             WorkloadMode::Command,
             SandboxOperation::WriteFile,
             false,
             &metered_spec,
-            metered_ms,
+            compute_ms,
+            disk_ms,
             timings,
             ReceiptOutcome::success(),
         );
@@ -2154,19 +2282,20 @@ impl SandboxProvider for DaytonaWindowsProvider {
                 &metered_spec,
             )
         })?;
-        let metered_ms =
+        let (compute_ms, disk_ms) =
             self.record_active_operation_ms(sandbox_id, started, file_io_ms, had_session);
         let timings = ReceiptTimings {
             file_io_ms: Some(file_io_ms),
             ..ReceiptTimings::default()
         };
-        let receipt = self.make_receipt(
+        let receipt = self.make_receipt_with_disk(
             Some(sandbox_id.to_string()),
             WorkloadMode::Command,
             SandboxOperation::ReadFile,
             false,
             &metered_spec,
-            metered_ms,
+            compute_ms,
+            disk_ms,
             timings,
             ReceiptOutcome::success(),
         );
@@ -2287,12 +2416,13 @@ impl SandboxProvider for DaytonaWindowsProvider {
         let is_inactive = matches!(state, SandboxState::Stopped | SandboxState::Failed);
         let should_start_meter = has_explicit_state && !is_inactive;
 
-        let (resolved_mode, observed, active_ms, metered_ms) = {
+        let (resolved_mode, observed, metered_spec, active_ms, compute_ms, disk_ms) = {
             let now = Instant::now();
             let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = guard.get_mut(sandbox_id) {
                 existing.merge_observation(parsed_partial, parsed.snapshot.as_deref());
                 let resolved_obs = existing.observed_resources.clone();
+                let resolved_metered = existing.metered_resources();
                 if existing.toolbox_base_url.is_none() {
                     existing.toolbox_base_url = recovered_toolbox;
                 }
@@ -2300,6 +2430,13 @@ impl SandboxProvider for DaytonaWindowsProvider {
                     existing.mode = observed_mode;
                 }
                 let current_mode = existing.mode;
+                let disk_billed = existing
+                    .last_disk_billed_at
+                    .map(|t| duration_ms_between(t, now))
+                    .unwrap_or(0);
+                if existing.last_disk_billed_at.is_none_or(|t| now > t) {
+                    existing.last_disk_billed_at = Some(now);
+                }
                 let (active, billed) = match (existing.active_since, is_inactive) {
                     (Some(since), false) => {
                         let active = existing
@@ -2338,9 +2475,21 @@ impl SandboxProvider for DaytonaWindowsProvider {
                     }
                     (None, _) => (existing.accumulated_active_ms.max(1), 0),
                 };
-                (current_mode, resolved_obs, active, billed)
+                (
+                    current_mode,
+                    resolved_obs,
+                    resolved_metered,
+                    active,
+                    billed,
+                    disk_billed,
+                )
             } else {
                 let initial_obs = parsed_partial.resolve_with_tier(parsed_tier.as_ref());
+                let initial_metered = resolve_metered_daytona_resources(
+                    initial_obs.as_ref(),
+                    &parsed_partial,
+                    parsed_tier.as_ref(),
+                );
                 guard.insert(
                     sandbox_id.to_string(),
                     DaytonaWindowsSession {
@@ -2353,10 +2502,11 @@ impl SandboxProvider for DaytonaWindowsProvider {
                         accumulated_active_ms: u64::from(is_inactive),
                         active_since: should_start_meter.then_some(now),
                         last_billed_at: should_start_meter.then_some(now),
+                        last_disk_billed_at: Some(now),
                         paused_at: is_inactive.then_some(now),
                     },
                 );
-                (observed_mode, initial_obs, 1, 0)
+                (observed_mode, initial_obs, initial_metered, 1, 0, 0)
             }
         };
 
@@ -2384,9 +2534,6 @@ impl SandboxProvider for DaytonaWindowsProvider {
             Some(code) => ReceiptOutcome::failure(code, DiagnosticStep::Status),
             None => ReceiptOutcome::success(),
         };
-        let metered_spec = observed
-            .clone()
-            .unwrap_or_else(default_daytona_windows_resources);
         let status_out = SandboxStatus {
             sandbox_id: parsed.id,
             provider_id: PROVIDER_ID.to_string(),
@@ -2402,13 +2549,14 @@ impl SandboxProvider for DaytonaWindowsProvider {
             active_duration_ms: Some(active_ms),
             ..ReceiptTimings::default()
         };
-        let receipt = self.make_receipt(
+        let receipt = self.make_receipt_with_disk(
             Some(sandbox_id.to_string()),
             effective_mode,
             SandboxOperation::Status,
             false,
             &metered_spec,
-            metered_ms,
+            compute_ms,
+            disk_ms,
             timings,
             outcome,
         );
@@ -2621,30 +2769,29 @@ impl SandboxProvider for DaytonaWindowsProvider {
             }
         }
 
-        let metered_spec = observed
-            .clone()
-            .unwrap_or_else(default_daytona_windows_resources);
+        let metered_spec =
+            resolve_metered_daytona_resources(observed.as_ref(), &partial_acc, known_tier.as_ref());
         let drain_ms = elapsed_ms(started).max(1);
-        let (state, active_duration_ms, metered_ms) = match confirmed_inactive {
+        let (state, active_duration_ms, compute_ms, disk_ms) = match confirmed_inactive {
             Some(inactive_state) => {
-                let (active_ms, billed_ms) = self.pause_session_on_drain(
+                let (active_ms, billed_ms, disk_billed) = self.pause_session_on_drain(
                     sandbox_id,
                     drain_ms,
                     known_tier,
                     partial_acc,
                     observed.clone(),
                 );
-                (inactive_state, active_ms, billed_ms)
+                (inactive_state, active_ms, billed_ms, disk_billed)
             }
             None => {
-                let (active_ms, billed_ms) = self.record_draining_session_ms(
+                let (active_ms, billed_ms, disk_billed) = self.record_draining_session_ms(
                     sandbox_id,
                     drain_ms,
                     known_tier,
                     partial_acc,
                     observed.clone(),
                 );
-                (SandboxState::Draining, active_ms, billed_ms)
+                (SandboxState::Draining, active_ms, billed_ms, disk_billed)
             }
         };
         let failure_code = (state == SandboxState::Failed)
@@ -2668,13 +2815,14 @@ impl SandboxProvider for DaytonaWindowsProvider {
             drain_ms: Some(drain_ms),
             ..ReceiptTimings::default()
         };
-        let receipt = self.make_receipt(
+        let receipt = self.make_receipt_with_disk(
             Some(sandbox_id.to_string()),
             WorkloadMode::Worker,
             SandboxOperation::Drain,
             false,
             &metered_spec,
-            metered_ms,
+            compute_ms,
+            disk_ms,
             timings,
             outcome,
         );
@@ -2715,10 +2863,11 @@ impl SandboxProvider for DaytonaWindowsProvider {
             .map(|s| s.partial_resources)
             .unwrap_or_default();
         let mut cold_pre_delete_inactive = false;
+        let mut cold_pre_delete_observed_at: Option<Instant> = None;
 
         // On cold destroy (no cached session or unknown mode), best-effort probe GET /sandbox/{id}
         // before sending DELETE so immediate 404 teardown polls still preserve Worker/OutOfBand
-        // mode, allocated snapshot/VM resources, and stopped zero-delta billing.
+        // mode, allocated snapshot/VM resources, and stopped compute vs retained-disk billing.
         if session.as_ref().is_none_or(|s| s.mode.is_none()) {
             if let Ok(pre_resp) = self
                 .http
@@ -2730,6 +2879,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
             {
                 if pre_resp.status().is_success() {
                     if let Ok(info) = pre_resp.json::<DaytonaGetResponse>().await {
+                        cold_pre_delete_observed_at = Some(Instant::now());
                         if resolved_mode.is_none() {
                             if let Some(m) = extract_daytona_workload_mode(info.labels.as_ref()) {
                                 resolved_mode = Some(m);
@@ -2750,9 +2900,11 @@ impl SandboxProvider for DaytonaWindowsProvider {
                         {
                             known_tier = Some(t);
                         }
-                        if let Some(obs) = partial_acc.resolve_with_tier(known_tier.as_ref()) {
-                            resources_spec = obs;
-                        }
+                        resources_spec = resolve_metered_daytona_resources(
+                            partial_acc.resolve_with_tier(known_tier.as_ref()).as_ref(),
+                            &partial_acc,
+                            known_tier.as_ref(),
+                        );
                         let has_explicit_state = info
                             .state
                             .as_deref()
@@ -2793,18 +2945,20 @@ impl SandboxProvider for DaytonaWindowsProvider {
         if response.status() == reqwest::StatusCode::NOT_FOUND && session.is_some() {
             let _ = response.bytes().await;
             let teardown_ms = elapsed_ms(started).max(1);
-            let metered_ms = self.finish_session_teardown_ms(sandbox_id, teardown_ms);
+            let (compute_ms, disk_ms) =
+                self.finish_session_teardown_ms(sandbox_id, teardown_ms, true);
             let timings = ReceiptTimings {
                 teardown_ms: Some(teardown_ms),
                 ..ReceiptTimings::default()
             };
-            let receipt = self.make_receipt(
+            let receipt = self.make_receipt_with_disk(
                 Some(sandbox_id.to_string()),
                 mode,
                 SandboxOperation::Destroy,
                 false,
                 &resources_spec,
-                metered_ms,
+                compute_ms,
+                disk_ms,
                 timings,
                 ReceiptOutcome::success(),
             );
@@ -2908,9 +3062,11 @@ impl SandboxProvider for DaytonaWindowsProvider {
             {
                 known_tier = Some(t);
             }
-            if let Some(obs) = partial_acc.resolve_with_tier(known_tier.as_ref()) {
-                resources_spec = obs;
-            }
+            resources_spec = resolve_metered_daytona_resources(
+                partial_acc.resolve_with_tier(known_tier.as_ref()).as_ref(),
+                &partial_acc,
+                known_tier.as_ref(),
+            );
 
             if matches!(
                 info.state
@@ -2944,23 +3100,28 @@ impl SandboxProvider for DaytonaWindowsProvider {
         }
 
         let teardown_ms = elapsed_ms(started).max(1);
-        let metered_ms = if session.is_none() && cold_pre_delete_inactive {
-            0
+        let (compute_ms, disk_ms) = if session.is_none() && cold_pre_delete_inactive {
+            let cold_disk_ms = cold_pre_delete_observed_at
+                .map(|t| duration_ms_between(t, Instant::now()))
+                .unwrap_or(teardown_ms)
+                .max(teardown_ms);
+            (0, cold_disk_ms)
         } else {
-            self.finish_session_teardown_ms(sandbox_id, teardown_ms)
+            self.finish_session_teardown_ms(sandbox_id, teardown_ms, false)
         };
 
         let timings = ReceiptTimings {
             teardown_ms: Some(teardown_ms),
             ..ReceiptTimings::default()
         };
-        let receipt = self.make_receipt(
+        let receipt = self.make_receipt_with_disk(
             Some(sandbox_id.to_string()),
             mode,
             SandboxOperation::Destroy,
             false,
             &resources_spec,
-            metered_ms,
+            compute_ms,
+            disk_ms,
             timings,
             ReceiptOutcome::success(),
         );
@@ -4074,7 +4235,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        for idx in 1..=2 {
+        for idx in 1..=3 {
             Mock::given(method("POST"))
                 .and(path(format!("/api/sandbox/dtn_win_freeze_{idx}/stop")))
                 .and(bearer_token(TEST_DAYTONA_WIN_KEY))
@@ -4117,7 +4278,9 @@ mod tests {
             ],
         );
 
-        // 1. spawn_worker -> drain -> sleep(60ms) -> status -> sleep(60ms) -> status -> destroy
+        // 1. spawn_worker -> drain -> sleep(60ms) -> status -> sleep(60ms) -> status -> sleep(30ms) -> destroy
+        let disk_rate = 0.000_000_03_f64;
+        let small_disk_gb = 30.0_f64; // 30_720 MiB
         let spawned1 = router
             .spawn_worker(&worker_req, None)
             .await
@@ -4125,6 +4288,7 @@ mod tests {
         let sbx1 = spawned1.data.sandbox_id;
         tokio::time::sleep(Duration::from_millis(20)).await;
 
+        let before_drain_done = Instant::now();
         let drained1 = router.drain(&sbx1).await.expect("drain worker 1");
         assert_eq!(drained1.data.state, SandboxState::Stopped);
 
@@ -4132,7 +4296,9 @@ mod tests {
         let st1 = router.status(&sbx1).await.expect("post-drain status 1");
         tokio::time::sleep(Duration::from_millis(60)).await;
         let st2 = router.status(&sbx1).await.expect("post-drain status 2");
+        tokio::time::sleep(Duration::from_millis(30)).await;
         let destroyed1 = router.destroy(&sbx1).await.expect("post-drain destroy");
+        let max_stopped_window_secs = before_drain_done.elapsed().as_secs_f64();
 
         assert_eq!(st1.data.state, SandboxState::Stopped);
         assert_eq!(st2.data.state, SandboxState::Stopped);
@@ -4153,11 +4319,37 @@ mod tests {
                 rcpt.resources.memory_gb_seconds, 0.0,
                 "{label} memory_gb_seconds"
             );
-            assert_eq!(
-                rcpt.cost.catalog_estimated_cost_usd, 0.0,
-                "{label} catalog_estimated_cost_usd"
+            let disk_gb_secs = rcpt
+                .resources
+                .disk_gb_seconds
+                .expect("windows-small retained disk_gb_seconds");
+            assert!(disk_gb_secs > 0.0, "{label} must accrue retained disk");
+            assert!(
+                rcpt.cost.catalog_estimated_cost_usd > 0.0,
+                "{label} must bill retained disk cost"
+            );
+            assert!(
+                (rcpt.cost.catalog_estimated_cost_usd - disk_gb_secs * disk_rate).abs() < 1e-12,
+                "{label} cost ({}) must match disk-only charge ({})",
+                rcpt.cost.catalog_estimated_cost_usd,
+                disk_gb_secs * disk_rate
             );
         }
+
+        // Verify zero duplicate disk billing across `status` and `destroy`:
+        // `destroy` must bill only the post-`st2` tail, never re-billing the prior 120ms covered by `st1` + `st2`.
+        let st1_disk = st1.receipt.resources.disk_gb_seconds.unwrap();
+        let st2_disk = st2.receipt.resources.disk_gb_seconds.unwrap();
+        let destroy_disk = destroyed1.receipt.resources.disk_gb_seconds.unwrap();
+        assert!(
+            destroy_disk < st1_disk + st2_disk,
+            "destroy disk ({destroy_disk}) must not duplicate prior status intervals ({st1_disk} + {st2_disk})"
+        );
+        let total_stopped_disk = st1_disk + st2_disk + destroy_disk;
+        assert!(
+            total_stopped_disk <= (max_stopped_window_secs + 0.01) * small_disk_gb,
+            "summed stopped disk_gb_seconds ({total_stopped_disk}) must fit within single wall-clock window"
+        );
 
         let persisted1 = ledger
             .list_receipts(&ReceiptFilter::new().with_sandbox_id(&sbx1))
@@ -4166,11 +4358,13 @@ mod tests {
         for rcpt in &persisted1[2..] {
             assert_eq!(rcpt.resources.vcpu_seconds, 0.0);
             assert_eq!(rcpt.resources.memory_gb_seconds, 0.0);
-            assert_eq!(rcpt.cost.catalog_estimated_cost_usd, 0.0);
+            let d = rcpt.resources.disk_gb_seconds.unwrap();
+            assert!(d > 0.0);
+            assert!((rcpt.cost.catalog_estimated_cost_usd - d * disk_rate).abs() < 1e-12);
         }
 
-        // 2. Resume transition (Stopped -> Running on status) restarts clock at resume instant
-        //    without billing or accumulating the stopped gap.
+        // 2. Resume transition (Stopped -> Running on status) restarts compute clock at resume instant
+        //    without billing CPU/RAM across the stopped gap while still accruing stopped disk residency.
         let spawned2 = router
             .spawn_worker(&worker_req, None)
             .await
@@ -4186,7 +4380,13 @@ mod tests {
             .active_duration_ms
             .expect("paused active_ms");
         assert_eq!(stopped_poll.receipt.resources.vcpu_seconds, 0.0);
-        assert_eq!(stopped_poll.receipt.cost.catalog_estimated_cost_usd, 0.0);
+        assert_eq!(stopped_poll.receipt.resources.memory_gb_seconds, 0.0);
+        let stopped_disk = stopped_poll.receipt.resources.disk_gb_seconds.unwrap();
+        assert!(stopped_disk > 0.0);
+        assert!(
+            (stopped_poll.receipt.cost.catalog_estimated_cost_usd - stopped_disk * disk_rate).abs()
+                < 1e-12
+        );
 
         tokio::time::sleep(Duration::from_millis(80)).await;
         states
@@ -4199,7 +4399,14 @@ mod tests {
         assert_eq!(resume_poll.data.active_duration_ms, Some(paused_active));
         assert_eq!(resume_poll.receipt.resources.vcpu_seconds, 0.0);
         assert_eq!(resume_poll.receipt.resources.memory_gb_seconds, 0.0);
-        assert_eq!(resume_poll.receipt.cost.catalog_estimated_cost_usd, 0.0);
+        let resume_boundary_disk = resume_poll.receipt.resources.disk_gb_seconds.unwrap();
+        assert!(resume_boundary_disk > 0.0);
+        assert!(
+            (resume_poll.receipt.cost.catalog_estimated_cost_usd
+                - resume_boundary_disk * disk_rate)
+                .abs()
+                < 1e-12
+        );
 
         tokio::time::sleep(Duration::from_millis(45)).await;
         let post_resume_poll = router
@@ -4223,6 +4430,38 @@ mod tests {
         assert!(post_resume_poll.receipt.cost.catalog_estimated_cost_usd > 0.0);
 
         router.destroy(&sbx2).await.expect("destroy worker 2");
+
+        // 3. Direct `drain -> retain stopped interval -> destroy` (with no intermediate status poll)
+        //    accrues retained disk GB-seconds and cost on destroy while keeping stopped CPU/RAM zero.
+        let spawned3 = router
+            .spawn_worker(&worker_req, None)
+            .await
+            .expect("spawn worker 3");
+        let sbx3 = spawned3.data.sandbox_id;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        router.drain(&sbx3).await.expect("drain worker 3");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let destroyed3 = router
+            .destroy(&sbx3)
+            .await
+            .expect("destroy retained stopped worker 3");
+        assert_eq!(destroyed3.receipt.resources.vcpu_seconds, 0.0);
+        assert_eq!(destroyed3.receipt.resources.memory_gb_seconds, 0.0);
+        let retained_disk_gb_s = destroyed3
+            .receipt
+            .resources
+            .disk_gb_seconds
+            .expect("retained disk_gb_seconds on destroy");
+        assert!(
+            retained_disk_gb_s >= 0.06 * small_disk_gb,
+            "destroy must record retained stopped disk residency ({retained_disk_gb_s} GB-s)"
+        );
+        assert!(destroyed3.receipt.cost.catalog_estimated_cost_usd > 0.0);
+        assert!(
+            (destroyed3.receipt.cost.catalog_estimated_cost_usd - retained_disk_gb_s * disk_rate)
+                .abs()
+                < 1e-12
+        );
     }
 
     #[tokio::test]
@@ -4626,17 +4865,31 @@ mod tests {
         assert!(frozen_active > stopping_active);
         assert!(poll_stopped_1.receipt.resources.vcpu_seconds > 0.0);
 
-        // 4. Subsequent stopped poll + destroy bill 0.0 delta.
+        // 4. Subsequent stopped poll + destroy bill 0.0 compute delta while accruing retained disk.
+        let disk_rate = 0.000_000_03_f64;
         tokio::time::sleep(Duration::from_millis(45)).await;
         let poll_stopped_2 = router.status(&sbx_id).await.expect("second stopped status");
         assert_eq!(poll_stopped_2.data.state, SandboxState::Stopped);
         assert_eq!(poll_stopped_2.data.active_duration_ms, Some(frozen_active));
         assert_eq!(poll_stopped_2.receipt.resources.vcpu_seconds, 0.0);
-        assert_eq!(poll_stopped_2.receipt.cost.catalog_estimated_cost_usd, 0.0);
+        assert_eq!(poll_stopped_2.receipt.resources.memory_gb_seconds, 0.0);
+        let poll_stopped_2_disk = poll_stopped_2.receipt.resources.disk_gb_seconds.unwrap();
+        assert!(poll_stopped_2_disk > 0.0);
+        assert!(
+            (poll_stopped_2.receipt.cost.catalog_estimated_cost_usd
+                - poll_stopped_2_disk * disk_rate)
+                .abs()
+                < 1e-12
+        );
 
         let destroyed = router.destroy(&sbx_id).await.expect("destroy stopped");
         assert_eq!(destroyed.receipt.resources.vcpu_seconds, 0.0);
-        assert_eq!(destroyed.receipt.cost.catalog_estimated_cost_usd, 0.0);
+        assert_eq!(destroyed.receipt.resources.memory_gb_seconds, 0.0);
+        let destroyed_disk = destroyed.receipt.resources.disk_gb_seconds.unwrap();
+        assert!(
+            (destroyed.receipt.cost.catalog_estimated_cost_usd - destroyed_disk * disk_rate).abs()
+                < 1e-12
+        );
     }
 
     #[tokio::test]
@@ -6021,8 +6274,8 @@ mod tests {
         assert_eq!(del1.receipt.resources.vcpu, 4.0);
         assert_eq!(del1.receipt.resources.memory_mb, 16_384);
 
-        // 2. Drained/stopped `windows-large` Worker destroyed from a cold provider bills 0.0 delta
-        //    while still preserving Worker/OutOfBand + 4 vCPU / 16 GiB.
+        // 2. Drained/stopped `windows-large` Worker destroyed from a cold provider bills 0.0 compute
+        //    delta while preserving Worker/OutOfBand + 4 vCPU / 16 GiB and billing teardown disk residency.
         let w2 = creator
             .spawn_worker(&worker_req)
             .await
@@ -6044,7 +6297,12 @@ mod tests {
         assert_eq!(del2.receipt.resources.vcpu, 4.0);
         assert_eq!(del2.receipt.resources.memory_mb, 16_384);
         assert_eq!(del2.receipt.resources.vcpu_seconds, 0.0);
-        assert_eq!(del2.receipt.cost.catalog_estimated_cost_usd, 0.0);
+        assert_eq!(del2.receipt.resources.memory_gb_seconds, 0.0);
+        let del2_disk = del2.receipt.resources.disk_gb_seconds.unwrap();
+        assert!(del2_disk > 0.0);
+        assert!(
+            (del2.receipt.cost.catalog_estimated_cost_usd - del2_disk * 0.000_000_03).abs() < 1e-12
+        );
 
         // 3. Cold destroy on a non-existent sandbox still returns upstream 404 error.
         let cold_missing = daytona_windows_for(&server.uri());
