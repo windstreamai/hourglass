@@ -15,7 +15,7 @@ use crate::types::{
     BillingModel, CapabilityDescriptor, CreateSandboxRequest, ExecOutput, ExecRequest,
     FileReadResponse, FileWriteRequest, OutcomeEnvelope, Receipt, ReceiptCost, ReceiptOutcome,
     ReceiptResources, ReceiptTimings, ResourceSpec, RoutingStrategySpec, SandboxHandle,
-    SandboxOperation, SandboxStatus, WorkloadMode,
+    SandboxOperation, SandboxState, SandboxStatus, WorkloadMode,
 };
 
 const ROUTER_GATE_PROVIDER_ID: &str = "router";
@@ -827,12 +827,12 @@ impl SandboxRouter {
 
         match provider.status(sandbox_id).await {
             Ok(mut envelope) => {
-                let mode = envelope.data.mode;
-                envelope.receipt = self.prepare_success_receipt(
+                envelope.receipt = self.prepare_status_receipt(
                     envelope.receipt,
+                    &envelope.data,
                     Some(sandbox_id),
                     provider.provider_id(),
-                    mode,
+                    DiagnosticStep::Status,
                 );
                 self.sink.emit(&envelope.receipt).await?;
                 Ok(envelope)
@@ -874,12 +874,12 @@ impl SandboxRouter {
 
         match provider.drain(sandbox_id).await {
             Ok(mut envelope) => {
-                let mode = envelope.data.mode;
-                envelope.receipt = self.prepare_success_receipt(
+                envelope.receipt = self.prepare_status_receipt(
                     envelope.receipt,
+                    &envelope.data,
                     Some(sandbox_id),
                     provider.provider_id(),
-                    mode,
+                    DiagnosticStep::Drain,
                 );
                 self.sink.emit(&envelope.receipt).await?;
                 Ok(envelope)
@@ -1099,6 +1099,31 @@ impl SandboxRouter {
         }
 
         receipt
+    }
+
+    fn prepare_status_receipt(
+        &self,
+        receipt: Receipt,
+        status: &SandboxStatus,
+        sandbox_id_fallback: Option<&str>,
+        canonical_provider_id: &str,
+        default_step: DiagnosticStep,
+    ) -> Receipt {
+        let prior_step = receipt.outcome.diagnostic_step;
+        let prior_code = receipt.outcome.failure_code;
+        let mut prepared = self.prepare_success_receipt(
+            receipt,
+            sandbox_id_fallback,
+            canonical_provider_id,
+            status.mode,
+        );
+        if status.state == SandboxState::Failed {
+            if let Some(code) = status.failure_code.or(prior_code) {
+                prepared.outcome =
+                    ReceiptOutcome::failure(code, prior_step.unwrap_or(default_step));
+            }
+        }
+        prepared
     }
 
     fn prepare_failure_receipt(

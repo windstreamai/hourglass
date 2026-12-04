@@ -66,6 +66,12 @@ struct SmolSession {
     peak_memory_mb: Option<u64>,
 }
 
+#[derive(Debug, Default, Clone)]
+struct SmolObservedTelemetry {
+    observed_resources: Option<ResourceSpec>,
+    peak_memory_mb: Option<u64>,
+}
+
 /// Smol Machines [`SandboxProvider`] implementation (`Linux`, `MicroVm`, `ActiveCpu`).
 pub struct SmolMachinesProvider {
     capabilities: CapabilityDescriptor,
@@ -79,6 +85,7 @@ pub struct SmolMachinesProvider {
     teardown_poll_interval: Duration,
     telemetry_timeout: Duration,
     sessions: RwLock<HashMap<String, SmolSession>>,
+    observed_telemetry: RwLock<HashMap<String, SmolObservedTelemetry>>,
 }
 
 impl std::fmt::Debug for SmolMachinesProvider {
@@ -140,6 +147,7 @@ impl SmolMachinesProvider {
             teardown_poll_interval: DEFAULT_TEARDOWN_POLL_INTERVAL,
             telemetry_timeout: DEFAULT_TELEMETRY_FETCH_TIMEOUT,
             sessions: RwLock::new(HashMap::new()),
+            observed_telemetry: RwLock::new(HashMap::new()),
         }
     }
 
@@ -183,6 +191,52 @@ impl SmolMachinesProvider {
             .unwrap_or_else(|e| e.into_inner())
             .get(sandbox_id)
             .cloned()
+    }
+
+    fn observed_telemetry(&self, sandbox_id: &str) -> Option<SmolObservedTelemetry> {
+        self.observed_telemetry
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(sandbox_id)
+            .cloned()
+    }
+
+    fn record_observed_resources(&self, sandbox_id: &str, observed: &ResourceSpec) {
+        {
+            let mut tel_guard = self
+                .observed_telemetry
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            tel_guard
+                .entry(sandbox_id.to_string())
+                .or_default()
+                .observed_resources = Some(observed.clone());
+        }
+        let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get_mut(sandbox_id) {
+            entry.resources = observed.clone();
+        }
+    }
+
+    fn current_peak_memory_mb(&self, sandbox_id: &str) -> Option<u64> {
+        let session_peak = self
+            .sessions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(sandbox_id)
+            .and_then(|s| s.peak_memory_mb);
+        let observed_peak = self
+            .observed_telemetry
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(sandbox_id)
+            .and_then(|t| t.peak_memory_mb);
+        match (session_peak, observed_peak) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 
     fn resolve_creds(
@@ -351,24 +405,43 @@ impl SmolMachinesProvider {
         sampled: Option<u64>,
         prior: Option<u64>,
     ) -> Option<u64> {
-        let merged = match (prior, sampled) {
+        let merge_opt = |lhs: Option<u64>, rhs: Option<u64>| match (lhs, rhs) {
             (Some(prev), Some(curr)) => Some(prev.max(curr)),
             (Some(prev), None) => Some(prev),
             (None, Some(curr)) => Some(curr),
             (None, None) => None,
         };
+        let mut high_water = merge_opt(prior, sampled);
+        {
+            let mut tel_guard = self
+                .observed_telemetry
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let prev_obs = tel_guard.get(sandbox_id).and_then(|t| t.peak_memory_mb);
+            high_water = merge_opt(prev_obs, high_water);
+            if let Some(hw) = high_water {
+                tel_guard
+                    .entry(sandbox_id.to_string())
+                    .or_default()
+                    .peak_memory_mb = Some(hw);
+            }
+        }
         let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = guard.get_mut(sandbox_id) {
-            entry.peak_memory_mb = match (entry.peak_memory_mb, merged) {
-                (Some(prev), Some(curr)) => Some(prev.max(curr)),
-                (Some(prev), None) => Some(prev),
-                (None, Some(curr)) => Some(curr),
-                (None, None) => None,
-            };
-            entry.peak_memory_mb
-        } else {
-            merged
+            high_water = merge_opt(entry.peak_memory_mb, high_water);
+            entry.peak_memory_mb = high_water;
         }
+        if let Some(hw) = high_water {
+            let mut tel_guard = self
+                .observed_telemetry
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            tel_guard
+                .entry(sandbox_id.to_string())
+                .or_default()
+                .peak_memory_mb = Some(hw);
+        }
+        high_water
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -384,10 +457,22 @@ impl SmolMachinesProvider {
         outcome: ReceiptOutcome,
     ) -> Receipt {
         let peak_memory_mb = sandbox_id.as_deref().and_then(|id| {
-            self.sessions
+            let s_peak = self
+                .sessions
                 .try_read()
                 .ok()
-                .and_then(|g| g.get(id).and_then(|s| s.peak_memory_mb))
+                .and_then(|g| g.get(id).and_then(|s| s.peak_memory_mb));
+            let t_peak = self
+                .observed_telemetry
+                .try_read()
+                .ok()
+                .and_then(|g| g.get(id).and_then(|t| t.peak_memory_mb));
+            match (s_peak, t_peak) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            }
         });
         self.make_receipt_with_peak_memory(
             sandbox_id,
@@ -995,7 +1080,25 @@ impl SandboxProvider for SmolMachinesProvider {
         }
 
         let total_boot_ms = elapsed_ms(started).max(1);
+        let observed_at_boot = extract_observed_smol_resources(&current_info, None);
         let allocated_resources = extract_smol_resources(&current_info, &req.resources);
+        {
+            let mut tel_guard = self
+                .observed_telemetry
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(obs) = observed_at_boot {
+                tel_guard.insert(
+                    machine_id.clone(),
+                    SmolObservedTelemetry {
+                        observed_resources: Some(obs),
+                        peak_memory_mb: None,
+                    },
+                );
+            } else {
+                tel_guard.remove(&machine_id);
+            }
+        }
         self.sessions
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -1465,14 +1568,17 @@ impl SandboxProvider for SmolMachinesProvider {
         sandbox_id: &str,
     ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError> {
         let session = self.session(sandbox_id);
+        let prior_obs = self.observed_telemetry(sandbox_id);
         let mode = session
             .as_ref()
             .map(|s| s.mode)
             .unwrap_or(WorkloadMode::Command);
-        let resources_spec = session
-            .as_ref()
-            .map(|s| s.resources.clone())
-            .unwrap_or_default();
+        let prior_known_resources = session.as_ref().map(|s| s.resources.clone()).or_else(|| {
+            prior_obs
+                .as_ref()
+                .and_then(|t| t.observed_resources.clone())
+        });
+        let resources_spec = prior_known_resources.clone().unwrap_or_default();
 
         require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Status).map_err(
             |err| {
@@ -1546,15 +1652,12 @@ impl SandboxProvider for SmolMachinesProvider {
 
         let rpc_ms = elapsed_ms(started).max(1);
         let known_resources =
-            extract_observed_smol_resources(&info, session.as_ref().map(|s| &s.resources));
+            extract_observed_smol_resources(&info, prior_known_resources.as_ref());
         let resolved_resources = known_resources
             .clone()
             .unwrap_or_else(|| resources_spec.clone());
         if let Some(ref obs) = known_resources {
-            let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = guard.get_mut(sandbox_id) {
-                entry.resources = obs.clone();
-            }
+            self.record_observed_resources(sandbox_id, obs);
         }
         let active_ms = session
             .as_ref()
@@ -1575,7 +1678,10 @@ impl SandboxProvider for SmolMachinesProvider {
         let peak_memory_mb = self.record_session_peak_memory_mb(
             sandbox_id,
             sampled_peak,
-            session.as_ref().and_then(|s| s.peak_memory_mb),
+            session
+                .as_ref()
+                .and_then(|s| s.peak_memory_mb)
+                .or_else(|| prior_obs.and_then(|t| t.peak_memory_mb)),
         );
 
         let safe_id = if is_valid_sandbox_id(&info.id) {
@@ -1598,6 +1704,10 @@ impl SandboxProvider for SmolMachinesProvider {
             active_duration_ms: Some(active_ms),
             ..ReceiptTimings::default()
         };
+        let outcome = match failure_code {
+            Some(code) => ReceiptOutcome::failure(code, DiagnosticStep::Status),
+            None => ReceiptOutcome::success(),
+        };
         let receipt = self.make_receipt_with_peak_memory(
             Some(sandbox_id.to_string()),
             mode,
@@ -1607,7 +1717,7 @@ impl SandboxProvider for SmolMachinesProvider {
             rpc_ms,
             peak_memory_mb,
             timings,
-            ReceiptOutcome::success(),
+            outcome,
         );
         Ok(OutcomeEnvelope::new(status_out, receipt))
     }
@@ -1617,10 +1727,13 @@ impl SandboxProvider for SmolMachinesProvider {
         sandbox_id: &str,
     ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError> {
         let session = self.session(sandbox_id);
-        let resources_spec = session
-            .as_ref()
-            .map(|s| s.resources.clone())
-            .unwrap_or_default();
+        let prior_obs = self.observed_telemetry(sandbox_id);
+        let mut known_resources = session.as_ref().map(|s| s.resources.clone()).or_else(|| {
+            prior_obs
+                .as_ref()
+                .and_then(|t| t.observed_resources.clone())
+        });
+        let resources_spec = known_resources.clone().unwrap_or_default();
         if session
             .as_ref()
             .is_some_and(|s| s.mode != WorkloadMode::Worker)
@@ -1695,9 +1808,11 @@ impl SandboxProvider for SmolMachinesProvider {
         }
 
         let body = response.bytes().await.unwrap_or_default();
-        let mut known_resources = session.as_ref().map(|s| s.resources.clone());
         let state = if let Ok(info) = serde_json::from_slice::<SmolMachineInfo>(&body) {
             known_resources = extract_observed_smol_resources(&info, known_resources.as_ref());
+            if let Some(ref obs) = known_resources {
+                self.record_observed_resources(sandbox_id, obs);
+            }
             match info.state.trim().to_ascii_lowercase().as_str() {
                 "stopping" | "pausing" | "paused" => SandboxState::Draining,
                 _ => SandboxState::Stopped,
@@ -1706,7 +1821,7 @@ impl SandboxProvider for SmolMachinesProvider {
             SandboxState::Stopped
         };
         let resolved_resources = known_resources.clone().unwrap_or(resources_spec);
-        let peak_memory_mb = session.as_ref().and_then(|s| s.peak_memory_mb);
+        let peak_memory_mb = self.current_peak_memory_mb(sandbox_id);
 
         let drain_ms = elapsed_ms(started).max(1);
         let status_out = SandboxStatus {
@@ -1740,6 +1855,7 @@ impl SandboxProvider for SmolMachinesProvider {
 
     async fn destroy(&self, sandbox_id: &str) -> Result<OutcomeEnvelope<()>, HourglassError> {
         let session = self.session(sandbox_id);
+        let prior_obs = self.observed_telemetry(sandbox_id);
         let mode = session
             .as_ref()
             .map(|s| s.mode)
@@ -1747,6 +1863,11 @@ impl SandboxProvider for SmolMachinesProvider {
         let resources_spec = session
             .as_ref()
             .map(|s| s.resources.clone())
+            .or_else(|| {
+                prior_obs
+                    .as_ref()
+                    .and_then(|t| t.observed_resources.clone())
+            })
             .unwrap_or_default();
 
         require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Teardown).map_err(
@@ -1780,7 +1901,10 @@ impl SandboxProvider for SmolMachinesProvider {
         let peak_memory_mb = self.record_session_peak_memory_mb(
             sandbox_id,
             sampled_peak,
-            session.as_ref().and_then(|s| s.peak_memory_mb),
+            session
+                .as_ref()
+                .and_then(|s| s.peak_memory_mb)
+                .or_else(|| prior_obs.and_then(|t| t.peak_memory_mb)),
         );
 
         // 2. Initiate deletion (`DELETE /v1/machines/{id}`).
@@ -1929,6 +2053,10 @@ impl SandboxProvider for SmolMachinesProvider {
         }
 
         self.sessions
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(sandbox_id);
+        self.observed_telemetry
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(sandbox_id);
@@ -3124,5 +3252,133 @@ mod tests {
         assert_eq!(*delete_calls.lock().unwrap(), 1);
         assert_eq!(destroyed.receipt.resources.peak_memory_mb, Some(256));
         assert_eq!(destroyed.receipt.cost.provider_reported_cost_usd, None);
+    }
+
+    #[tokio::test]
+    async fn smolmachines_cold_attached_session_retains_peak_memory_across_lower_samples_failure_and_destroy(
+    ) {
+        let server = MockServer::start().await;
+        let state_json: Arc<Mutex<serde_json::Value>> = Arc::new(Mutex::new(json!({
+            "id": "smol_cold_attach_01",
+            "state": "running",
+            "ready": true
+        })));
+        let metrics_mode: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(Some(310)));
+
+        struct DynamicStatusResp(Arc<Mutex<serde_json::Value>>);
+        impl Respond for DynamicStatusResp {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                ResponseTemplate::new(200).set_body_json(self.0.lock().unwrap().clone())
+            }
+        }
+
+        struct DynamicMetricsResp(Arc<Mutex<Option<u64>>>);
+        impl Respond for DynamicMetricsResp {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                match *self.0.lock().unwrap() {
+                    Some(mb) => ResponseTemplate::new(200).set_body_json(json!({ "rssMb": mb })),
+                    None => ResponseTemplate::new(503),
+                }
+            }
+        }
+
+        Mock::given(method("GET"))
+            .and(path("/v1/machines/smol_cold_attach_01"))
+            .respond_with(DynamicStatusResp(Arc::clone(&state_json)))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/machines/smol_cold_attach_01/metrics"))
+            .respond_with(DynamicMetricsResp(Arc::clone(&metrics_mode)))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/machines/smol_cold_attach_01/usage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "cost": { "totalMicros": 400 }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/v1/machines/smol_cold_attach_01"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/machines/smol_cold_attach_01/deletion"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "executionGone": true
+            })))
+            .mount(&server)
+            .await;
+
+        // Cold provider never called `create()`; `active_session_count()` remains 0 and
+        // unobserved upstream `resources` remains `None` (never fabricated).
+        let cold_provider =
+            smol_for(&server.uri()).with_telemetry_timeout(Duration::from_millis(50));
+        assert_eq!(cold_provider.active_session_count(), 0);
+
+        // 1. Initial cold status observes 310 MiB peak without fabricating `resources`.
+        let st1 = cold_provider
+            .status("smol_cold_attach_01")
+            .await
+            .expect("cold status 1");
+        assert_eq!(st1.data.state, SandboxState::Running);
+        assert_eq!(st1.data.resources, None);
+        assert_eq!(st1.data.peak_memory_mb, Some(310));
+        assert_eq!(st1.receipt.resources.peak_memory_mb, Some(310));
+        assert!(st1.receipt.outcome.ok);
+        assert_eq!(cold_provider.active_session_count(), 0);
+
+        // 2. Subsequent lower sample (150 MiB) retains monotonic high-water mark of 310 MiB.
+        *metrics_mode.lock().unwrap() = Some(150);
+        let st2 = cold_provider
+            .status("smol_cold_attach_01")
+            .await
+            .expect("cold status 2");
+        assert_eq!(st2.data.peak_memory_mb, Some(310));
+        assert_eq!(st2.receipt.resources.peak_memory_mb, Some(310));
+
+        // 3. Unavailable `/metrics` (HTTP 503) still retains 310 MiB.
+        *metrics_mode.lock().unwrap() = None;
+        let st3 = cold_provider
+            .status("smol_cold_attach_01")
+            .await
+            .expect("cold status 3");
+        assert_eq!(st3.data.peak_memory_mb, Some(310));
+        assert_eq!(st3.receipt.resources.peak_memory_mb, Some(310));
+
+        // 4. Transition to `error` (`SandboxState::Failed`) retains 310 MiB and emits a failure receipt.
+        *state_json.lock().unwrap() = json!({
+            "id": "smol_cold_attach_01",
+            "state": "error",
+            "ready": false,
+            "error": "oom killed"
+        });
+        let st_failed = cold_provider
+            .status("smol_cold_attach_01")
+            .await
+            .expect("cold failed status");
+        assert_eq!(st_failed.data.state, SandboxState::Failed);
+        assert_eq!(st_failed.data.failure_code, Some(FailureCode::OomKilled));
+        assert_eq!(st_failed.data.peak_memory_mb, Some(310));
+        assert_eq!(st_failed.receipt.resources.peak_memory_mb, Some(310));
+        assert!(!st_failed.receipt.outcome.ok);
+        assert_eq!(
+            st_failed.receipt.outcome.failure_code,
+            Some(FailureCode::OomKilled)
+        );
+
+        // 5. `destroy` preserves 310 MiB on the Destroy receipt even when `/metrics` is unavailable,
+        //    and removes the machine from `observed_telemetry` once deletion is confirmed.
+        let destroyed = cold_provider
+            .destroy("smol_cold_attach_01")
+            .await
+            .expect("cold destroy");
+        assert_eq!(destroyed.receipt.resources.peak_memory_mb, Some(310));
+        assert!(destroyed.receipt.outcome.ok);
+        assert!(cold_provider
+            .observed_telemetry("smol_cold_attach_01")
+            .is_none());
     }
 }
