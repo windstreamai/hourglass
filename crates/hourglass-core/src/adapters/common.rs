@@ -595,6 +595,13 @@ try {\n\
             $launchFile = $cmdExe\n\
             $launchArgs = '/d /v:off /s /c \"' + $cmdInner + '\"'\n\
         }\n\
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)\n\
+        try {\n\
+            [Console]::InputEncoding = $utf8NoBom\n\
+        } catch {\n\
+            $ieField = [Console].GetField('_inputEncoding', [System.Reflection.BindingFlags]'NonPublic,Static')\n\
+            if ($null -ne $ieField) { $ieField.SetValue($null, $utf8NoBom) }\n\
+        }\n\
         $psi = New-Object System.Diagnostics.ProcessStartInfo\n\
         $psi.UseShellExecute = $false\n\
         $psi.CreateNoWindow = $true\n\
@@ -604,6 +611,9 @@ try {\n\
         $psi.RedirectStandardInput = $true\n\
         $psi.RedirectStandardOutput = $true\n\
         $psi.RedirectStandardError = $true\n\
+        if ($null -ne $psi.GetType().GetProperty('StandardInputEncoding')) {\n\
+            $psi.StandardInputEncoding = $utf8NoBom\n\
+        }\n\
         $proc = [System.Diagnostics.Process]::Start($psi)\n\
         if ($null -eq $proc) {\n\
             [Console]::Error.WriteLine(\"hourglass: failed to start process: $resolvedExe\")\n\
@@ -633,7 +643,7 @@ try {\n\
             }\n\
         }\n\
         try {\n\
-            $proc.StandardInput.Close()\n\
+            $proc.StandardInput.BaseStream.Close()\n\
         } catch [System.IO.IOException] {\n\
         }\n\
         $proc.WaitForExit()\n\
@@ -1850,6 +1860,8 @@ mod tests {
         assert!(bootstrap_decoded.contains("HG_EXEC_BATCH_UNSAFE"));
         assert!(bootstrap_decoded.contains("/d /v:off /s /c"));
         assert!(bootstrap_decoded.contains("^(?i)HG_(EXEC|IO)_"));
+        assert!(bootstrap_decoded.contains("New-Object System.Text.UTF8Encoding($false)"));
+        assert!(bootstrap_decoded.contains("$proc.StandardInput.BaseStream.Close()"));
 
         // Verify PS_WRITE_FILE_SCRIPT guards empty `$b64` without PowerShell `@()` pipeline
         // unrolling to `$null`, and strongly types `[string[]]$parts` across all handle I/O scripts.
@@ -1937,6 +1949,58 @@ mod tests {
         );
         assert!(boot_parts[0].eq_ignore_ascii_case(r"C:\workspace"));
         assert_eq!(&boot_parts[1..], &["ok-val", "0", "live-stdin"]);
+
+        // Verify empty stdin (`WindowsStdinSource::None`) and arbitrary binary stdin (`[0x00, 0xff, 0xfe, b'Z']`)
+        // never receive a leading UTF-8 BOM (`0xEF 0xBB 0xBF`) from `[Console]::InputEncoding`.
+        let mut empty_in_env = BTreeMap::new();
+        populate_windows_exec_env(
+            &mut empty_in_env,
+            &BTreeMap::new(),
+            &[
+                "powershell.exe".to_string(),
+                "-NoProfile".to_string(),
+                "-NonInteractive".to_string(),
+                "-Command".to_string(),
+                "$ms = New-Object System.IO.MemoryStream; [Console]::OpenStandardInput().CopyTo($ms); [Console]::Write($ms.Length)".to_string(),
+            ],
+            None,
+            WindowsStdinSource::None,
+        );
+        let empty_in_pairs: Vec<(&str, &str)> = empty_in_env
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let empty_in_out = run_ps(PS_EXEC_BOOTSTRAP_SCRIPT, &empty_in_pairs);
+        assert!(empty_in_out.status.success());
+        assert_eq!(String::from_utf8_lossy(&empty_in_out.stdout), "0");
+
+        let raw_bin_stdin = [0x00u8, 0xff, 0xfe, b'Z'];
+        let mut bin_in_env = BTreeMap::new();
+        populate_windows_exec_env(
+            &mut bin_in_env,
+            &BTreeMap::new(),
+            &[
+                "powershell.exe".to_string(),
+                "-NoProfile".to_string(),
+                "-NonInteractive".to_string(),
+                "-Command".to_string(),
+                "$ms = New-Object System.IO.MemoryStream; [Console]::OpenStandardInput().CopyTo($ms); [Console]::Write([Convert]::ToBase64String($ms.ToArray()))".to_string(),
+            ],
+            None,
+            WindowsStdinSource::Inline(&raw_bin_stdin),
+        );
+        let bin_in_pairs: Vec<(&str, &str)> = bin_in_env
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let bin_in_out = run_ps(PS_EXEC_BOOTSTRAP_SCRIPT, &bin_in_pairs);
+        assert!(bin_in_out.status.success());
+        assert_eq!(
+            BASE64_STANDARD
+                .decode(bin_in_out.stdout.as_slice())
+                .unwrap(),
+            raw_bin_stdin
+        );
 
         let sub = format!("hg_live_ps_{}", std::process::id());
         let guest_empty = format!(r"C:\workspace\{sub}\empty.txt");
