@@ -201,7 +201,10 @@ impl Drop for DrainInFlightGuard<'_> {
         if let Ok(mut guard) = self.sessions.write() {
             if let Some(entry) = guard.get_mut(self.sandbox_id) {
                 entry.in_flight_drains = entry.in_flight_drains.saturating_sub(1);
-                if entry.draining != FlyDrainState::Confirmed {
+                if !matches!(
+                    entry.draining,
+                    FlyDrainState::Confirmed | FlyDrainState::CompletedStop
+                ) {
                     entry.draining = FlyDrainState::Ambiguous;
                     entry.pre_drain_state = FlyDrainState::Ambiguous;
                 }
@@ -1556,6 +1559,21 @@ impl SandboxProvider for FlyProvider {
         let current_run_start = extract_latest_start_identity(&machine.events);
         let current_latest_exit = extract_latest_exit_identity(&machine.events);
         let visible_post_restart_exit = has_post_restart_exit_sequence(&machine.events);
+        let exit_after_baseline =
+            |pre_exit: &Option<FlyEventIdentity>, exit_baseline: usize| -> bool {
+                match (pre_exit, &current_latest_exit) {
+                    (None, Some(_)) => true,
+                    (None, None) => current_exit_count > exit_baseline,
+                    (Some(base_e), Some(cur_e))
+                        if base_e.is_identifiable() && cur_e.is_identifiable() =>
+                    {
+                        cur_e.is_strictly_newer_or_distinct(base_e)
+                    }
+                    _ => current_exit_count > exit_baseline,
+                }
+            };
+        let mut exit_occurred_after_drain =
+            exit_after_baseline(&session.pre_drain_exit, session.drain_exit_baseline);
         let effective_draining = if let Ok(mut guard) = self.sessions.write() {
             if let Some(entry) = guard.get_mut(sandbox_id) {
                 entry.observed_exit_count = current_exit_count;
@@ -1565,6 +1583,9 @@ impl SandboxProvider for FlyProvider {
                 if let Some(ref cur_e) = current_latest_exit {
                     entry.observed_latest_exit = Some(cur_e.clone());
                 }
+                let post_drain_exit =
+                    exit_after_baseline(&entry.pre_drain_exit, entry.drain_exit_baseline);
+                exit_occurred_after_drain = post_drain_exit;
                 if entry.in_flight_drains == 0 {
                     let subsequent_run_started =
                         match (&entry.drained_run_start, &current_run_start) {
@@ -1577,16 +1598,7 @@ impl SandboxProvider for FlyProvider {
                         } || (entry.pre_drain_exit.is_none() && visible_post_restart_exit)
                             || current_exit_count > entry.drain_exit_baseline.saturating_add(1);
 
-                    let drained_run_already_exited = subsequent_run_started
-                        || match (&entry.pre_drain_exit, &current_latest_exit) {
-                            (None, Some(_)) => true,
-                            (Some(base_e), Some(cur_e))
-                                if base_e.is_identifiable() && cur_e.is_identifiable() =>
-                            {
-                                cur_e.is_strictly_newer_or_distinct(base_e)
-                            }
-                            _ => current_exit_count > entry.drain_exit_baseline,
-                        };
+                    let drained_run_already_exited = subsequent_run_started || post_drain_exit;
 
                     match (entry.draining, base_state) {
                         (FlyDrainState::None, _) => {}
@@ -1611,9 +1623,16 @@ impl SandboxProvider for FlyProvider {
                         (
                             FlyDrainState::Confirmed | FlyDrainState::Ambiguous,
                             SandboxState::Stopped | SandboxState::Failed,
-                        ) => {
+                        ) if post_drain_exit || current_latest_exit.is_none() => {
                             entry.draining = FlyDrainState::CompletedStop;
                             entry.pre_drain_state = FlyDrainState::CompletedStop;
+                        }
+                        (
+                            FlyDrainState::Confirmed | FlyDrainState::Ambiguous,
+                            SandboxState::Stopped | SandboxState::Failed,
+                        ) => {
+                            entry.draining = FlyDrainState::None;
+                            entry.pre_drain_state = FlyDrainState::None;
                         }
                         _ => {}
                     }
@@ -1651,7 +1670,8 @@ impl SandboxProvider for FlyProvider {
                         FlyDrainState::Confirmed
                             | FlyDrainState::CompletedStop
                             | FlyDrainState::Ambiguous
-                    ) && (code == 143 || code == 137)
+                    ) && exit_occurred_after_drain
+                        && (code == 143 || code == 137)
                     {
                         (SandboxState::Stopped, None)
                     } else if code == 137 {
@@ -1732,7 +1752,11 @@ impl SandboxProvider for FlyProvider {
         )?;
 
         let prev_draining = session.draining;
-        if prev_draining != FlyDrainState::Confirmed {
+        let already_drained = matches!(
+            prev_draining,
+            FlyDrainState::Confirmed | FlyDrainState::CompletedStop
+        );
+        if !already_drained {
             let inspect_url = format!(
                 "{}/apps/{}/machines/{}",
                 target.api_base_url, session.app_name, session.machine_id
@@ -1778,19 +1802,21 @@ impl SandboxProvider for FlyProvider {
                 )
             })?;
             if let Some(entry) = guard.get_mut(sandbox_id) {
+                let entry_already_drained = matches!(
+                    entry.draining,
+                    FlyDrainState::Confirmed | FlyDrainState::CompletedStop
+                );
                 if entry.in_flight_drains == 0 {
                     entry.pre_drain_state = entry.draining;
-                    if entry.draining != FlyDrainState::Confirmed {
+                    if !entry_already_drained {
                         entry.drain_exit_baseline = entry.observed_exit_count;
                         entry.drained_run_start = entry.observed_run_start.clone();
                         entry.pre_drain_exit = entry.observed_latest_exit.clone();
                     }
                 }
                 entry.in_flight_drains = entry.in_flight_drains.saturating_add(1);
-                entry.draining = if entry.draining == FlyDrainState::Confirmed
-                    || prev_draining == FlyDrainState::Confirmed
-                {
-                    FlyDrainState::Confirmed
+                entry.draining = if entry_already_drained || already_drained {
+                    entry.draining
                 } else {
                     FlyDrainState::Ambiguous
                 };
@@ -1829,8 +1855,10 @@ impl SandboxProvider for FlyProvider {
                 if let Ok(mut guard) = self.sessions.write() {
                     if let Some(entry) = guard.get_mut(sandbox_id) {
                         entry.in_flight_drains = entry.in_flight_drains.saturating_sub(1);
-                        entry.draining = FlyDrainState::Confirmed;
-                        entry.pre_drain_state = FlyDrainState::Confirmed;
+                        if entry.draining != FlyDrainState::CompletedStop {
+                            entry.draining = FlyDrainState::Confirmed;
+                            entry.pre_drain_state = FlyDrainState::Confirmed;
+                        }
                     }
                     drain_guard.completed = true;
                 }
@@ -1839,7 +1867,10 @@ impl SandboxProvider for FlyProvider {
                 if let Ok(mut guard) = self.sessions.write() {
                     if let Some(entry) = guard.get_mut(sandbox_id) {
                         entry.in_flight_drains = entry.in_flight_drains.saturating_sub(1);
-                        if entry.draining != FlyDrainState::Confirmed {
+                        if !matches!(
+                            entry.draining,
+                            FlyDrainState::Confirmed | FlyDrainState::CompletedStop
+                        ) {
                             if err.upstream_status.is_some()
                                 || err.code == FailureCode::NetworkBlocked
                             {
@@ -2670,7 +2701,7 @@ mod tests {
                         return ResponseTemplate::new(404);
                     };
                     let accept_stop = stop_delay.map(|(_, accept)| accept).unwrap_or(true);
-                    if accept_stop {
+                    if accept_stop && machine.state != "stopped" && machine.state != "destroyed" {
                         machine.state = "stopping".to_string();
                         machine.last_stop_signal = body_json
                             .as_ref()
@@ -4243,5 +4274,149 @@ mod tests {
         assert_eq!(room_started.data.exit_code, None);
         assert_eq!(room_started.data.failure_code, None);
         assert!(room_started.receipt.outcome.ok);
+
+        //    5f. Pre-existing abnormal exits (`143` and non-OOM `137`) already present before
+        //        `drain()` must NOT be retroactively reclassified as clean `Stopped` when a later
+        //        `POST .../stop` succeeds with unchanged exit identity; whereas an idempotent
+        //        second `drain()` after a genuine post-drain `143` stop remains `Stopped`.
+        let pre_fail_143 = provider
+            .spawn_worker(&make_worker_req())
+            .await
+            .expect("spawn pre-drain 143 worker");
+        let pf143_id = pre_fail_143.data.sandbox_id;
+        let pf143_mid = pre_fail_143
+            .data
+            .provider_instance_id
+            .expect("pf143 machine id");
+        fly_api.set_machine_state_and_raw_events(
+            "hg-drain-recovery",
+            &pf143_mid,
+            "stopped",
+            vec![
+                json!({
+                    "id": "ev_pre_143",
+                    "type": "exit",
+                    "status": "stopped",
+                    "timestamp": 5_000,
+                    "request": { "exit_event": { "exit_code": 143, "oom_killed": false } }
+                }),
+                json!({
+                    "id": "ev_pre_start",
+                    "type": "start",
+                    "status": "started",
+                    "timestamp": 4_000
+                }),
+            ],
+        );
+        let before_drain_143 = provider.status(&pf143_id).await.expect("pre-drain 143");
+        assert_eq!(before_drain_143.data.state, SandboxState::Failed);
+        assert_eq!(
+            before_drain_143.data.failure_code,
+            Some(FailureCode::WorkerEntrypointFailed)
+        );
+        assert!(!before_drain_143.receipt.outcome.ok);
+
+        provider
+            .drain(&pf143_id)
+            .await
+            .expect("cleanup drain on already-stopped 143 worker");
+        for poll in 1..=2 {
+            let after_drain_143 = provider
+                .status(&pf143_id)
+                .await
+                .expect("post-drain status on pre-failed 143 worker");
+            assert_eq!(
+                after_drain_143.data.state,
+                SandboxState::Failed,
+                "poll #{poll} must preserve pre-drain 143 failure"
+            );
+            assert_eq!(after_drain_143.data.exit_code, Some(143));
+            assert_eq!(
+                after_drain_143.data.failure_code,
+                Some(FailureCode::WorkerEntrypointFailed)
+            );
+            assert!(!after_drain_143.receipt.outcome.ok);
+        }
+
+        // Direct `drain()` (without prior `status()`) on an already-stopped non-OOM 137 worker:
+        let pre_fail_137 = provider
+            .spawn_worker(&make_worker_req())
+            .await
+            .expect("spawn pre-drain 137 worker");
+        let pf137_id = pre_fail_137.data.sandbox_id;
+        let pf137_mid = pre_fail_137
+            .data
+            .provider_instance_id
+            .expect("pf137 machine id");
+        fly_api.set_machine_state_and_raw_events(
+            "hg-drain-recovery",
+            &pf137_mid,
+            "stopped",
+            vec![
+                json!({
+                    "id": "ev_pre_137",
+                    "type": "exit",
+                    "status": "stopped",
+                    "timestamp": 6_000,
+                    "request": { "exit_event": { "exit_code": 137, "oom_killed": false } }
+                }),
+                json!({
+                    "id": "ev_pre_137_start",
+                    "type": "start",
+                    "status": "started",
+                    "timestamp": 5_500
+                }),
+            ],
+        );
+        provider
+            .drain(&pf137_id)
+            .await
+            .expect("direct drain on already-stopped 137 worker");
+        for poll in 1..=2 {
+            let after_drain_137 = provider
+                .status(&pf137_id)
+                .await
+                .expect("post-drain status on pre-failed 137 worker");
+            assert_eq!(
+                after_drain_137.data.state,
+                SandboxState::Failed,
+                "poll #{poll} must preserve pre-drain 137 failure"
+            );
+            assert_eq!(after_drain_137.data.exit_code, Some(137));
+            assert_eq!(
+                after_drain_137.data.failure_code,
+                Some(FailureCode::OomKilled)
+            );
+            assert!(!after_drain_137.receipt.outcome.ok);
+        }
+
+        // Genuine drain -> post-drain 143 exit -> status -> idempotent second drain -> status:
+        let idemp_worker = provider
+            .spawn_worker(&make_worker_req())
+            .await
+            .expect("spawn idempotent drain worker");
+        let idemp_id = idemp_worker.data.sandbox_id;
+        let idemp_mid = idemp_worker
+            .data
+            .provider_instance_id
+            .expect("idemp machine id");
+        provider.drain(&idemp_id).await.expect("first drain");
+        fly_api.set_machine_exit(
+            "hg-drain-recovery",
+            &idemp_mid,
+            "stopped",
+            Some(143),
+            Some(false),
+        );
+        let idemp_st_1 = provider.status(&idemp_id).await.expect("status 1");
+        assert_eq!(idemp_st_1.data.state, SandboxState::Stopped);
+        assert!(idemp_st_1.receipt.outcome.ok);
+        provider
+            .drain(&idemp_id)
+            .await
+            .expect("idempotent second drain");
+        let idemp_st_2 = provider.status(&idemp_id).await.expect("status 2");
+        assert_eq!(idemp_st_2.data.state, SandboxState::Stopped);
+        assert!(idemp_st_2.receipt.outcome.ok);
     }
 }
