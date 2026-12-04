@@ -56,6 +56,7 @@ pub struct TensorlakeProvider {
     default_exec_timeout: Duration,
     process_poll_interval: Duration,
     sessions: RwLock<HashMap<String, TensorlakeSession>>,
+    seeded_fallbacks: RwLock<HashMap<String, ResourceSpec>>,
 }
 
 impl std::fmt::Debug for TensorlakeProvider {
@@ -131,6 +132,7 @@ impl TensorlakeProvider {
             default_exec_timeout: DEFAULT_EXEC_TIMEOUT,
             process_poll_interval: DEFAULT_PROCESS_POLL_INTERVAL,
             sessions: RwLock::new(HashMap::new()),
+            seeded_fallbacks: RwLock::new(HashMap::new()),
         }
     }
 
@@ -236,6 +238,22 @@ impl TensorlakeProvider {
             .cloned()
     }
 
+    fn known_or_seeded_resources(&self, sandbox_id: &str) -> (ResourceSpec, bool) {
+        if let Some(s) = self.session(sandbox_id) {
+            return (s.resources, s.resources_known);
+        }
+        if let Some(seeded) = self
+            .seeded_fallbacks
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(sandbox_id)
+            .cloned()
+        {
+            return (seeded, true);
+        }
+        (ResourceSpec::default(), false)
+    }
+
     /// Returns the number of currently tracked sandbox sessions in memory.
     pub fn active_session_count(&self) -> usize {
         self.sessions
@@ -262,7 +280,7 @@ impl TensorlakeProvider {
             return Ok(override_url.clone());
         }
 
-        let fallback_resources = ResourceSpec::default();
+        let (fallback_resources, resources_known) = self.known_or_seeded_resources(sandbox_id);
         let url = format!("{api_base}/sandboxes/{sandbox_id}");
         let response = self
             .http
@@ -315,7 +333,7 @@ impl TensorlakeProvider {
         let recovered = TensorlakeSession {
             proxy_url,
             resources: fallback_resources,
-            resources_known: false,
+            resources_known,
             created_at: Instant::now(),
         };
 
@@ -481,6 +499,22 @@ impl SandboxProvider for TensorlakeProvider {
                 return false;
             }
         }
+        true
+    }
+
+    fn seed_known_sandbox(
+        &self,
+        sandbox_id: &str,
+        _mode: WorkloadMode,
+        resources: &ResourceSpec,
+    ) -> bool {
+        if !is_valid_sandbox_id(sandbox_id) {
+            return false;
+        }
+        self.seeded_fallbacks
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(sandbox_id.to_string(), resources.clone());
         true
     }
 
@@ -703,10 +737,7 @@ impl SandboxProvider for TensorlakeProvider {
         req: &ExecRequest,
     ) -> Result<OutcomeEnvelope<ExecOutput>, HourglassError> {
         let session = self.session(sandbox_id);
-        let resources_spec = session
-            .as_ref()
-            .map(|s| s.resources.clone())
-            .unwrap_or_default();
+        let (resources_spec, _) = self.known_or_seeded_resources(sandbox_id);
         require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Exec).map_err(|err| {
             self.attach_failure_receipt(
                 err,
@@ -1077,10 +1108,7 @@ impl SandboxProvider for TensorlakeProvider {
         req: &FileWriteRequest,
     ) -> Result<OutcomeEnvelope<()>, HourglassError> {
         let session = self.session(sandbox_id);
-        let resources_spec = session
-            .as_ref()
-            .map(|s| s.resources.clone())
-            .unwrap_or_default();
+        let (resources_spec, _) = self.known_or_seeded_resources(sandbox_id);
         let (canonical_path, _rel) =
             normalize_workspace_path(&req.path, PROVIDER_ID).map_err(|err| {
                 self.attach_failure_receipt(
@@ -1184,10 +1212,7 @@ impl SandboxProvider for TensorlakeProvider {
         path: &str,
     ) -> Result<OutcomeEnvelope<FileReadResponse>, HourglassError> {
         let session = self.session(sandbox_id);
-        let resources_spec = session
-            .as_ref()
-            .map(|s| s.resources.clone())
-            .unwrap_or_default();
+        let (resources_spec, _) = self.known_or_seeded_resources(sandbox_id);
         let (canonical_path, _rel) =
             normalize_workspace_path(path, PROVIDER_ID).map_err(|err| {
                 self.attach_failure_receipt(
@@ -1308,10 +1333,7 @@ impl SandboxProvider for TensorlakeProvider {
         sandbox_id: &str,
     ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError> {
         let session = self.session(sandbox_id);
-        let resources_spec = session
-            .as_ref()
-            .map(|s| s.resources.clone())
-            .unwrap_or_default();
+        let (resources_spec, resources_known) = self.known_or_seeded_resources(sandbox_id);
         require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Status).map_err(
             |err| {
                 self.attach_failure_receipt(
@@ -1383,10 +1405,7 @@ impl SandboxProvider for TensorlakeProvider {
             .as_ref()
             .map(|s| elapsed_ms(s.created_at))
             .unwrap_or(0);
-        let known_resources = session
-            .as_ref()
-            .filter(|s| s.resources_known)
-            .map(|s| s.resources.clone());
+        let known_resources = resources_known.then(|| resources_spec.clone());
         let status_out = SandboxStatus {
             sandbox_id: parsed.id,
             provider_id: PROVIDER_ID.to_string(),
@@ -1433,11 +1452,7 @@ impl SandboxProvider for TensorlakeProvider {
     }
 
     async fn destroy(&self, sandbox_id: &str) -> Result<OutcomeEnvelope<()>, HourglassError> {
-        let session = self.session(sandbox_id);
-        let resources_spec = session
-            .as_ref()
-            .map(|s| s.resources.clone())
-            .unwrap_or_default();
+        let (resources_spec, _) = self.known_or_seeded_resources(sandbox_id);
         require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Teardown).map_err(
             |err| {
                 self.attach_failure_receipt(
@@ -1494,6 +1509,10 @@ impl SandboxProvider for TensorlakeProvider {
         }
         let _ = response.bytes().await;
         self.sessions
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(sandbox_id);
+        self.seeded_fallbacks
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(sandbox_id);
@@ -1988,5 +2007,82 @@ mod tests {
         assert_eq!(created.receipt.resources.gpu_model.as_deref(), Some("H100"));
         assert_eq!(created.receipt.resources.gpu_count, Some(2));
         assert!(created.receipt.cost.catalog_estimated_cost_usd > 0.0);
+    }
+
+    #[tokio::test]
+    async fn tensorlake_stateless_reattach_seeds_gpu_and_preserves_zero_delta_status_metering() {
+        use crate::router::SandboxRouter;
+        use crate::types::{GpuSpec, RoutingStrategySpec};
+
+        let control_server = MockServer::start().await;
+        let proxy_server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/sandboxes/tl_reattach_gpu_01"))
+            .and(bearer_token(TEST_TL_KEY))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "tl_reattach_gpu_01",
+                "status": "running",
+                "url": proxy_server.uri()
+            })))
+            .mount(&control_server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/api/v1/processes"))
+            .and(bearer_token(TEST_TL_KEY))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "exit_code": 0,
+                "stdout": "ok\n",
+                "stderr": ""
+            })))
+            .mount(&proxy_server)
+            .await;
+
+        let provider: Arc<dyn SandboxProvider> = Arc::new(tensorlake_for(&control_server.uri()));
+        let router = SandboxRouter::builder()
+            .providers(vec![provider])
+            .default_strategy(RoutingStrategySpec::Explicit {
+                provider: "tensorlake".to_string(),
+            })
+            .build();
+
+        let seeded_spec = ResourceSpec::new(4.0, 16_384).with_gpu(GpuSpec::new("H100", 2));
+        router.register_sandbox_with_resources(
+            "tl_reattach_gpu_01",
+            "tensorlake",
+            WorkloadMode::Command,
+            seeded_spec.clone(),
+        );
+
+        let exec_env = router
+            .exec("tl_reattach_gpu_01", &ExecRequest::new(["nvidia-smi"]))
+            .await
+            .expect("stateless Tensorlake GPU exec");
+        assert_eq!(
+            exec_env.receipt.resources.gpu_model.as_deref(),
+            Some("H100")
+        );
+        assert_eq!(exec_env.receipt.resources.gpu_count, Some(2));
+        assert!(exec_env.receipt.resources.gpu_seconds.unwrap() > 0.0);
+
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        for _ in 0..2 {
+            let st_env = router
+                .status("tl_reattach_gpu_01")
+                .await
+                .expect("stateless Tensorlake GPU status");
+            assert_eq!(st_env.data.resources, Some(seeded_spec.clone()));
+            assert_eq!(st_env.receipt.resources.vcpu_seconds, 0.0);
+            assert_eq!(st_env.receipt.resources.memory_gb_seconds, 0.0);
+            assert_eq!(st_env.receipt.resources.gpu_model.as_deref(), Some("H100"));
+            assert_eq!(st_env.receipt.resources.gpu_count, Some(2));
+            assert_eq!(
+                st_env.receipt.resources.gpu_seconds,
+                Some(0.0),
+                "observational ActiveCpu status must never manufacture billable GPU-seconds from active_duration_ms"
+            );
+            assert_eq!(st_env.receipt.cost.catalog_estimated_cost_usd, 0.0);
+        }
     }
 }

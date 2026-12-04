@@ -426,17 +426,24 @@ impl SandboxProvider for ModalProvider {
         self.max_resources.clone()
     }
 
-    fn seed_known_sandbox(&self, sandbox_id: &str, mode: WorkloadMode, resources: &ResourceSpec) {
-        if is_valid_sandbox_id(sandbox_id) {
-            if let Ok(mut guard) = self.sandboxes.lock() {
-                guard
-                    .entry(sandbox_id.to_string())
-                    .or_insert_with(|| TrackedModalSandbox {
-                        mode,
-                        resources: resources.clone(),
-                    });
-            }
+    fn seed_known_sandbox(
+        &self,
+        sandbox_id: &str,
+        mode: WorkloadMode,
+        resources: &ResourceSpec,
+    ) -> bool {
+        if !is_valid_sandbox_id(sandbox_id) {
+            return false;
         }
+        if let Ok(mut guard) = self.sandboxes.lock() {
+            guard
+                .entry(sandbox_id.to_string())
+                .or_insert_with(|| TrackedModalSandbox {
+                    mode,
+                    resources: resources.clone(),
+                });
+        }
+        true
     }
 
     async fn create(

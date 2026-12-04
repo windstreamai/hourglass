@@ -958,35 +958,11 @@ fn enrich_gateway_stream_error_receipt(
         .map(|ms| ms.max(elapsed_exec_ms))
         .unwrap_or(elapsed_exec_ms);
 
-    let mut effective_spec = tracked_spec.clone();
-    if ex.resources.vcpu.is_finite()
-        && ex.resources.vcpu > 0.0
-        && ex.resources.memory_mb > 0
-        && ((ex.resources.vcpu - 1.0).abs() >= f64::EPSILON || ex.resources.memory_mb != 512)
-    {
-        effective_spec.vcpu = ex.resources.vcpu;
-        effective_spec.memory_mb = ex.resources.memory_mb;
-    }
-    if let Some(count) = ex.resources.gpu_count.filter(|&c| c > 0) {
-        effective_spec.gpu = Some(hourglass_core::GpuSpec {
-            model: ex
-                .resources
-                .gpu_model
-                .as_deref()
-                .map(str::trim)
-                .filter(|m| hourglass_core::is_safe_gpu_model_id(m))
-                .map(hourglass_core::canonicalize_gpu_model)
-                .or_else(|| effective_spec.gpu.as_ref().and_then(|g| g.model.clone())),
-            count,
-            min_vram_gb: effective_spec.gpu.as_ref().and_then(|g| g.min_vram_gb),
-        });
-    }
-
     let mut rcpt = build_gateway_exec_receipt(
         catalog,
         provider_id,
         sandbox_id,
-        &effective_spec,
+        tracked_spec,
         metered_ms,
         outcome,
     );

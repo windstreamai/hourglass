@@ -394,9 +394,28 @@ impl DaytonaProvider {
             if existing.toolbox_base_url.is_none() {
                 existing.toolbox_base_url = toolbox_base_url;
             }
-            return Ok(existing.clone());
+            let updated = existing.clone();
+            drop(guard);
+            if let Some(entry) = self
+                .seeded_fallbacks
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(sandbox_id)
+            {
+                entry.1 = updated.resources.clone();
+            }
+            return Ok(updated);
         }
         guard.insert(sandbox_id.to_string(), recovered.clone());
+        drop(guard);
+        if let Some(entry) = self
+            .seeded_fallbacks
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(sandbox_id)
+        {
+            entry.1 = recovered.resources.clone();
+        }
         Ok(recovered)
     }
 
@@ -664,13 +683,31 @@ impl SandboxProvider for DaytonaProvider {
         &self.capabilities
     }
 
-    fn seed_known_sandbox(&self, sandbox_id: &str, mode: WorkloadMode, resources: &ResourceSpec) {
-        if is_valid_sandbox_id(sandbox_id) {
-            self.seeded_fallbacks
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(sandbox_id.to_string(), (mode, resources.clone()));
+    fn seed_known_sandbox(
+        &self,
+        sandbox_id: &str,
+        mode: WorkloadMode,
+        resources: &ResourceSpec,
+    ) -> bool {
+        if !is_valid_sandbox_id(sandbox_id) {
+            return false;
         }
+        self.seeded_fallbacks
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(sandbox_id.to_string(), (mode, resources.clone()));
+        true
+    }
+
+    fn current_sandbox_resources(&self, sandbox_id: &str) -> Option<ResourceSpec> {
+        let session = self.session(sandbox_id)?;
+        session.observed_resources.or_else(|| {
+            session
+                .partial_resources
+                .gpu
+                .as_ref()
+                .map(|_| session.resources)
+        })
     }
 
     async fn create(
@@ -1438,6 +1475,14 @@ impl SandboxProvider for DaytonaProvider {
                 (obs, metered)
             }
         };
+        if let Some(entry) = self
+            .seeded_fallbacks
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(sandbox_id)
+        {
+            entry.1 = metered_resources.clone();
+        }
         let active_ms = session
             .as_ref()
             .map(|s| elapsed_ms(s.created_at).max(1))
@@ -1475,8 +1520,17 @@ impl SandboxProvider for DaytonaProvider {
         sandbox_id: &str,
     ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError> {
         let session = self.session(sandbox_id);
+        let seeded = self
+            .seeded_fallbacks
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(sandbox_id)
+            .cloned();
         let known_resources = session.as_ref().and_then(|s| s.observed_resources.clone());
-        let resources_spec = session.map(|s| s.resources).unwrap_or_default();
+        let resources_spec = session
+            .map(|s| s.resources)
+            .or_else(|| seeded.map(|(_, r)| r))
+            .unwrap_or_default();
         require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Drain).map_err(
             |err| {
                 self.attach_failure_receipt(

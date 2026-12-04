@@ -2693,5 +2693,173 @@ mod tests {
             (dtn_exec_env.receipt.cost.catalog_estimated_cost_usd - expected_dtn_cost).abs()
                 < 1e-12
         );
+
+        // --- C. Partial zero-GPU `status` (`gpu: 0` without CPU/RAM) clears GPU in status receipt,
+        //        persists `gpu: None` to `cli_sandboxes.json`, and prevents GPU charges on next `exec`;
+        //        subsequent full `1 vCPU / 512 MiB` observation updates tier without default-equality confusion! ---
+        let dtn_dyn_srv = MockServer::start().await;
+        let dyn_tbx = format!("{}/tbx", dtn_dyn_srv.uri());
+        let dyn_get_body = Arc::new(Mutex::new(serde_json::json!({
+            "id": "dtn_cli_resize",
+            "state": "started",
+            "toolboxProxyUrl": dyn_tbx,
+            "gpu": 0
+        })));
+        struct DynDtnGet(Arc<Mutex<serde_json::Value>>);
+        impl wiremock::Respond for DynDtnGet {
+            fn respond(&self, _req: &wiremock::Request) -> ResponseTemplate {
+                ResponseTemplate::new(200).set_body_json(self.0.lock().unwrap().clone())
+            }
+        }
+        Mock::given(method("POST"))
+            .and(path("/api/sandbox"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": "dtn_cli_resize",
+                "state": "started",
+                "toolboxProxyUrl": dyn_tbx,
+                "gpu": 2,
+                "gpuType": ["H100"]
+            })))
+            .mount(&dtn_dyn_srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/sandbox/dtn_cli_resize"))
+            .respond_with(DynDtnGet(Arc::clone(&dyn_get_body)))
+            .mount(&dtn_dyn_srv)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/tbx/dtn_cli_resize/process/execute"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "exitCode": 0,
+                "result": "resized-ok"
+            })))
+            .mount(&dtn_dyn_srv)
+            .await;
+
+        let build_dyn_router = || {
+            let mut cfg = HourglassConfig::default();
+            cfg.providers.daytona.enabled = true;
+            cfg.providers.daytona.api_base_url = Some(format!("{}/api", dtn_dyn_srv.uri()));
+            let env_map = BTreeMap::from([(
+                "DAYTONA_API_KEY".to_string(),
+                "daytona_test_key".to_string(),
+            )]);
+            let creds: Arc<dyn CredentialSource> =
+                Arc::new(EnvConfigCredentialSource::with_env_map(cfg.clone(), env_map).unwrap());
+            let daytona: Arc<dyn SandboxProvider> = Arc::new(DaytonaProvider::with_config(
+                creds,
+                cfg.providers.daytona,
+                Some(catalog.clone()),
+            ));
+            let sink: Arc<dyn ReceiptSink> = Arc::new(LocalLedgerSink::open(&ledger_path).unwrap());
+            SandboxRouter::builder()
+                .providers(vec![daytona])
+                .receipt_sink(sink)
+                .pricing_catalog(catalog.clone())
+                .default_strategy(RoutingStrategySpec::Explicit {
+                    provider: "daytona".to_string(),
+                })
+                .build()
+        };
+
+        run_sandbox_with_router(&dtn_create_args, &build_dyn_router(), Some(&state_store))
+            .await
+            .expect("CLI create dtn_cli_resize");
+
+        // 1) Partial `status` (`gpu: 0`, omitted CPU/RAM): status receipt & persisted record have `gpu: None`!
+        let Some(Commands::Sandbox(dtn_status_args)) = Cli::try_parse_from([
+            "hourglass",
+            "sandbox",
+            "--format",
+            "json",
+            "status",
+            "dtn_cli_resize",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected status");
+        };
+        let st_partial_out =
+            run_sandbox_with_router(&dtn_status_args, &build_dyn_router(), Some(&state_store))
+                .await
+                .expect("partial zero-GPU status");
+        let st_partial_env: OutcomeEnvelope<hourglass_core::SandboxStatus> =
+            serde_json::from_str(&st_partial_out).unwrap();
+        assert_eq!(st_partial_env.data.resources, None);
+        assert_eq!(st_partial_env.receipt.resources.gpu_model, None);
+        assert_eq!(st_partial_env.receipt.resources.gpu_count, None);
+        assert_eq!(st_partial_env.receipt.resources.gpu_seconds, None);
+        assert_eq!(
+            state_store.get("dtn_cli_resize").unwrap().resources.gpu,
+            None,
+            "cli_sandboxes.json must persist authoritative zero-GPU observation"
+        );
+
+        // 2) Next stateless `exec` does NOT resurrect H100 GPU charges!
+        let Some(Commands::Sandbox(dtn_resize_exec_args)) = Cli::try_parse_from([
+            "hourglass",
+            "sandbox",
+            "--format",
+            "json",
+            "exec",
+            "dtn_cli_resize",
+            "--",
+            "echo",
+            "ok",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected exec");
+        };
+        let after_zero_exec_out = run_sandbox_with_router(
+            &dtn_resize_exec_args,
+            &build_dyn_router(),
+            Some(&state_store),
+        )
+        .await
+        .expect("exec after zero-GPU status");
+        let after_zero_exec_env: OutcomeEnvelope<serde_json::Value> =
+            serde_json::from_str(&after_zero_exec_out).unwrap();
+        assert_eq!(after_zero_exec_env.receipt.resources.gpu_model, None);
+        assert_eq!(after_zero_exec_env.receipt.resources.gpu_count, None);
+        assert_eq!(after_zero_exec_env.receipt.resources.gpu_seconds, None);
+
+        // 3) Upstream authoritatively observes `1 vCPU / 512 MiB` (`cpu: 1.0, memory: 0.5`):
+        //    status data, status receipt, and subsequent exec receipt must all report `1.0 / 512`!
+        *dyn_get_body.lock().unwrap() = serde_json::json!({
+            "id": "dtn_cli_resize",
+            "state": "started",
+            "toolboxProxyUrl": dyn_tbx,
+            "cpu": 1.0,
+            "memory": 0.5,
+            "gpu": 0
+        });
+        let st_1_512_out =
+            run_sandbox_with_router(&dtn_status_args, &build_dyn_router(), Some(&state_store))
+                .await
+                .expect("status observing 1 vCPU / 512 MiB");
+        let st_1_512_env: OutcomeEnvelope<hourglass_core::SandboxStatus> =
+            serde_json::from_str(&st_1_512_out).unwrap();
+        assert_eq!(
+            st_1_512_env.data.resources,
+            Some(hourglass_core::ResourceSpec::new(1.0, 512))
+        );
+        assert_eq!(st_1_512_env.receipt.resources.vcpu, 1.0);
+        assert_eq!(st_1_512_env.receipt.resources.memory_mb, 512);
+
+        let exec_1_512_out = run_sandbox_with_router(
+            &dtn_resize_exec_args,
+            &build_dyn_router(),
+            Some(&state_store),
+        )
+        .await
+        .expect("exec after 1 vCPU / 512 MiB observation");
+        let exec_1_512_env: OutcomeEnvelope<serde_json::Value> =
+            serde_json::from_str(&exec_1_512_out).unwrap();
+        assert_eq!(exec_1_512_env.receipt.resources.vcpu, 1.0);
+        assert_eq!(exec_1_512_env.receipt.resources.memory_mb, 512);
+        assert_eq!(exec_1_512_env.receipt.resources.gpu_count, None);
     }
 }

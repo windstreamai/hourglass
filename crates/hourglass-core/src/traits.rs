@@ -79,12 +79,23 @@ pub trait SandboxProvider: Send + Sync {
     /// Optional hook invoked by [`crate::router::SandboxRouter::register_sandbox_with_resources`]
     /// to hydrate persisted sandbox metadata (`mode` and `resources`) into a fresh adapter instance
     /// across stateless CLI or gateway restarts.
+    ///
+    /// Returns `true` when the adapter natively tracks the seeded allocation so the router does not
+    /// apply fallback backfill heuristics over authoritative upstream observations.
     fn seed_known_sandbox(
         &self,
         _sandbox_id: &str,
         _mode: WorkloadMode,
         _resources: &ResourceSpec,
-    ) {
+    ) -> bool {
+        false
+    }
+
+    /// Returns the provider's current authoritative [`ResourceSpec`] for `sandbox_id` when known,
+    /// allowing [`crate::router::SandboxRouter`] to synchronize its tracked allocation after
+    /// operations that observe upstream hardware changes (`status`, `drain`, or stateless `exec`).
+    fn current_sandbox_resources(&self, _sandbox_id: &str) -> Option<ResourceSpec> {
+        None
     }
 
     /// Provisions a sandbox in `Command` or `Worker` mode according to `req.mode`.

@@ -879,6 +879,14 @@ impl SandboxProvider for FlyProvider {
         self.max_resources.clone()
     }
 
+    fn current_sandbox_resources(&self, sandbox_id: &str) -> Option<ResourceSpec> {
+        self.sessions
+            .read()
+            .ok()?
+            .get(sandbox_id)
+            .map(|s| s.resources.clone())
+    }
+
     async fn create(
         &self,
         req: &CreateSandboxRequest,
@@ -1228,11 +1236,9 @@ impl SandboxProvider for FlyProvider {
             ));
         }
 
-        if let Some(obs) = extract_observed_fly_guest_resources(
-            &created_machine,
-            req.resources.disk_mb,
-            allocated_gpu.as_ref(),
-        ) {
+        if let Some(obs) =
+            merge_observed_fly_guest_resources(&created_machine, &provisioned_resources)
+        {
             provisioned_resources = obs;
         }
         let ready_at = Instant::now();
@@ -1887,28 +1893,17 @@ impl SandboxProvider for FlyProvider {
                     ReceiptTimings::default(),
                 )
             })?;
-            let current_disk_mb = guard
+            let current_base = guard
                 .get(sandbox_id)
-                .and_then(|e| e.resources.disk_mb)
-                .or(session.resources.disk_mb);
-            let current_gpu = guard
-                .get(sandbox_id)
-                .and_then(|e| e.resources.gpu.clone())
-                .or_else(|| session.resources.gpu.clone());
-            if let Some(obs) = extract_observed_fly_guest_resources(
-                &machine,
-                current_disk_mb,
-                current_gpu.as_ref(),
-            ) {
+                .map(|e| e.resources.clone())
+                .unwrap_or_else(|| session.resources.clone());
+            if let Some(obs) = merge_observed_fly_guest_resources(&machine, &current_base) {
                 if let Some(entry) = guard.get_mut(sandbox_id) {
                     entry.resources = obs.clone();
                 }
                 obs
             } else {
-                guard
-                    .get(sandbox_id)
-                    .map(|e| e.resources.clone())
-                    .unwrap_or_else(|| session.resources.clone())
+                current_base
             }
         };
 
@@ -1989,11 +1984,9 @@ impl SandboxProvider for FlyProvider {
                 snap_state_and_post_restart = Some((s_state, s_post_restart));
                 if let Ok(mut guard) = self.sessions.write() {
                     if let Some(entry) = guard.get_mut(sandbox_id) {
-                        if let Some(obs) = extract_observed_fly_guest_resources(
-                            &snap,
-                            entry.resources.disk_mb,
-                            entry.resources.gpu.as_ref(),
-                        ) {
+                        if let Some(obs) =
+                            merge_observed_fly_guest_resources(&snap, &entry.resources)
+                        {
                             entry.resources = obs;
                         }
                         entry.observed_exit_count = count_exit_events(&snap.events);
@@ -2360,49 +2353,45 @@ fn fly_observed_gpu_satisfies_request(machine: &FlyMachineWireResponse, req_gpu:
     true
 }
 
-fn extract_observed_fly_guest_resources(
+fn merge_observed_fly_guest_resources(
     machine: &FlyMachineWireResponse,
-    disk_mb: Option<u64>,
-    fallback_gpu: Option<&GpuSpec>,
+    base: &ResourceSpec,
 ) -> Option<ResourceSpec> {
-    machine
-        .config
-        .as_ref()
-        .and_then(|c| c.guest.as_ref())
-        .and_then(|g| match (g.cpus, g.memory_mb) {
-            (Some(cpus), Some(memory_mb)) if cpus > 0 && memory_mb > 0 => {
-                let observed_model = g
-                    .gpu_kind
-                    .as_deref()
-                    .and_then(fly_gpu_kind_to_canonical)
-                    .map(str::to_string);
-                let gpu = match g.gpus {
-                    Some(0) => None,
-                    Some(count) => Some(GpuSpec {
-                        model: observed_model
-                            .or_else(|| fallback_gpu.and_then(|fg| fg.model.clone())),
-                        count,
-                        min_vram_gb: fallback_gpu.and_then(|fg| fg.min_vram_gb),
-                    }),
-                    None => match (observed_model, fallback_gpu) {
-                        (Some(model), fb) => Some(GpuSpec {
-                            model: Some(model),
-                            count: fb.map(|fg| fg.count).unwrap_or(1),
-                            min_vram_gb: fb.and_then(|fg| fg.min_vram_gb),
-                        }),
-                        (None, Some(fb)) => Some(fb.clone()),
-                        (None, None) => None,
-                    },
-                };
-                Some(ResourceSpec {
-                    vcpu: f64::from(cpus),
-                    memory_mb,
-                    disk_mb,
-                    gpu,
-                })
-            }
-            _ => None,
-        })
+    let g = machine.config.as_ref()?.guest.as_ref()?;
+    let obs_cpu = g.cpus.filter(|&c| c > 0).map(f64::from);
+    let obs_mem = g.memory_mb.filter(|&m| m > 0);
+    let observed_model = g
+        .gpu_kind
+        .as_deref()
+        .and_then(fly_gpu_kind_to_canonical)
+        .map(str::to_string);
+    if obs_cpu.is_none() && obs_mem.is_none() && g.gpus.is_none() && observed_model.is_none() {
+        return None;
+    }
+    let fallback_gpu = base.gpu.as_ref();
+    let gpu = match g.gpus {
+        Some(0) => None,
+        Some(count) => Some(GpuSpec {
+            model: observed_model.or_else(|| fallback_gpu.and_then(|fg| fg.model.clone())),
+            count,
+            min_vram_gb: fallback_gpu.and_then(|fg| fg.min_vram_gb),
+        }),
+        None => match (observed_model, fallback_gpu) {
+            (Some(model), fb) => Some(GpuSpec {
+                model: Some(model),
+                count: fb.map(|fg| fg.count).unwrap_or(1),
+                min_vram_gb: fb.and_then(|fg| fg.min_vram_gb),
+            }),
+            (None, Some(fb)) => Some(fb.clone()),
+            (None, None) => None,
+        },
+    };
+    Some(ResourceSpec {
+        vcpu: obs_cpu.unwrap_or(base.vcpu),
+        memory_mb: obs_mem.unwrap_or(base.memory_mb),
+        disk_mb: base.disk_mb,
+        gpu,
+    })
 }
 
 fn elapsed_ms_at_least_one(start: Instant, end: Instant) -> u64 {
@@ -5030,6 +5019,29 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "ok": true })))
             .mount(&server)
             .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/apps/hg-gpu-app/machines/fly_gpu_m1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "fly_gpu_m1",
+                "state": "started",
+                "config": {
+                    "guest": {
+                        "gpus": 0
+                    }
+                },
+                "events": []
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/apps/hg-gpu-app/machines/fly_gpu_m1/exec"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "exit_code": 0,
+                "stdout": "cpu-only-now\n",
+                "stderr": ""
+            })))
+            .mount(&server)
+            .await;
 
         // 1. Default FlyProvider (`enable_gpu = false`) fails closed on GPU requests.
         let default_provider =
@@ -5067,6 +5079,36 @@ mod tests {
         assert_eq!(created.receipt.resources.gpu_count, Some(2));
         assert!(created.receipt.resources.gpu_seconds.unwrap() > 0.0);
         assert!(created.receipt.cost.catalog_estimated_cost_usd > 0.0);
+
+        // Partial `status` response reporting `guest: { gpus: 0 }` (omitting `cpus`/`memory_mb`)
+        // must clear GPU allocation while retaining 4 vCPU / 16384 MiB across both provider and router!
+        let gpu_arc: Arc<dyn SandboxProvider> = Arc::new(gpu_provider);
+        let router = crate::router::SandboxRouter::builder()
+            .providers(vec![gpu_arc])
+            .default_strategy(crate::types::RoutingStrategySpec::Explicit {
+                provider: "fly".to_string(),
+            })
+            .build();
+        let routed_created = router.create(&gpu_req, None).await.unwrap();
+        let routed_id = routed_created.data.sandbox_id;
+        let routed_st = router.status(&routed_id).await.unwrap();
+        assert_eq!(
+            routed_st.data.resources,
+            Some(ResourceSpec::new(4.0, 16_384))
+        );
+        assert_eq!(routed_st.receipt.resources.gpu_model, None);
+        assert_eq!(routed_st.receipt.resources.gpu_count, None);
+        assert_eq!(routed_st.receipt.resources.gpu_seconds, None);
+
+        let routed_exec = router
+            .exec(&routed_id, &ExecRequest::new(["echo", "ok"]))
+            .await
+            .unwrap();
+        assert_eq!(routed_exec.receipt.resources.vcpu, 4.0);
+        assert_eq!(routed_exec.receipt.resources.memory_mb, 16_384);
+        assert_eq!(routed_exec.receipt.resources.gpu_model, None);
+        assert_eq!(routed_exec.receipt.resources.gpu_count, None);
+        assert_eq!(routed_exec.receipt.resources.gpu_seconds, None);
 
         // 3. Under-provisioned / zero-GPU upstream guest (`gpus: 0`) destroys machine and fails closed.
         use std::sync::atomic::{AtomicUsize, Ordering};

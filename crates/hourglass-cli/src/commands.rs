@@ -1004,6 +1004,15 @@ impl SandboxProvider for StatelessCliDockerProvider {
         self.inner.capabilities()
     }
 
+    fn seed_known_sandbox(
+        &self,
+        _sandbox_id: &str,
+        _mode: WorkloadMode,
+        _resources: &ResourceSpec,
+    ) -> bool {
+        true
+    }
+
     fn gpu_vram_hint_gb(&self) -> Option<u64> {
         self.inner.gpu_vram_hint_gb()
     }
@@ -1917,10 +1926,12 @@ pub async fn run_sandbox_with_router(
                 Some(provider_id) => {
                     router
                         .exec_on(&provider_id, &exec_args.sandbox_id, &req)
-                        .await?
+                        .await
                 }
-                None => router.exec(&exec_args.sandbox_id, &req).await?,
+                None => router.exec(&exec_args.sandbox_id, &req).await,
             };
+            sync_persisted_sandbox_resources(state_store, router, &exec_args.sandbox_id);
+            let envelope = envelope?;
             let cli_env = envelope.map(CliExecOutputData::from);
             format_outcome_envelope(&cli_env, args.format)
         }
@@ -1953,10 +1964,12 @@ pub async fn run_sandbox_with_router(
                 Some(provider_id) => {
                     router
                         .write_file_on(&provider_id, &write_args.sandbox_id, &req)
-                        .await?
+                        .await
                 }
-                None => router.write_file(&write_args.sandbox_id, &req).await?,
+                None => router.write_file(&write_args.sandbox_id, &req).await,
             };
+            sync_persisted_sandbox_resources(state_store, router, &write_args.sandbox_id);
+            let envelope = envelope?;
             let cli_env = envelope.map(|()| CliFileWriteAck {
                 path: write_args.path.clone(),
                 bytes_written,
@@ -1974,14 +1987,16 @@ pub async fn run_sandbox_with_router(
                 Some(provider_id) => {
                     router
                         .read_file_on(&provider_id, &read_args.sandbox_id, &read_args.path)
-                        .await?
+                        .await
                 }
                 None => {
                     router
                         .read_file(&read_args.sandbox_id, &read_args.path)
-                        .await?
+                        .await
                 }
             };
+            sync_persisted_sandbox_resources(state_store, router, &read_args.sandbox_id);
+            let envelope = envelope?;
             if let Some(host_out) = &read_args.output {
                 if let Some(parent) = host_out.parent() {
                     if !parent.as_os_str().is_empty() {
@@ -2006,10 +2021,12 @@ pub async fn run_sandbox_with_router(
                 Some(provider_id) => {
                     router
                         .status_on(&provider_id, &target_args.sandbox_id)
-                        .await?
+                        .await
                 }
-                None => router.status(&target_args.sandbox_id).await?,
+                None => router.status(&target_args.sandbox_id).await,
             };
+            sync_persisted_sandbox_resources(state_store, router, &target_args.sandbox_id);
+            let envelope = envelope?;
             format_outcome_envelope(&envelope, args.format)
         }
         SandboxSubcommand::Drain(target_args) => {
@@ -2020,13 +2037,11 @@ pub async fn run_sandbox_with_router(
                 fallback_explicit.as_deref(),
             );
             let envelope = match target_provider {
-                Some(provider_id) => {
-                    router
-                        .drain_on(&provider_id, &target_args.sandbox_id)
-                        .await?
-                }
-                None => router.drain(&target_args.sandbox_id).await?,
+                Some(provider_id) => router.drain_on(&provider_id, &target_args.sandbox_id).await,
+                None => router.drain(&target_args.sandbox_id).await,
             };
+            sync_persisted_sandbox_resources(state_store, router, &target_args.sandbox_id);
+            let envelope = envelope?;
             format_outcome_envelope(&envelope, args.format)
         }
         SandboxSubcommand::Destroy(target_args) => {
@@ -2053,6 +2068,26 @@ pub async fn run_sandbox_with_router(
             });
             format_outcome_envelope(&cli_env, args.format)
         }
+    }
+}
+
+fn sync_persisted_sandbox_resources(
+    state_store: Option<&CliSandboxStateStore>,
+    router: &SandboxRouter,
+    sandbox_id: &str,
+) {
+    let Some(store) = state_store else {
+        return;
+    };
+    let Some(mut persisted) = store.get(sandbox_id) else {
+        return;
+    };
+    let Some(latest) = router.sandbox_resources(sandbox_id) else {
+        return;
+    };
+    if persisted.resources != latest {
+        persisted.resources = latest;
+        let _ = store.upsert(persisted);
     }
 }
 
