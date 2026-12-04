@@ -69,6 +69,7 @@ struct NamespaceWindowsSession {
     mode: Option<WorkloadMode>,
     command_endpoint: Option<String>,
     resources: ResourceSpec,
+    observed_resources: Option<ResourceSpec>,
     guest_env: BTreeMap<String, String>,
     guest_env_loaded: bool,
     accumulated_active_ms: u64,
@@ -665,7 +666,10 @@ impl NamespaceWindowsProvider {
             )
         })?;
 
-        let resources = extract_resources_from_envelope(&parsed, &fallback_resources);
+        let observed_resources = extract_observed_resources_from_envelope(&parsed, None);
+        let resources = observed_resources
+            .clone()
+            .unwrap_or_else(|| extract_resources_from_envelope(&parsed, &fallback_resources));
         let observed_mode = extract_namespace_workload_mode(&parsed);
         let raw_lifecycle = parsed
             .metadata
@@ -678,13 +682,15 @@ impl NamespaceWindowsProvider {
         let command_endpoint = normalize_endpoint(
             parsed
                 .extended_metadata
-                .and_then(|em| em.command_service_endpoint),
+                .as_ref()
+                .and_then(|em| em.command_service_endpoint.clone()),
         );
         let now = Instant::now();
         let recovered = NamespaceWindowsSession {
             mode: observed_mode,
             command_endpoint: command_endpoint.clone(),
             resources: resources.clone(),
+            observed_resources: observed_resources.clone(),
             guest_env: BTreeMap::new(),
             guest_env_loaded: observed_mode != Some(WorkloadMode::Command),
             accumulated_active_ms: 0,
@@ -695,7 +701,14 @@ impl NamespaceWindowsProvider {
 
         let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = guard.get_mut(instance_id) {
-            existing.resources = resources;
+            let merged_obs = extract_observed_resources_from_envelope(
+                &parsed,
+                existing.observed_resources.as_ref(),
+            );
+            if merged_obs.is_some() {
+                existing.observed_resources = merged_obs;
+            }
+            existing.resources = existing.observed_resources.clone().unwrap_or(resources);
             if existing.command_endpoint.is_none() {
                 existing.command_endpoint = command_endpoint;
             }
@@ -812,11 +825,15 @@ impl NamespaceWindowsProvider {
         sandbox_id: &str,
         drain_ms: u64,
         resources: ResourceSpec,
+        observed_resources: Option<ResourceSpec>,
     ) -> (Option<u64>, u64) {
         let now = Instant::now();
         let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = guard.get_mut(sandbox_id) {
             existing.resources = resources;
+            if observed_resources.is_some() {
+                existing.observed_resources = observed_resources;
+            }
             if let Some(since) = existing.active_since.take() {
                 existing.accumulated_active_ms = existing
                     .accumulated_active_ms
@@ -843,6 +860,7 @@ impl NamespaceWindowsProvider {
                     mode: Some(WorkloadMode::Worker),
                     command_endpoint: None,
                     resources,
+                    observed_resources,
                     guest_env: BTreeMap::new(),
                     guest_env_loaded: true,
                     accumulated_active_ms: drain_ms.max(1),
@@ -860,11 +878,15 @@ impl NamespaceWindowsProvider {
         sandbox_id: &str,
         drain_ms: u64,
         resources: ResourceSpec,
+        observed_resources: Option<ResourceSpec>,
     ) -> (Option<u64>, u64) {
         let now = Instant::now();
         let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = guard.get_mut(sandbox_id) {
             existing.resources = resources;
+            if observed_resources.is_some() {
+                existing.observed_resources = observed_resources;
+            }
             if let Some(since) = existing.active_since {
                 let active = existing
                     .accumulated_active_ms
@@ -891,6 +913,7 @@ impl NamespaceWindowsProvider {
                     mode: Some(WorkloadMode::Worker),
                     command_endpoint: None,
                     resources,
+                    observed_resources,
                     guest_env: BTreeMap::new(),
                     guest_env_loaded: true,
                     accumulated_active_ms: 0,
@@ -1245,38 +1268,44 @@ fn provisioned_namespace_windows_resources(
     }
 }
 
-fn extract_resources_from_envelope(
+fn extract_observed_resources_from_envelope(
     env: &NamespaceInstanceEnvelope,
-    fallback: &ResourceSpec,
-) -> ResourceSpec {
+    known: Option<&ResourceSpec>,
+) -> Option<ResourceSpec> {
     let shape = env
         .metadata
         .as_ref()
         .and_then(|m| m.shape.as_ref())
         .or(env.shape.as_ref());
-    match shape {
-        Some(s) => {
-            let vcpu = s
-                .virtual_cpu
-                .filter(|&v| v > 0)
-                .map(f64::from)
-                .unwrap_or(fallback.vcpu);
-            let memory_mb = s
-                .memory_megabytes
-                .filter(|&m| m > 0)
-                .unwrap_or(fallback.memory_mb);
-            ResourceSpec {
-                vcpu,
-                memory_mb,
-                disk_mb: None,
-            }
-        }
-        None => ResourceSpec {
-            vcpu: fallback.vcpu,
-            memory_mb: fallback.memory_mb,
+    let parsed_vcpu = shape
+        .and_then(|s| s.virtual_cpu)
+        .filter(|&v| v > 0)
+        .map(f64::from);
+    let parsed_mem = shape.and_then(|s| s.memory_megabytes).filter(|&m| m > 0);
+    match (parsed_vcpu, parsed_mem, known) {
+        (Some(vcpu), Some(memory_mb), _) => Some(ResourceSpec {
+            vcpu,
+            memory_mb,
             disk_mb: None,
-        },
+        }),
+        (_, _, Some(k)) => Some(ResourceSpec {
+            vcpu: parsed_vcpu.unwrap_or(k.vcpu),
+            memory_mb: parsed_mem.unwrap_or(k.memory_mb),
+            disk_mb: None,
+        }),
+        _ => None,
     }
+}
+
+fn extract_resources_from_envelope(
+    env: &NamespaceInstanceEnvelope,
+    fallback: &ResourceSpec,
+) -> ResourceSpec {
+    extract_observed_resources_from_envelope(env, Some(fallback)).unwrap_or(ResourceSpec {
+        vcpu: fallback.vcpu,
+        memory_mb: fallback.memory_mb,
+        disk_mb: None,
+    })
 }
 
 fn normalize_endpoint(raw: Option<String>) -> Option<String> {
@@ -1330,6 +1359,26 @@ impl SandboxProvider for NamespaceWindowsProvider {
 
     fn max_resources(&self) -> Option<ResourceSpec> {
         Some(max_namespace_windows_resources())
+    }
+
+    fn supports_request(&self, req: &CreateSandboxRequest) -> bool {
+        if req.resources.disk_mb.is_some()
+            || req
+                .capabilities
+                .min_resources
+                .as_ref()
+                .and_then(|m| m.disk_mb)
+                .is_some()
+        {
+            return false;
+        }
+        let ceiling = max_namespace_windows_resources();
+        req.resources.fits_within(&ceiling)
+            && req
+                .capabilities
+                .min_resources
+                .as_ref()
+                .is_none_or(|m| m.fits_within(&ceiling))
     }
 
     async fn create(
@@ -1695,6 +1744,7 @@ impl SandboxProvider for NamespaceWindowsProvider {
                     mode: Some(req.mode),
                     command_endpoint,
                     resources: effective_resources.clone(),
+                    observed_resources: Some(effective_resources.clone()),
                     guest_env: guest_env_ref.clone(),
                     guest_env_loaded: true,
                     accumulated_active_ms: 0,
@@ -2254,7 +2304,13 @@ impl SandboxProvider for NamespaceWindowsProvider {
                 &resources_spec,
             )
         })?;
-        resources_spec = extract_resources_from_envelope(&parsed, &resources_spec);
+        let observed_resources = extract_observed_resources_from_envelope(
+            &parsed,
+            session.as_ref().and_then(|s| s.observed_resources.as_ref()),
+        );
+        resources_spec = observed_resources
+            .clone()
+            .unwrap_or_else(|| extract_resources_from_envelope(&parsed, &resources_spec));
         let observed_mode = extract_namespace_workload_mode(&parsed);
         let lifecycle = parsed.metadata.as_ref().and_then(|m| m.lifecycle.clone());
         let has_explicit_lifecycle = lifecycle
@@ -2264,17 +2320,28 @@ impl SandboxProvider for NamespaceWindowsProvider {
         let recovered_endpoint = normalize_endpoint(
             parsed
                 .extended_metadata
-                .and_then(|em| em.command_service_endpoint),
+                .as_ref()
+                .and_then(|em| em.command_service_endpoint.clone()),
         );
         let state = map_namespace_state(lifecycle.as_deref());
         let is_inactive = matches!(state, SandboxState::Stopped | SandboxState::Failed);
         let should_start_meter = has_explicit_lifecycle && !is_inactive;
 
-        let (resolved_mode, active_ms, metered_ms) = {
+        let (resolved_mode, active_ms, metered_ms, final_observed_resources) = {
             let now = Instant::now();
             let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = guard.get_mut(sandbox_id) {
-                existing.resources = resources_spec.clone();
+                let merged_obs = extract_observed_resources_from_envelope(
+                    &parsed,
+                    existing.observed_resources.as_ref(),
+                );
+                if merged_obs.is_some() {
+                    existing.observed_resources = merged_obs;
+                }
+                existing.resources = existing
+                    .observed_resources
+                    .clone()
+                    .unwrap_or_else(|| resources_spec.clone());
                 if existing.command_endpoint.is_none() {
                     existing.command_endpoint = recovered_endpoint;
                 }
@@ -2283,6 +2350,7 @@ impl SandboxProvider for NamespaceWindowsProvider {
                     existing.guest_env_loaded = observed_mode != Some(WorkloadMode::Command);
                 }
                 let current_mode = existing.mode;
+                let current_obs = existing.observed_resources.clone();
                 let (active, billed) = match (existing.active_since, is_inactive) {
                     (Some(since), false) => {
                         let active = existing
@@ -2321,7 +2389,7 @@ impl SandboxProvider for NamespaceWindowsProvider {
                     }
                     (None, _) => (existing.accumulated_active_ms.max(1), 0),
                 };
-                (current_mode, active, billed)
+                (current_mode, active, billed, current_obs)
             } else {
                 guard.insert(
                     sandbox_id.to_string(),
@@ -2329,6 +2397,7 @@ impl SandboxProvider for NamespaceWindowsProvider {
                         mode: observed_mode,
                         command_endpoint: recovered_endpoint,
                         resources: resources_spec.clone(),
+                        observed_resources: observed_resources.clone(),
                         guest_env: BTreeMap::new(),
                         guest_env_loaded: observed_mode != Some(WorkloadMode::Command),
                         accumulated_active_ms: u64::from(is_inactive),
@@ -2337,7 +2406,7 @@ impl SandboxProvider for NamespaceWindowsProvider {
                         paused_at: is_inactive.then_some(now),
                     },
                 );
-                (observed_mode, 1, 0)
+                (observed_mode, 1, 0, observed_resources)
             }
         };
         let effective_mode = resolved_mode.unwrap_or(WorkloadMode::Command);
@@ -2349,7 +2418,7 @@ impl SandboxProvider for NamespaceWindowsProvider {
             exit_code: None,
             active_duration_ms: Some(active_ms),
             failure_code: None,
-            resources: Some(resources_spec.clone()),
+            resources: final_observed_resources,
             peak_memory_mb: None,
         };
         let timings = ReceiptTimings {
@@ -2408,6 +2477,7 @@ impl SandboxProvider for NamespaceWindowsProvider {
             }
         };
         self.require_worker_mode(sandbox_id, session.mode, &session.resources)?;
+        let mut observed_resources = session.observed_resources;
         let resources_spec = session.resources;
 
         let (token, base_url, _) = self.resolve_creds(
@@ -2461,7 +2531,11 @@ impl SandboxProvider for NamespaceWindowsProvider {
         let mut confirmed_inactive = None;
         if !suspend_bytes.is_empty() {
             if let Ok(env) = serde_json::from_slice::<NamespaceInstanceEnvelope>(&suspend_bytes) {
-                resources_spec = extract_resources_from_envelope(&env, &resources_spec);
+                observed_resources =
+                    extract_observed_resources_from_envelope(&env, observed_resources.as_ref());
+                resources_spec = observed_resources
+                    .clone()
+                    .unwrap_or_else(|| extract_resources_from_envelope(&env, &resources_spec));
                 let lc = env.metadata.as_ref().and_then(|m| m.lifecycle.as_deref());
                 if lc.is_some() {
                     let st = map_namespace_state(lc);
@@ -2504,7 +2578,11 @@ impl SandboxProvider for NamespaceWindowsProvider {
                 let Ok(env) = desc_resp.json::<NamespaceInstanceEnvelope>().await else {
                     break;
                 };
-                resources_spec = extract_resources_from_envelope(&env, &resources_spec);
+                observed_resources =
+                    extract_observed_resources_from_envelope(&env, observed_resources.as_ref());
+                resources_spec = observed_resources
+                    .clone()
+                    .unwrap_or_else(|| extract_resources_from_envelope(&env, &resources_spec));
                 let lc = env.metadata.as_ref().and_then(|m| m.lifecycle.as_deref());
                 if lc.is_some() {
                     let st = map_namespace_state(lc);
@@ -2522,13 +2600,21 @@ impl SandboxProvider for NamespaceWindowsProvider {
         let drain_ms = elapsed_ms(started).max(1);
         let (state, active_duration_ms, metered_ms) = match confirmed_inactive {
             Some(inactive_state) => {
-                let (active_ms, billed_ms) =
-                    self.pause_session_on_drain(sandbox_id, drain_ms, resources_spec.clone());
+                let (active_ms, billed_ms) = self.pause_session_on_drain(
+                    sandbox_id,
+                    drain_ms,
+                    resources_spec.clone(),
+                    observed_resources.clone(),
+                );
                 (inactive_state, active_ms, billed_ms)
             }
             None => {
-                let (active_ms, billed_ms) =
-                    self.record_draining_session_ms(sandbox_id, drain_ms, resources_spec.clone());
+                let (active_ms, billed_ms) = self.record_draining_session_ms(
+                    sandbox_id,
+                    drain_ms,
+                    resources_spec.clone(),
+                    observed_resources.clone(),
+                );
                 (SandboxState::Draining, active_ms, billed_ms)
             }
         };
@@ -2540,7 +2626,7 @@ impl SandboxProvider for NamespaceWindowsProvider {
             exit_code: None,
             active_duration_ms,
             failure_code: None,
-            resources: Some(resources_spec.clone()),
+            resources: observed_resources,
             peak_memory_mb: None,
         };
         let timings = ReceiptTimings {
@@ -5581,5 +5667,157 @@ mod tests {
         let cold_missing = build_test_provider(server.uri());
         let missing_err = cold_missing.destroy("nsc_cold_missing").await.unwrap_err();
         assert_eq!(missing_err.upstream_status, Some(404));
+    }
+
+    #[tokio::test]
+    async fn namespace_windows_disk_floor_gates_at_stage_one_so_fallback_chain_routes_to_daytona_windows(
+    ) {
+        use crate::adapters::daytona_windows::{
+            DaytonaWindowsProvider, PROVIDER_ID as DAYTONA_WIN_PROVIDER_ID,
+        };
+        use crate::types::{CapabilityRequirements, OsEnvironment, RoutingStrategySpec};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let server = MockServer::start().await;
+        let ns_calls = Arc::new(AtomicUsize::new(0));
+        let dtn_calls = Arc::new(AtomicUsize::new(0));
+
+        struct NsMustNotBeCalled(Arc<AtomicUsize>);
+        impl Respond for NsMustNotBeCalled {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(500)
+            }
+        }
+
+        struct DtnFallbackCreate(Arc<AtomicUsize>);
+        impl Respond for DtnFallbackCreate {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let snap = v["snapshot"].as_str().unwrap_or("windows-medium");
+                ResponseTemplate::new(201).set_body_json(json!({
+                    "id": format!("dtn_fb_disk_{n}"),
+                    "state": "started",
+                    "snapshot": snap
+                }))
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path(CREATE_INSTANCE_PATH))
+            .respond_with(NsMustNotBeCalled(Arc::clone(&ns_calls)))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/api/sandbox"))
+            .respond_with(DtnFallbackCreate(Arc::clone(&dtn_calls)))
+            .mount(&server)
+            .await;
+
+        let mut cfg = HourglassConfig::default();
+        cfg.providers.namespace_windows.enabled = true;
+        cfg.providers.namespace_windows.api_base_url = Some(server.uri());
+        cfg.providers.daytona_windows.enabled = true;
+        cfg.providers.daytona.api_base_url = Some(format!("{}/api", server.uri()));
+        cfg.providers.daytona.toolbox_base_url = Some(format!("{}/toolbox", server.uri()));
+        cfg.providers.daytona.target = Some("us".to_string());
+        let env_map = BTreeMap::from([
+            (
+                "NAMESPACE_API_TOKEN".to_string(),
+                TEST_NS_WIN_TOKEN.to_string(),
+            ),
+            ("DAYTONA_API_KEY".to_string(), "dtn_win_fb_key".to_string()),
+        ]);
+        let creds =
+            Arc::new(EnvConfigCredentialSource::with_env_map(cfg.clone(), env_map).unwrap());
+        let ns_win = Arc::new(build_test_provider(server.uri()));
+        let dtn_win = Arc::new(DaytonaWindowsProvider::with_config(
+            creds,
+            cfg.providers.daytona_windows,
+            PricingCatalog::builtin().ok(),
+        ));
+
+        let router = SandboxRouter::builder()
+            .provider(ns_win as Arc<dyn SandboxProvider>)
+            .provider(dtn_win as Arc<dyn SandboxProvider>)
+            .default_strategy(RoutingStrategySpec::FallbackChain {
+                providers: vec![PROVIDER_ID.to_string(), DAYTONA_WIN_PROVIDER_ID.to_string()],
+            })
+            .build();
+
+        // 1. `req.resources.disk_mb = Some(20_480)` skips `namespace_windows` at Stage 1 and routes to `daytona_windows`.
+        let mut disk_res_req = CreateSandboxRequest::command("alpine:3.20");
+        disk_res_req.capabilities.os_environment = Some(OsEnvironment::Windows);
+        disk_res_req.resources = ResourceSpec {
+            vcpu: 2.0,
+            memory_mb: 4_096,
+            disk_mb: Some(20_480),
+        };
+        let out1 = router.create(&disk_res_req, None).await.expect(
+            "disk_mb floor on resources must route past namespace_windows to daytona_windows",
+        );
+        assert_eq!(out1.data.provider_id, DAYTONA_WIN_PROVIDER_ID);
+
+        // 2. `req.capabilities.min_resources.disk_mb = Some(20_480)` also skips `namespace_windows` at Stage 1.
+        let mut disk_min_req = CreateSandboxRequest::command("alpine:3.20");
+        disk_min_req.capabilities = CapabilityRequirements {
+            os_environment: Some(OsEnvironment::Windows),
+            min_resources: Some(ResourceSpec {
+                vcpu: 2.0,
+                memory_mb: 4_096,
+                disk_mb: Some(20_480),
+            }),
+            ..CapabilityRequirements::default()
+        };
+        let out2 = router.create(&disk_min_req, None).await.expect(
+            "disk_mb floor on min_resources must route past namespace_windows to daytona_windows",
+        );
+        assert_eq!(out2.data.provider_id, DAYTONA_WIN_PROVIDER_ID);
+        assert_eq!(ns_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(dtn_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn namespace_windows_cold_status_and_drain_leave_unobserved_shape_resources_none() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path(DESCRIBE_INSTANCE_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "metadata": {
+                    "instanceId": "nsc_win_unobs_shape",
+                    "status": "READY",
+                    "documentedPurpose": DOCUMENTED_PURPOSE_WORKER
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path(SUSPEND_INSTANCE_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "metadata": {
+                    "instanceId": "nsc_win_unobs_shape",
+                    "status": "SUSPENDED"
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let cold_st_provider = build_test_provider(server.uri());
+        let st = cold_st_provider
+            .status("nsc_win_unobs_shape")
+            .await
+            .expect("cold status without shape");
+        assert_eq!(st.data.resources, None);
+
+        let cold_dr_provider = build_test_provider(server.uri());
+        let dr = cold_dr_provider
+            .drain("nsc_win_unobs_shape")
+            .await
+            .expect("cold drain without shape");
+        assert_eq!(dr.data.resources, None);
     }
 }

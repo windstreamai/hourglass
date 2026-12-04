@@ -252,6 +252,13 @@ function Get-Attr([Microsoft.Win32.SafeHandles.SafeFileHandle]$sh) {\n\
         return [int]($M::ReadInt32($b, 32))\n\
     } finally { $M::FreeHGlobal($b) }\n\
 }\n\
+function Get-Links([Microsoft.Win32.SafeHandles.SafeFileHandle]$sh) {\n\
+    $b = $M::AllocHGlobal(32)\n\
+    try {\n\
+        if ($K::GetFileInformationByHandleEx($sh.DangerousGetHandle(), 1, $b, [uint32]24) -eq 0) { exit 2 }\n\
+        return [uint32]($M::ReadInt32($b, 16))\n\
+    } finally { $M::FreeHGlobal($b) }\n\
+}\n\
 function Get-Final([Microsoft.Win32.SafeHandles.SafeFileHandle]$sh) {\n\
     $cap = [uint32]1024\n\
     $b = $M::AllocHGlobal([int]($cap * 2))\n\
@@ -312,6 +319,7 @@ try {\n\
     try {\n\
         $la = Get-Attr $hl\n\
         if ((($la -band 0x400) -ne 0) -or (($la -band 0x10) -ne 0)) { exit 2 }\n\
+        if ((Get-Links $hl) -ne [uint32]1) { exit 2 }\n\
         if (-not (Get-Final $hl).StartsWith('\\\\?\\C:\\workspace\\', [System.StringComparison]::OrdinalIgnoreCase)) { exit 2 }\n\
         $fs = New-Object System.IO.FileStream($hl, [System.IO.FileAccess]::ReadWrite)\n\
         try {\n\
@@ -374,6 +382,7 @@ try {\n\
     try {\n\
         $la = Get-Attr $hl\n\
         if ((($la -band 0x400) -ne 0) -or (($la -band 0x10) -ne 0)) { exit 2 }\n\
+        if ((Get-Links $hl) -ne [uint32]1) { exit 2 }\n\
         if (-not (Get-Final $hl).StartsWith('\\\\?\\C:\\workspace\\', [System.StringComparison]::OrdinalIgnoreCase)) { exit 2 }\n\
         $fs = New-Object System.IO.FileStream($hl, [System.IO.FileAccess]::Read)\n\
         try {\n\
@@ -1847,6 +1856,11 @@ mod tests {
         assert!(!write_decoded.contains("[byte[]]@()"));
         assert!(write_decoded.contains("if (-not [string]::IsNullOrEmpty($b64))"));
         assert!(write_decoded.contains("if ($bytes.Length -gt 0)"));
+        assert!(write_decoded.contains("if ((Get-Links $hl) -ne [uint32]1) { exit 2 }"));
+        let read_decoded =
+            decode_powershell_utf16le_b64(&build_powershell_encoded_argv(PS_READ_FILE_SCRIPT)[4])
+                .unwrap();
+        assert!(read_decoded.contains("if ((Get-Links $hl) -ne [uint32]1) { exit 2 }"));
         for io_script in [
             PS_WRITE_FILE_SCRIPT,
             PS_READ_FILE_SCRIPT,
@@ -2043,7 +2057,42 @@ echo(!a1!^|!a2!^|!a3!^|!a4!\r\n";
             r#"C:\tmp\|C:\dir with space\|say ""hi"" & whoami|a\""b\"#
         );
 
-        // 4. Delete files and verify subsequent read exits 44.
+        // 4. Reject NTFS hard links inside C:\workspace pointing to an external file on C:\
+        //    before SetLength(0)/Write or Read, leaving the external file untouched.
+        let ext_dir = format!(r"C:\hg_ext_hardlink_{}", std::process::id());
+        std::fs::create_dir_all(&ext_dir).expect("create external C: test dir");
+        let ext_target = format!(r"{ext_dir}\external_secret.txt");
+        std::fs::write(&ext_target, b"external-untouched").expect("seed external target");
+        let ws_hardlink = format!(r"C:\workspace\{sub}\alias_hardlink.txt");
+        std::fs::hard_link(&ext_target, &ws_hardlink).expect("create NTFS hard link");
+
+        for mode in ["truncate", "append"] {
+            let hl_write = run_ps(
+                PS_WRITE_FILE_SCRIPT,
+                &[
+                    ("HG_IO_PATH", ws_hardlink.as_str()),
+                    ("HG_IO_B64", &BASE64_STANDARD.encode(b"overwrite-attempt")),
+                    ("HG_IO_MODE", mode),
+                ],
+            );
+            assert_eq!(
+                hl_write.status.code(),
+                Some(2),
+                "hard-link {mode} write must exit 2"
+            );
+            assert_eq!(
+                std::fs::read(&ext_target).expect("read external target"),
+                b"external-untouched",
+                "external hard-link target must remain unchanged after rejected {mode} write"
+            );
+        }
+        let hl_read = run_ps(PS_READ_FILE_SCRIPT, &[("HG_IO_PATH", ws_hardlink.as_str())]);
+        assert_eq!(hl_read.status.code(), Some(2), "hard-link read must exit 2");
+        assert!(hl_read.stdout.is_empty());
+        let _ = std::fs::remove_file(&ws_hardlink);
+        let _ = std::fs::remove_dir_all(&ext_dir);
+
+        // 5. Delete files and verify subsequent read exits 44.
         for target in [&guest_root_empty, &guest_empty, &guest_cmd] {
             let del = run_ps(PS_DELETE_FILE_SCRIPT, &[("HG_IO_PATH", target.as_str())]);
             assert!(del.status.success());
