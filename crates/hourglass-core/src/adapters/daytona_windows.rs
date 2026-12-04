@@ -5487,6 +5487,7 @@ mod tests {
         type CapturedArgv = (String, Vec<String>);
         let server = MockServer::start().await;
         let captured: Arc<Mutex<Vec<CapturedArgv>>> = Arc::new(Mutex::new(Vec::new()));
+        let written_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
 
         Mock::given(method("POST"))
             .and(path("/api/sandbox"))
@@ -5499,19 +5500,30 @@ mod tests {
             .mount(&server)
             .await;
 
-        struct ArgvCaptureResponder(Arc<Mutex<Vec<CapturedArgv>>>);
+        struct ArgvCaptureResponder {
+            execs: Arc<Mutex<Vec<CapturedArgv>>>,
+            writes: Arc<Mutex<Vec<String>>>,
+        }
         impl Respond for ArgvCaptureResponder {
             fn respond(&self, req: &WireRequest) -> ResponseTemplate {
                 let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
                 let cmd_line = v["command"].as_str().unwrap();
                 let ps_tokens = parse_command_line_to_argv_w_for_test(cmd_line);
                 let decoded_ps = decode_powershell_utf16le_b64(&ps_tokens[4]).unwrap();
+                if let Some(io_path) = v["env"]["HG_IO_PATH"].as_str() {
+                    assert_eq!(decoded_ps, PS_WRITE_FILE_SCRIPT);
+                    self.writes.lock().unwrap().push(io_path.to_string());
+                    return ResponseTemplate::new(200).set_body_json(json!({
+                        "exitCode": 0,
+                        "result": ""
+                    }));
+                }
                 assert_eq!(decoded_ps, PS_EXEC_BOOTSTRAP_SCRIPT);
                 let exe = v["env"]["HG_EXEC_EXE"].as_str().unwrap().to_string();
                 let parsed_args = parse_command_line_to_argv_w_for_test(
                     v["env"]["HG_EXEC_ARGS_LINE"].as_str().unwrap_or(""),
                 );
-                self.0.lock().unwrap().push((exe, parsed_args));
+                self.execs.lock().unwrap().push((exe, parsed_args));
                 ResponseTemplate::new(200).set_body_json(json!({
                     "exitCode": 0,
                     "result": "argv-ok"
@@ -5522,7 +5534,10 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/toolbox/dtn_argv_preserve_01/process/execute"))
             .and(bearer_token(TEST_DAYTONA_WIN_KEY))
-            .respond_with(ArgvCaptureResponder(Arc::clone(&captured)))
+            .respond_with(ArgvCaptureResponder {
+                execs: Arc::clone(&captured),
+                writes: Arc::clone(&written_paths),
+            })
             .mount(&server)
             .await;
 
@@ -5532,24 +5547,55 @@ mod tests {
             .await
             .expect("create daytona_windows");
 
-        let py_source = "import pathlib; print('/workspace/test.txt')";
+        provider
+            .write_file(
+                &created.data.sandbox_id,
+                &FileWriteRequest {
+                    path: "/workspace/O'Brien;v1&2`note.txt".to_string(),
+                    contents: b"hello".to_vec(),
+                },
+            )
+            .await
+            .expect("write file with apostrophe, semicolon, ampersand, and backtick");
+        provider
+            .write_file(
+                &created.data.sandbox_id,
+                &FileWriteRequest {
+                    path: "/workspace/bin'1;2&3`run.cmd".to_string(),
+                    contents: b"@echo off\r\n".to_vec(),
+                },
+            )
+            .await
+            .expect("write script with special filename chars");
+
+        let py_source = "import pathlib; print('/workspace/O\\'Brien;v1&2`note.txt')";
         let json_literal = r#"{"input":"/workspace/test.txt","tab":"\t","quote":"\"x\""}"#;
         let exec_req = ExecRequest::new([
-            "python.exe",
+            "/workspace/bin'1;2&3`run.cmd",
             "-c",
             py_source,
             json_literal,
             "/workspace/data/test.txt",
+            "/workspace/O'Brien;v1&2`note.txt",
         ]);
         let out = provider
             .exec(&created.data.sandbox_id, &exec_req)
             .await
-            .expect("exec python source + json literal");
+            .expect("exec python source + json literal + special-char paths");
         assert_eq!(out.data.stdout_utf8_lossy(), "argv-ok");
+
+        let io_recorded = written_paths.lock().unwrap();
+        assert_eq!(
+            *io_recorded,
+            vec![
+                r"C:\workspace\O'Brien;v1&2`note.txt".to_string(),
+                r"C:\workspace\bin'1;2&3`run.cmd".to_string(),
+            ]
+        );
 
         let recorded = captured.lock().unwrap();
         assert_eq!(recorded.len(), 1);
-        assert_eq!(recorded[0].0, "python.exe");
+        assert_eq!(recorded[0].0, io_recorded[1]);
         assert_eq!(
             recorded[0].1,
             vec![
@@ -5557,6 +5603,7 @@ mod tests {
                 py_source.to_string(),
                 json_literal.to_string(),
                 r"C:\workspace\data\test.txt".to_string(),
+                io_recorded[0].clone(),
             ]
         );
     }

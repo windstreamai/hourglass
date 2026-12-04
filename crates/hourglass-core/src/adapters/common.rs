@@ -887,7 +887,8 @@ pub(crate) fn map_windows_workspace_cwd(raw_cwd: Option<&str>) -> String {
 }
 
 /// Rewrites standalone whole-token `/workspace` or `/workspace/<rel>` path arguments to
-/// `C:\workspace` / `C:\workspace\<rel>` while preserving embedded interpreter source
+/// `C:\workspace` / `C:\workspace\<rel>` using the same path-segment rules as
+/// [`normalize_windows_workspace_path`], while preserving embedded interpreter source
 /// (`python.exe -c "print('/workspace/test.txt')"`), PowerShell scripts, and JSON or other
 /// structured literal arguments verbatim.
 pub(crate) fn rewrite_windows_workspace_arg(arg: &str) -> String {
@@ -895,20 +896,27 @@ pub(crate) fn rewrite_windows_workspace_arg(arg: &str) -> String {
         return WINDOWS_WORKSPACE_ROOT.to_string();
     }
     if let Some(rest) = arg.strip_prefix("/workspace/") {
-        if !rest.chars().any(|c| {
-            (c as u32) <= 0x1F
-                || matches!(
-                    c,
-                    '\'' | '"' | ';' | '|' | '&' | '<' | '>' | ':' | '?' | '*' | '`'
-                )
-        }) {
-            let trimmed = rest.trim_end_matches('/');
-            return if trimmed.is_empty() {
-                WINDOWS_WORKSPACE_ROOT.to_string()
-            } else {
-                format!(r"{WINDOWS_WORKSPACE_ROOT}\{}", trimmed.replace('/', r"\"))
-            };
+        if rest.contains('\\') {
+            return arg.to_string();
         }
+        let trimmed = rest.trim_end_matches('/');
+        if trimmed.is_empty() {
+            return WINDOWS_WORKSPACE_ROOT.to_string();
+        }
+        let mut segments = Vec::new();
+        for seg in trimmed.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if !is_valid_windows_path_segment(seg) {
+                return arg.to_string();
+            }
+            segments.push(seg);
+        }
+        if segments.is_empty() {
+            return WINDOWS_WORKSPACE_ROOT.to_string();
+        }
+        return format!(r"{WINDOWS_WORKSPACE_ROOT}\{}", segments.join(r"\"));
     }
     arg.to_string()
 }
@@ -1593,12 +1601,63 @@ mod tests {
                 "/workspace/sub/console.log",
                 r"C:\workspace\sub\console.log",
             ),
+            (
+                "/workspace/O'Brien.txt",
+                "/workspace/O'Brien.txt",
+                r"C:\workspace\O'Brien.txt",
+            ),
+            (
+                "/workspace/dir'1;v2&3`ok/run'it;1&2`ok.cmd",
+                "/workspace/dir'1;v2&3`ok/run'it;1&2`ok.cmd",
+                r"C:\workspace\dir'1;v2&3`ok\run'it;1&2`ok.cmd",
+            ),
         ] {
             let (canon, win) =
                 normalize_windows_workspace_path(good_in, "namespace_windows").unwrap();
             assert_eq!(canon, expected_posix);
             assert_eq!(win, expected_win);
+            assert_eq!(
+                rewrite_windows_workspace_arg(good_in),
+                expected_win,
+                "standalone exec path token must translate identically to write_file target for {good_in}"
+            );
         }
+
+        // Connect `normalize_windows_workspace_path` (`write_file`) and `populate_windows_exec_env`
+        // (`exec` executable + arguments) for valid Windows filenames containing `'`, `;`, `&`, and `` ` ``.
+        let (_, written_script_win) = normalize_windows_workspace_path(
+            "/workspace/dir'1;v2&3`ok/run'it;1&2`ok.cmd",
+            "daytona_windows",
+        )
+        .unwrap();
+        let (_, written_data_win) =
+            normalize_windows_workspace_path("/workspace/O'Brien;v1&2`data.txt", "daytona_windows")
+                .unwrap();
+        let mut special_exec_env = BTreeMap::new();
+        populate_windows_exec_env(
+            &mut special_exec_env,
+            &BTreeMap::new(),
+            &[
+                "/workspace/dir'1;v2&3`ok/run'it;1&2`ok.cmd".to_string(),
+                "/workspace/O'Brien;v1&2`data.txt".to_string(),
+                "Get-Content '/workspace/O''Brien.txt'".to_string(),
+            ],
+            Some("/workspace/dir'1;v2&3`ok"),
+            WindowsStdinSource::None,
+        );
+        assert_eq!(special_exec_env["HG_EXEC_EXE"], written_script_win);
+        assert_eq!(
+            special_exec_env["HG_EXEC_CWD"],
+            r"C:\workspace\dir'1;v2&3`ok"
+        );
+        assert!(!special_exec_env.contains_key("HG_EXEC_BATCH_UNSAFE"));
+        assert_eq!(
+            parse_command_line_to_argv_w_for_test(&special_exec_env["HG_EXEC_ARGS_LINE"]),
+            vec![
+                written_data_win,
+                "Get-Content '/workspace/O''Brien.txt'".to_string(),
+            ]
+        );
 
         assert_eq!(map_windows_workspace_cwd(None), r"C:\workspace");
         assert_eq!(
@@ -1629,7 +1688,15 @@ mod tests {
             rewrite_windows_workspace_arg(r#"{"path":"/workspace/test.txt"}"#),
             r#"{"path":"/workspace/test.txt"}"#
         );
-        assert_eq!(rewrite_windows_workspace_arg("/c"), "/c");
+        for non_rewritten in [
+            "/c",
+            "/workspace/../outside.txt",
+            "/workspace/NUL",
+            "/workspace/file:ads",
+            r#"/workspace/bad"quote.txt"#,
+        ] {
+            assert_eq!(rewrite_windows_workspace_arg(non_rewritten), non_rewritten);
+        }
 
         let argv = build_powershell_encoded_argv(PS_EXEC_BOOTSTRAP_SCRIPT);
         assert_eq!(argv[0], "powershell.exe");
@@ -2227,6 +2294,58 @@ echo(!a1!^|!a2!^|!a3!^|!a4!\r\n";
             cmd_inputs.join("|")
         );
 
+        // 3b. End-to-end live Windows roundtrip where both the `.cmd` executable and target file path
+        //     use `/workspace/...` names containing `'`, `;`, `&`, and `` ` ``.
+        let special_script_posix = format!("/workspace/{sub}/run'it;1&2`ok.cmd");
+        let special_data_posix = format!("/workspace/{sub}/O'Brien;v1&2`data.txt");
+        let (_, special_script_win) =
+            normalize_windows_workspace_path(&special_script_posix, "daytona_windows").unwrap();
+        let (_, special_data_win) =
+            normalize_windows_workspace_path(&special_data_posix, "daytona_windows").unwrap();
+        let w_special_data = run_ps(
+            PS_WRITE_FILE_SCRIPT,
+            &[
+                ("HG_IO_PATH", special_data_win.as_str()),
+                ("HG_IO_B64", &BASE64_STANDARD.encode(b"obrien-live-ok")),
+                ("HG_IO_MODE", "truncate"),
+            ],
+        );
+        assert!(w_special_data.status.success());
+        let w_special_script = run_ps(
+            PS_WRITE_FILE_SCRIPT,
+            &[
+                ("HG_IO_PATH", special_script_win.as_str()),
+                (
+                    "HG_IO_B64",
+                    &BASE64_STANDARD.encode(b"@echo off\r\ntype \"%~1\"\r\n"),
+                ),
+                ("HG_IO_MODE", "truncate"),
+            ],
+        );
+        assert!(w_special_script.status.success());
+        let mut special_live_env = BTreeMap::new();
+        populate_windows_exec_env(
+            &mut special_live_env,
+            &BTreeMap::new(),
+            &[special_script_posix, special_data_posix],
+            None,
+            WindowsStdinSource::None,
+        );
+        let special_live_pairs: Vec<(&str, &str)> = special_live_env
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let special_live_out = run_ps(PS_EXEC_BOOTSTRAP_SCRIPT, &special_live_pairs);
+        assert!(
+            special_live_out.status.success(),
+            "special-char .cmd exec failed: stderr={}",
+            String::from_utf8_lossy(&special_live_out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&special_live_out.stdout).trim_end_matches(['\r', '\n']),
+            "obrien-live-ok"
+        );
+
         // Embedded `"` in `.cmd` arguments must be rejected explicitly (exit 126) rather than rewritten.
         let mut unsafe_quote_env = BTreeMap::new();
         populate_windows_exec_env(
@@ -2291,7 +2410,13 @@ echo(!a1!^|!a2!^|!a3!^|!a4!\r\n";
         let _ = std::fs::remove_dir_all(&ext_dir);
 
         // 5. Delete files and verify subsequent read exits 44.
-        for target in [&guest_root_empty, &guest_empty, &guest_cmd] {
+        for target in [
+            &guest_root_empty,
+            &guest_empty,
+            &guest_cmd,
+            &special_script_win,
+            &special_data_win,
+        ] {
             let del = run_ps(PS_DELETE_FILE_SCRIPT, &[("HG_IO_PATH", target.as_str())]);
             assert!(del.status.success());
             let missing = run_ps(PS_READ_FILE_SCRIPT, &[("HG_IO_PATH", target.as_str())]);
