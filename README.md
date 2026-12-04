@@ -28,8 +28,10 @@ A Linux test suite, an isolated worker, and a macOS build have different require
 | Boat.dev Sandboxes (`boat`) | Linux | MicroVM | Commands, workers | On |
 | Smol Machines (`smolmachines`) | Linux | MicroVM | Commands, workers | On, allowlist, or off |
 | Namespace Cloud (`namespace`) | macOS | MicroVM | Commands, workers | On or off |
+| Namespace Cloud (`namespace_windows`) | Windows | MicroVM | Commands, workers | On or off |
+| Daytona Sandboxes (`daytona_windows`) | Windows | MicroVM | Commands, workers | On or off |
 
-For example, a Linux worker requiring microVM isolation and disabled outbound networking can route to Cloudflare Containers. A workload requiring `--os macos` can route to Namespace Cloud on Apple Silicon.
+For example, a Linux worker requiring microVM isolation and disabled outbound networking can route to Cloudflare Containers. A workload requiring `--os macos` can route to Namespace Cloud on Apple Silicon, and a workload requiring `--os windows` can route to Namespace Cloud or Daytona Windows VMs.
 
 Cost estimates use a versioned rate card. Billing minimums, start fees, and standby storage also affect provider bills. [Hourglass rate card](./providers.toml) · [Provider billing notes](./benchmarks/reuse/README.md#what-costs-money-between-tool-calls)
 
@@ -107,7 +109,7 @@ cargo build --release -p hourglass-cli
   --providers docker --iterations 30 --ledger :memory: --output bench-report.md
 ```
 
-To compare providers, configure credentials in `hourglass.toml` and pass any combination of provider IDs (`docker`, `fly`, `e2b`, `cloudflare`, `modal`, `daytona`, `blaxel`, `tensorlake`, `boat`, `smolmachines`, or `namespace`) to `--providers`, or add `--mode worker` to benchmark long-lived worker startup, health checks, drain, and teardown. [Provider configuration](./hourglass.example.toml) · [Cloudflare bridge](./bridges/cloudflare-worker/README.md) · [Modal bridge](./bridges/modal-node/README.md)
+To compare providers, configure credentials in `hourglass.toml` and pass any combination of provider IDs (`docker`, `fly`, `e2b`, `cloudflare`, `modal`, `daytona`, `blaxel`, `tensorlake`, `boat`, `smolmachines`, `namespace`, `namespace_windows`, or `daytona_windows`) to `--providers`, or add `--mode worker` to benchmark long-lived worker startup, health checks, drain, and teardown. [Provider configuration](./hourglass.example.toml) · [Cloudflare bridge](./bridges/cloudflare-worker/README.md) · [Modal bridge](./bridges/modal-node/README.md)
 
 Use the CLI for individual jobs, the HTTP/SSE gateway for services, or the MCP server for an agent integration.
 
@@ -123,6 +125,12 @@ MAC_SBX=$(./target/release/hourglass sandbox --format json create \
   --os macos | jq -r '.data.sandbox_id')
 ./target/release/hourglass sandbox exec "$MAC_SBX" -- sw_vers
 ./target/release/hourglass sandbox destroy "$MAC_SBX"
+
+# Route to an enabled cloud Windows microVM
+WIN_SBX=$(./target/release/hourglass sandbox --format json create \
+  --os windows --egress none | jq -r '.data.sandbox_id')
+./target/release/hourglass sandbox exec "$WIN_SBX" -- cmd.exe /c ver
+./target/release/hourglass sandbox destroy "$WIN_SBX"
 
 # Start the HTTP/SSE gateway or stdio JSON-RPC MCP server
 ./target/release/hourglass --config hourglass.toml serve --bind 127.0.0.1:8080

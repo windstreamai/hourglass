@@ -13,10 +13,9 @@ use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError}
 use crate::traits::SandboxProvider;
 use crate::types::{
     BillingModel, CapabilityDescriptor, CreateSandboxRequest, EgressCapability, ExecOutput,
-    ExecRequest, FileReadResponse, FileWriteRequest, IsolationTier, OsEnvironment,
-    OutcomeEnvelope, Receipt, ReceiptCost, ReceiptOutcome, ReceiptResources, ReceiptTimings,
-    ResourceSpec, SandboxHandle, SandboxOperation, SandboxState, SandboxStatus, SecretEnvMap,
-    WorkloadMode,
+    ExecRequest, FileReadResponse, FileWriteRequest, IsolationTier, OsEnvironment, OutcomeEnvelope,
+    Receipt, ReceiptCost, ReceiptOutcome, ReceiptResources, ReceiptTimings, ResourceSpec,
+    SandboxHandle, SandboxOperation, SandboxState, SandboxStatus, SecretEnvMap, WorkloadMode,
 };
 
 /// Default canary token injected into guest `SecretEnvMap` and simulated upstream failures.
@@ -65,7 +64,11 @@ pub fn assert_error_no_canary_leak(err: &HourglassError, canary: &str, context: 
         "canary leak detected in HourglassError JSON during {context}"
     );
     if let Some(rcpt) = err.receipt() {
-        assert_no_canary_leak(rcpt, canary, &format!("{context} (attached failure Receipt)"));
+        assert_no_canary_leak(
+            rcpt,
+            canary,
+            &format!("{context} (attached failure Receipt)"),
+        );
     }
 }
 
@@ -135,7 +138,17 @@ pub async fn run_command_conformance(
     );
     receipts.push(read_back.receipt);
 
-    let mut exec_req = ExecRequest::new(["/bin/sh", "-c", "printf 'conformance-ok'"]);
+    let mut exec_req = if provider.capabilities().os_environment == OsEnvironment::Windows {
+        ExecRequest::new([
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Console]::Write('conformance-ok')",
+        ])
+    } else {
+        ExecRequest::new(["/bin/sh", "-c", "printf 'conformance-ok'"])
+    };
     exec_req.env.insert("EXEC_CANARY", canary);
     assert_no_canary_leak(&exec_req, canary, "command exec request");
 
@@ -154,6 +167,12 @@ pub async fn run_command_conformance(
     let status = provider.status(&sandbox_id).await?;
     assert_no_canary_leak(&status, canary, "command status envelope");
     assert_eq!(status.data.state, SandboxState::Running);
+    if let Some(ref res) = status.data.resources {
+        assert!(
+            res.vcpu.is_finite() && res.vcpu > 0.0 && res.memory_mb > 0,
+            "populated SandboxStatus.resources must be positive and finite in Command status()"
+        );
+    }
     assert_eq!(status.receipt.operation, SandboxOperation::Status);
     assert_eq!(
         status.receipt.measurement_vantage,
@@ -224,6 +243,12 @@ pub async fn run_worker_conformance(
     assert_no_canary_leak(&status, canary, "worker status envelope");
     assert_eq!(status.data.mode, WorkloadMode::Worker);
     assert_eq!(status.data.state, SandboxState::Running);
+    if let Some(ref res) = status.data.resources {
+        assert!(
+            res.vcpu.is_finite() && res.vcpu > 0.0 && res.memory_mb > 0,
+            "populated SandboxStatus.resources must be positive and finite in Worker status()"
+        );
+    }
     assert_eq!(
         status.receipt.measurement_vantage,
         WorkloadMode::Worker.measurement_vantage()
@@ -236,6 +261,12 @@ pub async fn run_worker_conformance(
         drained.data.state,
         SandboxState::Draining | SandboxState::Stopped
     ));
+    if let Some(ref res) = drained.data.resources {
+        assert!(
+            res.vcpu.is_finite() && res.vcpu > 0.0 && res.memory_mb > 0,
+            "populated SandboxStatus.resources must be positive and finite in Worker drain()"
+        );
+    }
     assert_eq!(drained.receipt.operation, SandboxOperation::Drain);
     assert_eq!(
         drained.receipt.measurement_vantage,
@@ -286,20 +317,22 @@ pub async fn run_mode_aware_conformance(
         assert_eq!(err.failure_code(), FailureCode::CapabilityUnsatisfied);
     }
 
-    if caps.worker_mode {
-        receipts.extend(
-            run_worker_conformance(
-                provider,
-                test_image,
-                vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
-            )
-            .await?,
-        );
+    let worker_entrypoint = if caps.os_environment == OsEnvironment::Windows {
+        vec![
+            "powershell.exe".into(),
+            "-NoProfile".into(),
+            "-NonInteractive".into(),
+            "-Command".into(),
+            "Start-Sleep -Seconds 30".into(),
+        ]
     } else {
-        let req = CreateSandboxRequest::worker(
-            test_image,
-            vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
-        );
+        vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()]
+    };
+
+    if caps.worker_mode {
+        receipts.extend(run_worker_conformance(provider, test_image, worker_entrypoint).await?);
+    } else {
+        let req = CreateSandboxRequest::worker(test_image, worker_entrypoint);
         let err = provider
             .spawn_worker(&req)
             .await
@@ -348,7 +381,11 @@ pub async fn run_canary_scrubbing_conformance(
         .create(&req)
         .await
         .expect_err("failing_provider must return an error on create");
-    assert_error_no_canary_leak(&upstream_err, canary, "simulated upstream failure on create");
+    assert_error_no_canary_leak(
+        &upstream_err,
+        canary,
+        "simulated upstream failure on create",
+    );
 
     Ok(())
 }
@@ -408,7 +445,10 @@ impl FakeSandboxProvider {
     }
 
     /// Creates a [`FakeSandboxProvider`] with a custom [`CapabilityDescriptor`].
-    pub fn with_capabilities(capabilities: CapabilityDescriptor, billing_model: BillingModel) -> Self {
+    pub fn with_capabilities(
+        capabilities: CapabilityDescriptor,
+        billing_model: BillingModel,
+    ) -> Self {
         Self {
             capabilities,
             billing_model,
@@ -709,6 +749,8 @@ impl SandboxProvider for FakeSandboxProvider {
             exit_code: None,
             active_duration_ms: Some(10),
             failure_code: None,
+            resources: Some(resources.clone()),
+            peak_memory_mb: None,
         };
         let receipt = self.make_receipt(
             Some(sandbox_id.to_string()),
@@ -757,6 +799,8 @@ impl SandboxProvider for FakeSandboxProvider {
             exit_code: None,
             active_duration_ms: Some(15),
             failure_code: None,
+            resources: Some(resources.clone()),
+            peak_memory_mb: None,
         };
         let receipt = self.make_receipt(
             Some(sandbox_id.to_string()),
@@ -803,11 +847,49 @@ fn simulate_shell_argv(argv: &[String]) -> Vec<u8> {
     if argv.len() >= 3 && argv[1] == "-c" {
         let script = argv[2].trim();
         if let Some(rest) = script.strip_prefix("printf ") {
-            return rest.trim_matches('\'').trim_matches('"').as_bytes().to_vec();
+            return rest
+                .trim_matches('\'')
+                .trim_matches('"')
+                .as_bytes()
+                .to_vec();
         }
         if let Some(rest) = script.strip_prefix("echo ") {
-            let mut out = rest.trim_matches('\'').trim_matches('"').as_bytes().to_vec();
+            let mut out = rest
+                .trim_matches('\'')
+                .trim_matches('"')
+                .as_bytes()
+                .to_vec();
             out.push(b'\n');
+            return out;
+        }
+    }
+    if argv
+        .first()
+        .is_some_and(|exe| exe.eq_ignore_ascii_case("powershell.exe"))
+    {
+        if let Some(cmd_idx) = argv.iter().position(|a| a.eq_ignore_ascii_case("-Command")) {
+            if let Some(script) = argv.get(cmd_idx + 1).map(|s| s.trim()) {
+                if let Some(inner) = script
+                    .strip_prefix("[Console]::Write(")
+                    .and_then(|s| s.strip_suffix(')'))
+                {
+                    return inner
+                        .trim()
+                        .trim_matches('\'')
+                        .trim_matches('"')
+                        .as_bytes()
+                        .to_vec();
+                }
+            }
+        }
+    }
+    if argv.len() >= 3
+        && argv[0].eq_ignore_ascii_case("cmd.exe")
+        && argv[1].eq_ignore_ascii_case("/c")
+    {
+        if let Some(rest) = argv[2].trim().strip_prefix("echo ") {
+            let mut out = rest.as_bytes().to_vec();
+            out.extend_from_slice(b"\r\n");
             return out;
         }
     }

@@ -13,17 +13,17 @@ use clap::Args;
 use hourglass_core::router::SandboxRouter;
 use hourglass_core::telemetry::{LocalLedgerSink, ReceiptFilter};
 use hourglass_core::{
-    BillingModel, ConfigErrorKind, CreateSandboxRequest, DEFAULT_PRICING_CATALOG_VERSION,
-    DiagnosticStep, EgressCapability, EgressPolicy, ExecRequest, FailureCode, FileWriteRequest,
-    HourglassConfig, HourglassError, PricingCatalog, Receipt, ReceiptCost, ReceiptOutcome,
-    ReceiptResources, ReceiptSink, ReceiptTimings, RoutingStrategySpec, SandboxOperation,
-    SandboxProvider, TelemetrySinkKind, WorkloadMode,
+    BillingModel, ConfigErrorKind, CreateSandboxRequest, DiagnosticStep, EgressCapability,
+    EgressPolicy, ExecRequest, FailureCode, FileWriteRequest, HourglassConfig, HourglassError,
+    OsEnvironment, PricingCatalog, Receipt, ReceiptCost, ReceiptOutcome, ReceiptResources,
+    ReceiptSink, ReceiptTimings, RoutingStrategySpec, SandboxOperation, SandboxProvider,
+    TelemetrySinkKind, WorkloadMode, DEFAULT_PRICING_CATALOG_VERSION,
 };
 
 use crate::commands::{
-    CANONICAL_PROVIDER_IDS, build_cli_providers, combine_ledger_with_configured_sink,
+    build_cli_providers, combine_ledger_with_configured_sink, CANONICAL_PROVIDER_IDS,
 };
-use crate::format::{CliWorkloadMode, TableOutputFormat, format_benchmark_summaries};
+use crate::format::{format_benchmark_summaries, CliWorkloadMode, TableOutputFormat};
 
 /// Standardized 1 KiB payload size written & verified during `Command`-mode benchmark trials.
 pub const BENCH_PAYLOAD_BYTES: usize = 1024;
@@ -230,14 +230,7 @@ async fn run_bench_with_providers_and_sink(
                     .await?;
                 }
                 WorkloadMode::Worker => {
-                    run_worker_trial(
-                        &router,
-                        provider_id,
-                        &args.image,
-                        &egress,
-                        &explicit,
-                    )
-                    .await;
+                    run_worker_trial(&router, provider_id, &args.image, &egress, &explicit).await;
                 }
             }
         }
@@ -270,7 +263,8 @@ async fn run_command_trial(
     explicit: &RoutingStrategySpec,
     payload_1kib: &[u8],
 ) -> Result<(), HourglassError> {
-    let mut create_req = CreateSandboxRequest::command(image);
+    let effective_image = resolve_bench_image(router, provider_id, image);
+    let mut create_req = CreateSandboxRequest::command(effective_image);
     create_req.egress = egress.clone();
 
     let created = match router.create(&create_req, Some(explicit)).await {
@@ -297,7 +291,11 @@ async fn run_command_trial(
                 );
                 sink.emit(&verify_fail).await?;
             } else {
-                let exec_req = ExecRequest::new(["sh", "-lc", "echo ok"]);
+                let exec_req = if is_windows_provider(router, provider_id) {
+                    ExecRequest::new(["cmd.exe", "/c", "echo ok"])
+                } else {
+                    ExecRequest::new(["sh", "-lc", "echo ok"])
+                };
                 if let Ok(exec_env) = router.exec(&sandbox_id, &exec_req).await {
                     let stdout_trimmed = exec_env.data.stdout_utf8_lossy();
                     let bad_stdout =
@@ -324,19 +322,24 @@ async fn run_command_trial(
 
 async fn run_worker_trial(
     router: &SandboxRouter,
-    _provider_id: &str,
+    provider_id: &str,
     image: &str,
     egress: &EgressPolicy,
     explicit: &RoutingStrategySpec,
 ) {
-    let mut worker_req = CreateSandboxRequest::worker(
-        image,
+    let entrypoint = if is_windows_provider(router, provider_id) {
         vec![
-            "sh".to_string(),
-            "-lc".to_string(),
-            "sleep 30".to_string(),
-        ],
-    );
+            "powershell.exe".to_string(),
+            "-NoProfile".to_string(),
+            "-NonInteractive".to_string(),
+            "-Command".to_string(),
+            "Start-Sleep -Seconds 30".to_string(),
+        ]
+    } else {
+        vec!["sh".to_string(), "-lc".to_string(), "sleep 30".to_string()]
+    };
+    let effective_image = resolve_bench_image(router, provider_id, image);
+    let mut worker_req = CreateSandboxRequest::worker(effective_image, entrypoint);
     worker_req.egress = egress.clone();
     worker_req.drain_grace_secs = Some(5);
 
@@ -350,6 +353,25 @@ async fn run_worker_trial(
         let _ = router.drain(&sandbox_id).await;
     }
     let _ = router.destroy(&sandbox_id).await;
+}
+
+const DEFAULT_BENCH_IMAGE: &str = "alpine:3.20";
+
+fn resolve_bench_image(router: &SandboxRouter, provider_id: &str, image: &str) -> String {
+    let trimmed = image.trim();
+    if is_windows_provider(router, provider_id)
+        && (trimmed.is_empty() || trimmed.eq_ignore_ascii_case(DEFAULT_BENCH_IMAGE))
+    {
+        String::new()
+    } else {
+        image.to_string()
+    }
+}
+
+fn is_windows_provider(router: &SandboxRouter, provider_id: &str) -> bool {
+    router
+        .provider(provider_id)
+        .is_some_and(|p| p.capabilities().os_environment == OsEnvironment::Windows)
 }
 
 fn preferred_bench_egress(router: &SandboxRouter, provider_id: &str) -> EgressPolicy {

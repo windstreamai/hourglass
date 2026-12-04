@@ -16,8 +16,8 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 use crate::adapters::common::{
@@ -39,8 +39,7 @@ use crate::types::{
 /// Canonical provider identifier for Namespace Cloud (Apple Silicon macOS).
 pub const PROVIDER_ID: &str = "namespace";
 
-const CREATE_INSTANCE_PATH: &str =
-    "/namespace.cloud.compute.v1beta.ComputeService/CreateInstance";
+const CREATE_INSTANCE_PATH: &str = "/namespace.cloud.compute.v1beta.ComputeService/CreateInstance";
 const WAIT_INSTANCE_SYNC_PATH: &str =
     "/namespace.cloud.compute.v1beta.ComputeService/WaitInstanceSync";
 const DESCRIBE_INSTANCE_PATH: &str =
@@ -57,11 +56,50 @@ const MACOS_WORKSPACE_ROOT: &str = "/private/tmp/hourglass-workspace";
 const DEFAULT_TEARDOWN_POLL_INTERVAL_MS: u64 = 200;
 const DEFAULT_TEARDOWN_MAX_POLLS: u32 = 100;
 
+#[derive(Debug, Default, Clone, Copy)]
+struct PartialNamespaceResources {
+    vcpu: Option<f64>,
+    memory_mb: Option<u64>,
+    disk_mb: Option<u64>,
+}
+
+impl PartialNamespaceResources {
+    fn from_spec(spec: &ResourceSpec) -> Self {
+        Self {
+            vcpu: Some(spec.vcpu),
+            memory_mb: Some(spec.memory_mb),
+            disk_mb: spec.disk_mb,
+        }
+    }
+
+    fn merge_from(&mut self, newer: Self) {
+        if newer.vcpu.is_some() {
+            self.vcpu = newer.vcpu;
+        }
+        if newer.memory_mb.is_some() {
+            self.memory_mb = newer.memory_mb;
+        }
+        if newer.disk_mb.is_some() {
+            self.disk_mb = newer.disk_mb;
+        }
+    }
+
+    fn resolve(&self) -> Option<ResourceSpec> {
+        Some(ResourceSpec {
+            vcpu: self.vcpu?,
+            memory_mb: self.memory_mb?,
+            disk_mb: self.disk_mb,
+        })
+    }
+}
+
 #[derive(Clone)]
 struct NamespaceSession {
     mode: WorkloadMode,
     command_endpoint: Option<String>,
     resources: ResourceSpec,
+    partial_resources: PartialNamespaceResources,
+    observed_resources: Option<ResourceSpec>,
     guest_env: BTreeMap<String, String>,
     created_at: Instant,
 }
@@ -159,7 +197,13 @@ impl NamespaceProvider {
             .credentials
             .resolve(PROVIDER_ID, &RequestAuthContext::default())
             .map_err(|err| {
-                self.attach_failure_receipt(err, sandbox_id.clone(), mode, operation, resources_spec)
+                self.attach_failure_receipt(
+                    err,
+                    sandbox_id.clone(),
+                    mode,
+                    operation,
+                    resources_spec,
+                )
             })?;
 
         match creds {
@@ -362,7 +406,11 @@ impl NamespaceProvider {
             )
         })?;
 
-        let resources = extract_resources_from_envelope(&parsed, &fallback_resources);
+        let parsed_partial = parse_partial_namespace_resources(&parsed);
+        let observed_resources = parsed_partial.resolve();
+        let resources = observed_resources
+            .clone()
+            .unwrap_or_else(|| extract_resources_from_envelope(&parsed, &fallback_resources));
         let command_endpoint = normalize_endpoint(
             parsed
                 .extended_metadata
@@ -370,17 +418,28 @@ impl NamespaceProvider {
         );
         let recovered = NamespaceSession {
             mode: fallback_mode,
-            command_endpoint,
-            resources,
+            command_endpoint: command_endpoint.clone(),
+            resources: resources.clone(),
+            partial_resources: parsed_partial,
+            observed_resources,
             guest_env: BTreeMap::new(),
             created_at: Instant::now(),
         };
 
         let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
-        let entry = guard
-            .entry(instance_id.to_string())
-            .or_insert_with(|| recovered.clone());
-        Ok(entry.clone())
+        if let Some(existing) = guard.get_mut(instance_id) {
+            existing.partial_resources.merge_from(parsed_partial);
+            if let Some(obs) = existing.partial_resources.resolve() {
+                existing.observed_resources = Some(obs.clone());
+                existing.resources = obs;
+            }
+            if existing.command_endpoint.is_none() {
+                existing.command_endpoint = command_endpoint;
+            }
+            return Ok(existing.clone());
+        }
+        guard.insert(instance_id.to_string(), recovered.clone());
+        Ok(recovered)
     }
 
     fn session(&self, sandbox_id: &str) -> Option<NamespaceSession> {
@@ -510,6 +569,8 @@ struct NamespaceInstanceEnvelope {
     #[serde(default)]
     instance_id: Option<String>,
     #[serde(default)]
+    applications: Vec<NamespaceResponseApplication>,
+    #[serde(default)]
     shape: Option<NamespaceResponseShape>,
     #[serde(default)]
     metadata: Option<NamespaceInstanceMeta>,
@@ -524,8 +585,30 @@ struct NamespaceInstanceMeta {
     instance_id: String,
     #[serde(default, alias = "status")]
     lifecycle: Option<String>,
+    #[serde(
+        default,
+        alias = "failure_reason",
+        alias = "error_message",
+        alias = "error"
+    )]
+    failure_reason: Option<String>,
+    #[serde(default)]
+    applications: Vec<NamespaceResponseApplication>,
     #[serde(default)]
     shape: Option<NamespaceResponseShape>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NamespaceResponseApplication {
+    #[serde(default)]
+    name: String,
+    #[serde(default, alias = "state")]
+    status: Option<String>,
+    #[serde(default, alias = "exit_code")]
+    exit_code: Option<i32>,
+    #[serde(default, alias = "failure_reason", alias = "reason")]
+    error: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -598,39 +681,39 @@ fn provisioned_namespace_resources(requested: &ResourceSpec) -> ResourceSpec {
     }
 }
 
-fn extract_resources_from_envelope(
-    env: &NamespaceInstanceEnvelope,
-    fallback: &ResourceSpec,
-) -> ResourceSpec {
+fn parse_partial_namespace_resources(env: &NamespaceInstanceEnvelope) -> PartialNamespaceResources {
     let shape = env
         .metadata
         .as_ref()
         .and_then(|m| m.shape.as_ref())
         .or(env.shape.as_ref());
-    match shape {
-        Some(s) => {
-            let vcpu = s
-                .virtual_cpu
-                .filter(|&v| v > 0)
-                .map(|v| f64::from(v.max(MIN_MACOS_VCPU)))
-                .unwrap_or_else(|| fallback.vcpu.max(f64::from(MIN_MACOS_VCPU)));
-            let memory_mb = s
-                .memory_megabytes
-                .filter(|&m| m > 0)
-                .map(|m| m.max(MIN_MACOS_MEMORY_MB))
-                .unwrap_or_else(|| fallback.memory_mb.max(MIN_MACOS_MEMORY_MB));
-            ResourceSpec {
-                vcpu,
-                memory_mb,
-                disk_mb: fallback.disk_mb,
-            }
-        }
-        None => ResourceSpec {
-            vcpu: fallback.vcpu.max(f64::from(MIN_MACOS_VCPU)),
-            memory_mb: fallback.memory_mb.max(MIN_MACOS_MEMORY_MB),
-            disk_mb: fallback.disk_mb,
-        },
+    PartialNamespaceResources {
+        vcpu: shape
+            .and_then(|s| s.virtual_cpu)
+            .filter(|&v| v > 0)
+            .map(f64::from),
+        memory_mb: shape.and_then(|s| s.memory_megabytes).filter(|&m| m > 0),
+        disk_mb: None,
     }
+}
+
+fn extract_observed_resources_from_envelope(
+    env: &NamespaceInstanceEnvelope,
+    known: Option<&ResourceSpec>,
+) -> Option<ResourceSpec> {
+    let mut acc = known
+        .map(PartialNamespaceResources::from_spec)
+        .unwrap_or_default();
+    acc.merge_from(parse_partial_namespace_resources(env));
+    acc.resolve()
+}
+
+fn extract_resources_from_envelope(
+    env: &NamespaceInstanceEnvelope,
+    fallback: &ResourceSpec,
+) -> ResourceSpec {
+    extract_observed_resources_from_envelope(env, Some(fallback))
+        .unwrap_or_else(|| fallback.clone())
 }
 
 fn normalize_endpoint(raw: Option<String>) -> Option<String> {
@@ -708,11 +791,7 @@ fn rewrite_macos_workspace_arg(arg: &str) -> String {
             out.push_str(MACOS_WORKSPACE_ROOT);
             cursor = after_idx;
         } else {
-            let step = arg[idx..]
-                .chars()
-                .next()
-                .map(char::len_utf8)
-                .unwrap_or(1);
+            let step = arg[idx..].chars().next().map(char::len_utf8).unwrap_or(1);
             out.push_str(&arg[cursor..idx + step]);
             cursor = idx + step;
         }
@@ -741,6 +820,135 @@ fn map_namespace_state(raw: Option<&str>) -> SandboxState {
         }
         _ => SandboxState::Failed,
     }
+}
+
+fn resolve_namespace_status_and_diagnostics(
+    mode: WorkloadMode,
+    lifecycle: Option<&str>,
+    env: &NamespaceInstanceEnvelope,
+) -> (SandboxState, Option<i32>, Option<FailureCode>) {
+    let vm_state = map_namespace_state(lifecycle);
+    let has_oom_hint = |raw: &str| {
+        let lower = raw.to_ascii_lowercase();
+        lower.contains("oom") || lower.contains("out of memory") || lower.contains("out-of-memory")
+    };
+    let has_image_pull_hint = |raw: &str| {
+        let lower = raw.to_ascii_lowercase();
+        lower.contains("image_pull")
+            || lower.contains("image pull")
+            || lower.contains("pull image")
+            || lower.contains("manifest unknown")
+            || lower.contains("image not found")
+    };
+    let meta_reason = env
+        .metadata
+        .as_ref()
+        .and_then(|m| m.failure_reason.as_deref());
+    let apps = env
+        .metadata
+        .as_ref()
+        .map(|m| m.applications.as_slice())
+        .filter(|a| !a.is_empty())
+        .unwrap_or(env.applications.as_slice());
+
+    let classify_fail = |ec: Option<i32>| {
+        let app_has_oom = apps.iter().any(|a| {
+            a.status.as_deref().is_some_and(has_oom_hint)
+                || a.error.as_deref().is_some_and(has_oom_hint)
+        });
+        let app_has_pull = apps.iter().any(|a| {
+            a.status.as_deref().is_some_and(has_image_pull_hint)
+                || a.error.as_deref().is_some_and(has_image_pull_hint)
+        });
+        if ec == Some(137)
+            || lifecycle.is_some_and(has_oom_hint)
+            || meta_reason.is_some_and(has_oom_hint)
+            || app_has_oom
+        {
+            FailureCode::OomKilled
+        } else if lifecycle.is_some_and(has_image_pull_hint)
+            || meta_reason.is_some_and(has_image_pull_hint)
+            || app_has_pull
+        {
+            FailureCode::ImagePullFailed
+        } else if mode == WorkloadMode::Worker {
+            FailureCode::WorkerEntrypointFailed
+        } else {
+            FailureCode::Provider5xx
+        }
+    };
+
+    if mode == WorkloadMode::Worker {
+        if let Some(app) = apps
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case("hourglass-worker"))
+            .or_else(|| apps.first())
+        {
+            let app_status = app
+                .status
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_ascii_uppercase());
+            let app_is_active = matches!(
+                app_status.as_deref(),
+                Some(
+                    "RUNNING"
+                        | "READY"
+                        | "STARTING"
+                        | "PENDING"
+                        | "CREATED"
+                        | "PULLING"
+                        | "ACCEPTED"
+                )
+            );
+            let app_is_explicit_fail = matches!(
+                app_status.as_deref(),
+                Some(
+                    "FAILED"
+                        | "CRASHED"
+                        | "ERROR"
+                        | "OOM_KILLED"
+                        | "KILLED"
+                        | "IMAGE_PULL_BACKOFF"
+                        | "ERR_IMAGE_PULL"
+                )
+            );
+            let app_is_terminal_exit = matches!(
+                app_status.as_deref(),
+                Some("EXITED" | "STOPPED" | "COMPLETED" | "SUCCEEDED" | "TERMINATED" | "FINISHED")
+            );
+            let app_error_present = app
+                .error
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|e| !e.is_empty());
+
+            if app_is_explicit_fail
+                || (!app_is_active && (app.exit_code.is_some_and(|c| c != 0) || app_error_present))
+            {
+                let ec = app.exit_code;
+                return (SandboxState::Failed, ec, Some(classify_fail(ec)));
+            }
+            if (app_is_terminal_exit && app.exit_code.unwrap_or(0) == 0 && !app_error_present)
+                || (app_status.is_none() && app.exit_code == Some(0) && !app_error_present)
+            {
+                let ec = app.exit_code.or(Some(0));
+                if vm_state == SandboxState::Failed {
+                    return (SandboxState::Failed, ec, Some(classify_fail(ec)));
+                }
+                return (SandboxState::Stopped, ec, None);
+            }
+        }
+    }
+
+    let ec = if vm_state == SandboxState::Running {
+        None
+    } else {
+        apps.first().and_then(|a| a.exit_code)
+    };
+    let fc = (vm_state == SandboxState::Failed).then(|| classify_fail(ec));
+    (vm_state, ec, fc)
 }
 
 #[async_trait]
@@ -859,7 +1067,8 @@ impl SandboxProvider for NamespaceProvider {
         if !response.status().is_success() {
             let code = response.status().as_u16();
             let _ = response.bytes().await;
-            let hg_err = map_upstream_http_status(PROVIDER_ID, code, None, DiagnosticStep::Provision);
+            let hg_err =
+                map_upstream_http_status(PROVIDER_ID, code, None, DiagnosticStep::Provision);
             return Err(self.attach_failure_receipt(
                 hg_err,
                 None,
@@ -878,10 +1087,7 @@ impl SandboxProvider for NamespaceProvider {
             self.attach_failure_receipt(err, None, req.mode, operation, &effective_resources)
         })?;
         effective_resources = extract_resources_from_envelope(&created, &effective_resources);
-        let mut lifecycle = created
-            .metadata
-            .as_ref()
-            .and_then(|m| m.lifecycle.clone());
+        let mut lifecycle = created.metadata.as_ref().and_then(|m| m.lifecycle.clone());
         let mut command_endpoint = normalize_endpoint(
             created
                 .extended_metadata
@@ -909,7 +1115,10 @@ impl SandboxProvider for NamespaceProvider {
 
         // Wait synchronously until the Apple Silicon macOS VM reaches RUNNING/READY.
         if !matches!(
-            lifecycle.as_deref().map(|s| s.to_ascii_uppercase()).as_deref(),
+            lifecycle
+                .as_deref()
+                .map(|s| s.to_ascii_uppercase())
+                .as_deref(),
             Some("READY") | Some("RUNNING")
         ) {
             let wait_url = format!("{base_url}{WAIT_INSTANCE_SYNC_PATH}");
@@ -953,6 +1162,8 @@ impl SandboxProvider for NamespaceProvider {
                     mode: req.mode,
                     command_endpoint,
                     resources: effective_resources.clone(),
+                    partial_resources: PartialNamespaceResources::from_spec(&effective_resources),
+                    observed_resources: Some(effective_resources.clone()),
                     guest_env: guest_env_ref.clone(),
                     created_at: Instant::now(),
                 },
@@ -1247,7 +1458,8 @@ impl SandboxProvider for NamespaceProvider {
             ));
         }
 
-        let decoded_stdout = String::from_utf8_lossy(&decode_connect_bytes_field(&parsed.stdout)).into_owned();
+        let decoded_stdout =
+            String::from_utf8_lossy(&decode_connect_bytes_field(&parsed.stdout)).into_owned();
         let trimmed: String = decoded_stdout
             .chars()
             .filter(|c| !c.is_ascii_whitespace())
@@ -1333,8 +1545,7 @@ impl SandboxProvider for NamespaceProvider {
             .send()
             .await
             .map_err(|err| {
-                let hg_err =
-                    map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Status);
+                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Status);
                 self.attach_failure_receipt(
                     hg_err,
                     Some(sandbox_id.to_string()),
@@ -1376,38 +1587,76 @@ impl SandboxProvider for NamespaceProvider {
                 &resources_spec,
             )
         })?;
-        resources_spec = extract_resources_from_envelope(&parsed, &resources_spec);
+        let parsed_partial = parse_partial_namespace_resources(&parsed);
+        let mut partial_acc = session
+            .as_ref()
+            .map(|s| s.partial_resources)
+            .unwrap_or_default();
+        partial_acc.merge_from(parsed_partial);
+        let observed_resources = partial_acc.resolve();
+        resources_spec = observed_resources
+            .clone()
+            .unwrap_or_else(|| extract_resources_from_envelope(&parsed, &resources_spec));
         let lifecycle = parsed.metadata.as_ref().and_then(|m| m.lifecycle.clone());
         let recovered_endpoint = normalize_endpoint(
             parsed
                 .extended_metadata
-                .and_then(|em| em.command_service_endpoint),
+                .as_ref()
+                .and_then(|em| em.command_service_endpoint.clone()),
         );
-        if session.is_none() {
-            self.sessions
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .entry(sandbox_id.to_string())
-                .or_insert_with(|| NamespaceSession {
-                    mode,
-                    command_endpoint: recovered_endpoint,
-                    resources: resources_spec.clone(),
-                    guest_env: BTreeMap::new(),
-                    created_at: Instant::now(),
-                });
+        let final_observed_resources = {
+            let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = guard.get_mut(sandbox_id) {
+                existing.partial_resources.merge_from(parsed_partial);
+                if let Some(obs) = existing.partial_resources.resolve() {
+                    existing.observed_resources = Some(obs.clone());
+                    existing.resources = obs;
+                } else {
+                    existing.resources = resources_spec.clone();
+                }
+                if existing.command_endpoint.is_none() {
+                    existing.command_endpoint = recovered_endpoint;
+                }
+                existing.observed_resources.clone()
+            } else {
+                guard.insert(
+                    sandbox_id.to_string(),
+                    NamespaceSession {
+                        mode,
+                        command_endpoint: recovered_endpoint,
+                        resources: resources_spec.clone(),
+                        partial_resources: partial_acc,
+                        observed_resources: observed_resources.clone(),
+                        guest_env: BTreeMap::new(),
+                        created_at: Instant::now(),
+                    },
+                );
+                observed_resources
+            }
+        };
+        if let Some(ref obs) = final_observed_resources {
+            resources_spec = obs.clone();
         }
         let active_ms = session
             .as_ref()
             .map(|s| elapsed_ms(s.created_at).max(1))
             .unwrap_or(1);
+        let (state, exit_code, failure_code) =
+            resolve_namespace_status_and_diagnostics(mode, lifecycle.as_deref(), &parsed);
+        let outcome = match failure_code {
+            Some(code) => ReceiptOutcome::failure(code, DiagnosticStep::Status),
+            None => ReceiptOutcome::success(),
+        };
         let status_out = SandboxStatus {
             sandbox_id: sandbox_id.to_string(),
             provider_id: PROVIDER_ID.to_string(),
             mode,
-            state: map_namespace_state(lifecycle.as_deref()),
-            exit_code: None,
+            state,
+            exit_code,
             active_duration_ms: Some(active_ms),
-            failure_code: None,
+            failure_code,
+            resources: final_observed_resources,
+            peak_memory_mb: None,
         };
         let timings = ReceiptTimings {
             active_duration_ms: Some(active_ms),
@@ -1421,7 +1670,7 @@ impl SandboxProvider for NamespaceProvider {
             &resources_spec,
             active_ms,
             timings,
-            ReceiptOutcome::success(),
+            outcome,
         );
         Ok(OutcomeEnvelope::new(status_out, receipt))
     }
@@ -1430,19 +1679,22 @@ impl SandboxProvider for NamespaceProvider {
         &self,
         sandbox_id: &str,
     ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError> {
-        let resources_spec = self
-            .session(sandbox_id)
+        let session = self.session(sandbox_id);
+        let known_resources = session.as_ref().and_then(|s| s.observed_resources.clone());
+        let resources_spec = session
             .map(|s| s.resources)
             .unwrap_or_else(default_namespace_resources);
-        require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Drain).map_err(|err| {
-            self.attach_failure_receipt(
-                err,
-                Some(sandbox_id.to_string()),
-                WorkloadMode::Worker,
-                SandboxOperation::Drain,
-                &resources_spec,
-            )
-        })?;
+        require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Drain).map_err(
+            |err| {
+                self.attach_failure_receipt(
+                    err,
+                    Some(sandbox_id.to_string()),
+                    WorkloadMode::Worker,
+                    SandboxOperation::Drain,
+                    &resources_spec,
+                )
+            },
+        )?;
 
         let (token, base_url, _) = self.resolve_creds(
             Some(sandbox_id.to_string()),
@@ -1463,8 +1715,7 @@ impl SandboxProvider for NamespaceProvider {
             .send()
             .await
             .map_err(|err| {
-                let hg_err =
-                    map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Drain);
+                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Drain);
                 self.attach_failure_receipt(
                     hg_err,
                     Some(sandbox_id.to_string()),
@@ -1501,6 +1752,8 @@ impl SandboxProvider for NamespaceProvider {
             exit_code: None,
             active_duration_ms: None,
             failure_code: None,
+            resources: known_resources,
+            peak_memory_mb: None,
         };
         let timings = ReceiptTimings {
             drain_ms: Some(drain_ms),
@@ -1575,7 +1828,8 @@ impl SandboxProvider for NamespaceProvider {
         if !response.status().is_success() {
             let code = response.status().as_u16();
             let body = response.bytes().await.unwrap_or_default();
-            if session.is_some() && (code == 404 || (code < 500 && is_connect_not_found_body(&body)))
+            if session.is_some()
+                && (code == 404 || (code < 500 && is_connect_not_found_body(&body)))
             {
                 confirmed_destroyed = true;
             } else {
@@ -1730,16 +1984,16 @@ mod tests {
     use super::*;
     use crate::config::HourglassConfig;
     use crate::conformance::{
-        DEFAULT_CANARY_SECRET, assert_error_no_canary_leak, assert_no_canary_leak,
-        run_command_conformance, run_worker_conformance,
+        assert_error_no_canary_leak, assert_no_canary_leak, run_command_conformance,
+        run_worker_conformance, DEFAULT_CANARY_SECRET,
     };
     use crate::router::filter_eligible_providers;
     use crate::traits::EnvConfigCredentialSource;
     use crate::types::CapabilityRequirements;
     use serde_json::json;
     use std::collections::HashSet;
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
     use wiremock::matchers::{bearer_token, header, method, path};
     use wiremock::{Mock, MockServer, Request as WireRequest, Respond, ResponseTemplate};
 
@@ -1749,11 +2003,10 @@ mod tests {
         let mut cfg = HourglassConfig::default();
         cfg.providers.namespace.enabled = true;
         cfg.providers.namespace.api_base_url = Some(base_url);
-        let env_map = BTreeMap::from([(
-            "NAMESPACE_API_TOKEN".to_string(),
-            TEST_NS_TOKEN.to_string(),
-        )]);
-        let creds = Arc::new(EnvConfigCredentialSource::with_env_map(cfg.clone(), env_map).unwrap());
+        let env_map =
+            BTreeMap::from([("NAMESPACE_API_TOKEN".to_string(), TEST_NS_TOKEN.to_string())]);
+        let creds =
+            Arc::new(EnvConfigCredentialSource::with_env_map(cfg.clone(), env_map).unwrap());
         NamespaceProvider::with_config(
             creds,
             cfg.providers.namespace,
@@ -1955,7 +2208,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn namespace_create_enforces_egress_policy_worker_applications_and_provisioned_shape_costs() {
+    async fn namespace_create_enforces_egress_policy_worker_applications_and_provisioned_shape_costs(
+    ) {
         let server = MockServer::start().await;
         let captured_creates: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
         let seq = Arc::new(AtomicUsize::new(0));
@@ -1980,7 +2234,10 @@ mod tests {
         Mock::given(method("POST"))
             .and(path(CREATE_INSTANCE_PATH))
             .and(bearer_token(TEST_NS_TOKEN))
-            .respond_with(CaptureCreate(Arc::clone(&captured_creates), Arc::clone(&seq)))
+            .respond_with(CaptureCreate(
+                Arc::clone(&captured_creates),
+                Arc::clone(&seq),
+            ))
             .mount(&server)
             .await;
 
@@ -1992,7 +2249,10 @@ mod tests {
         let default_req = CreateSandboxRequest::command("macos-sequoia-xcode:latest");
         assert_eq!(default_req.resources.vcpu, 1.0);
         assert_eq!(default_req.resources.memory_mb, 512);
-        let created_none = provider.create(&default_req).await.expect("create egress=none");
+        let created_none = provider
+            .create(&default_req)
+            .await
+            .expect("create egress=none");
         assert_eq!(created_none.receipt.resources.vcpu, 6.0);
         assert_eq!(created_none.receipt.resources.memory_mb, 14_336);
         let prov_ms = created_none.receipt.timings.provision_ms.unwrap();
@@ -2015,12 +2275,18 @@ mod tests {
             ],
         );
         worker_req.egress = EgressPolicy::Full;
-        worker_req.env.insert("RUNNER_QUEUE_SECRET", "guest_secret_val_99");
+        worker_req
+            .env
+            .insert("RUNNER_QUEUE_SECRET", "guest_secret_val_99");
         let created_worker = provider
             .spawn_worker(&worker_req)
             .await
             .expect("spawn_worker egress=full");
-        assert_no_canary_leak(&created_worker, "guest_secret_val_99", "worker create envelope");
+        assert_no_canary_leak(
+            &created_worker,
+            "guest_secret_val_99",
+            "worker create envelope",
+        );
         assert_eq!(created_worker.receipt.resources.vcpu, 6.0);
         assert_eq!(created_worker.receipt.resources.memory_mb, 14_336);
 
@@ -2116,9 +2382,8 @@ mod tests {
                             "metadata": { "instanceId": "nsc_teardown_01", "status": st }
                         }))
                     }
-                    DescribeBehavior::Http500 => ResponseTemplate::new(500).set_body_string(
-                        format!("internal upstream error token={TEST_NS_TOKEN}"),
-                    ),
+                    DescribeBehavior::Http500 => ResponseTemplate::new(500)
+                        .set_body_string(format!("internal upstream error token={TEST_NS_TOKEN}")),
                     DescribeBehavior::DestroyingThenDestroyed => {
                         let st = if n == 0 { "DESTROYING" } else { "DESTROYED" };
                         ResponseTemplate::new(200).set_body_json(json!({
@@ -2235,7 +2500,10 @@ mod tests {
                     .cloned()
                     .and_then(|e| serde_json::from_value(e).ok())
                     .unwrap_or_default();
-                self.cmds.lock().unwrap().push((cmd.clone(), env_map.clone()));
+                self.cmds
+                    .lock()
+                    .unwrap()
+                    .push((cmd.clone(), env_map.clone()));
 
                 // 1. write_file command
                 if cmd.contains("printf '%s' ") && cmd.contains("base64") {
@@ -2334,7 +2602,10 @@ mod tests {
         // Exec #1: explicit `cwd = Some("/workspace")` reading relative `input.txt`
         let mut exec_cwd = ExecRequest::new(["cat", "input.txt"]);
         exec_cwd.cwd = Some("/workspace".to_string());
-        let out_cwd = provider.exec(&id, &exec_cwd).await.expect("exec in /workspace");
+        let out_cwd = provider
+            .exec(&id, &exec_cwd)
+            .await
+            .expect("exec in /workspace");
         assert_eq!(out_cwd.data.exit_code, 0);
         assert_eq!(out_cwd.data.stdout, b"hello-unified-workspace");
 
@@ -2357,7 +2628,9 @@ mod tests {
             Some("/private/tmp/hourglass-workspace")
         );
         // Verify standalone `/workspace/input.txt` was rewritten while `/Users/runner/workspace` and `/workspaces/other` stayed intact.
-        assert!(cmds[2].0.contains("/private/tmp/hourglass-workspace/input.txt"));
+        assert!(cmds[2]
+            .0
+            .contains("/private/tmp/hourglass-workspace/input.txt"));
         assert!(cmds[2].0.contains("/Users/runner/workspace"));
         assert!(cmds[2].0.contains("/workspaces/other"));
 
@@ -2442,5 +2715,75 @@ mod tests {
         assert_eq!(exec_out.data.stdout, b"from-dedicated-cmd-endpoint");
         assert_eq!(exec_out.receipt.resources.vcpu, 8.0);
         assert_eq!(exec_out.receipt.resources.memory_mb, 16_384);
+    }
+
+    #[tokio::test]
+    async fn namespace_preserves_sub_floor_observed_shape_for_complete_and_split_partial_polls() {
+        let server = MockServer::start().await;
+        let split_shape: Arc<Mutex<serde_json::Value>> =
+            Arc::new(Mutex::new(json!({ "virtualCpu": 4 })));
+
+        struct SplitDescribeResponder(Arc<Mutex<serde_json::Value>>);
+        impl Respond for SplitDescribeResponder {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                if body["instanceId"] == "nsc_cold_sub_floor" {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "metadata": {
+                            "instanceId": "nsc_cold_sub_floor",
+                            "status": "READY",
+                            "shape": { "virtualCpu": 2, "memoryMegabytes": 8_192 }
+                        }
+                    }))
+                } else {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "metadata": {
+                            "instanceId": "nsc_split_sub_floor",
+                            "status": "READY",
+                            "shape": self.0.lock().unwrap().clone()
+                        }
+                    }))
+                }
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path(DESCRIBE_INSTANCE_PATH))
+            .and(bearer_token(TEST_NS_TOKEN))
+            .respond_with(SplitDescribeResponder(Arc::clone(&split_shape)))
+            .mount(&server)
+            .await;
+
+        let provider = build_test_provider(server.uri());
+
+        // 1. Complete sub-floor observation (`2 vCPU / 8,192 MiB`) on cold attachment is reported
+        //    verbatim without clamping up to the `6 vCPU / 14,336 MiB` outbound provisioning floor.
+        let cold_full = provider
+            .status("nsc_cold_sub_floor")
+            .await
+            .expect("cold full sub-floor status");
+        assert_eq!(
+            cold_full.data.resources,
+            Some(ResourceSpec::new(2.0, 8_192))
+        );
+        assert_eq!(cold_full.receipt.resources.vcpu, 2.0);
+        assert_eq!(cold_full.receipt.resources.memory_mb, 8_192);
+
+        // 2. Split partial sub-floor observations (`virtualCpu: 4` then `memoryMegabytes: 8_192`)
+        //    stay `None` until both dimensions arrive, then resolve to exact `4.0 vCPU / 8,192 MiB`.
+        let split_1 = provider
+            .status("nsc_split_sub_floor")
+            .await
+            .expect("split poll 1");
+        assert_eq!(split_1.data.resources, None);
+
+        *split_shape.lock().unwrap() = json!({ "memoryMegabytes": 8_192 });
+        let split_2 = provider
+            .status("nsc_split_sub_floor")
+            .await
+            .expect("split poll 2");
+        assert_eq!(split_2.data.resources, Some(ResourceSpec::new(4.0, 8_192)));
+        assert_eq!(split_2.receipt.resources.vcpu, 4.0);
+        assert_eq!(split_2.receipt.resources.memory_mb, 8_192);
     }
 }

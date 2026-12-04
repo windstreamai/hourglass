@@ -40,6 +40,7 @@ const DEFAULT_PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(50);
 struct TensorlakeSession {
     proxy_url: String,
     resources: ResourceSpec,
+    resources_known: bool,
     created_at: Instant,
 }
 
@@ -298,6 +299,7 @@ impl TensorlakeProvider {
         let recovered = TensorlakeSession {
             proxy_url,
             resources: fallback_resources,
+            resources_known: false,
             created_at: Instant::now(),
         };
 
@@ -509,7 +511,8 @@ impl SandboxProvider for TensorlakeProvider {
         if !response.status().is_success() {
             let code = response.status().as_u16();
             let _ = response.bytes().await;
-            let hg_err = map_upstream_http_status(PROVIDER_ID, code, None, DiagnosticStep::Provision);
+            let hg_err =
+                map_upstream_http_status(PROVIDER_ID, code, None, DiagnosticStep::Provision);
             return Err(self.attach_failure_receipt(
                 hg_err,
                 None,
@@ -560,6 +563,11 @@ impl SandboxProvider for TensorlakeProvider {
             })
             .unwrap_or_else(|| format!("https://{}.{sandbox_domain}", created.id));
 
+        let allocated_resources = ResourceSpec {
+            vcpu: payload.cpus,
+            memory_mb: payload.memory_mb,
+            disk_mb: None,
+        };
         let provision_ms = elapsed_ms(started).max(1);
         self.sessions
             .write()
@@ -568,7 +576,8 @@ impl SandboxProvider for TensorlakeProvider {
                 created.id.clone(),
                 TensorlakeSession {
                     proxy_url,
-                    resources: req.resources.clone(),
+                    resources: allocated_resources.clone(),
+                    resources_known: true,
                     created_at: Instant::now(),
                 },
             );
@@ -589,7 +598,7 @@ impl SandboxProvider for TensorlakeProvider {
             WorkloadMode::Command,
             SandboxOperation::Create,
             true,
-            &req.resources,
+            &allocated_resources,
             provision_ms,
             timings,
             ReceiptOutcome::success(),
@@ -723,8 +732,12 @@ impl SandboxProvider for TensorlakeProvider {
                     let mut confirmed_exit = initial_exit;
 
                     let follow_url = format!("{proxy_url}/api/v1/processes/{pid}/output/follow");
-                    if let Ok(follow_resp) =
-                        self.http.get(&follow_url).bearer_auth(&api_key).send().await
+                    if let Ok(follow_resp) = self
+                        .http
+                        .get(&follow_url)
+                        .bearer_auth(&api_key)
+                        .send()
+                        .await
                     {
                         if follow_resp.status().is_success() {
                             if let Ok(text) = follow_resp.text().await {
@@ -880,7 +893,9 @@ impl SandboxProvider for TensorlakeProvider {
                     })?;
                     Ok((code, out_buf, err_buf))
                 }
-                (None, None, Some(code)) => Ok((code, String::new(), parsed.stderr.unwrap_or_default())),
+                (None, None, Some(code)) => {
+                    Ok((code, String::new(), parsed.stderr.unwrap_or_default()))
+                }
                 (_, None, None) => Err(HourglassError::provider(
                     PROVIDER_ID,
                     FailureCode::Provider5xx,
@@ -1026,8 +1041,7 @@ impl SandboxProvider for TensorlakeProvider {
             .send()
             .await
             .map_err(|err| {
-                let hg_err =
-                    map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::FileIo);
+                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::FileIo);
                 self.attach_failure_receipt(
                     hg_err,
                     Some(sandbox_id.to_string()),
@@ -1132,8 +1146,7 @@ impl SandboxProvider for TensorlakeProvider {
             .send()
             .await
             .map_err(|err| {
-                let hg_err =
-                    map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::FileIo);
+                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::FileIo);
                 self.attach_failure_receipt(
                     hg_err,
                     Some(sandbox_id.to_string()),
@@ -1165,8 +1178,7 @@ impl SandboxProvider for TensorlakeProvider {
             .bytes()
             .await
             .map_err(|err| {
-                let hg_err =
-                    map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::FileIo);
+                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::FileIo);
                 self.attach_failure_receipt(
                     hg_err,
                     Some(sandbox_id.to_string()),
@@ -1234,8 +1246,7 @@ impl SandboxProvider for TensorlakeProvider {
             .send()
             .await
             .map_err(|err| {
-                let hg_err =
-                    map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Status);
+                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Status);
                 self.attach_failure_receipt(
                     hg_err,
                     Some(sandbox_id.to_string()),
@@ -1281,6 +1292,10 @@ impl SandboxProvider for TensorlakeProvider {
             .as_ref()
             .map(|s| elapsed_ms(s.created_at))
             .unwrap_or(0);
+        let known_resources = session
+            .as_ref()
+            .filter(|s| s.resources_known)
+            .map(|s| s.resources.clone());
         let status_out = SandboxStatus {
             sandbox_id: parsed.id,
             provider_id: PROVIDER_ID.to_string(),
@@ -1289,6 +1304,8 @@ impl SandboxProvider for TensorlakeProvider {
             exit_code: None,
             active_duration_ms: Some(active_ms),
             failure_code: None,
+            resources: known_resources,
+            peak_memory_mb: None,
         };
         let timings = ReceiptTimings {
             active_duration_ms: Some(active_ms),
@@ -1414,13 +1431,13 @@ mod tests {
     use super::*;
     use crate::config::HourglassConfig;
     use crate::conformance::{
-        DEFAULT_CANARY_SECRET, assert_error_no_canary_leak, assert_no_canary_leak,
-        run_command_conformance,
+        assert_error_no_canary_leak, assert_no_canary_leak, run_command_conformance,
+        DEFAULT_CANARY_SECRET,
     };
     use crate::traits::EnvConfigCredentialSource;
     use serde_json::json;
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
     use wiremock::matchers::{bearer_token, method, path};
     use wiremock::{Mock, MockServer, Request as WireRequest, Respond, ResponseTemplate};
 
@@ -1431,7 +1448,8 @@ mod tests {
         cfg.providers.tensorlake.enabled = true;
         cfg.providers.tensorlake.api_base_url = Some(uri.to_string());
         let env_map = BTreeMap::from([("TENSORLAKE_API_KEY".to_string(), TEST_TL_KEY.to_string())]);
-        let creds = Arc::new(EnvConfigCredentialSource::with_env_map(cfg.clone(), env_map).unwrap());
+        let creds =
+            Arc::new(EnvConfigCredentialSource::with_env_map(cfg.clone(), env_map).unwrap());
         TensorlakeProvider::with_config(
             creds,
             cfg.providers.tensorlake,
@@ -1552,7 +1570,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tensorlake_exec_rejects_unconfirmed_outcome_on_dropped_stream_and_honors_explicit_image() {
+    async fn tensorlake_exec_rejects_unconfirmed_outcome_on_dropped_stream_and_honors_explicit_image(
+    ) {
         let server = MockServer::start().await;
         let uri = server.uri();
         let seen_images: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
@@ -1697,7 +1716,10 @@ mod tests {
         poll_count.store(0, Ordering::SeqCst);
         *proc_mode.lock().unwrap() = "converge";
         let converged = provider
-            .exec("tl_exec_01", &ExecRequest::new(["/bin/sh", "-c", "exit 17"]))
+            .exec(
+                "tl_exec_01",
+                &ExecRequest::new(["/bin/sh", "-c", "exit 17"]),
+            )
             .await
             .expect("terminal exited status with exit_code must succeed");
         assert_eq!(converged.data.exit_code, 17);
@@ -1796,7 +1818,10 @@ mod tests {
         assert_eq!(fresh_provider.active_session_count(), 0);
 
         let exec_out = fresh_provider
-            .exec("tl_stateless_01", &ExecRequest::new(["/bin/sh", "-c", "echo ok"]))
+            .exec(
+                "tl_stateless_01",
+                &ExecRequest::new(["/bin/sh", "-c", "echo ok"]),
+            )
             .await
             .expect("exec recovers proxy URL on cache miss");
         assert_eq!(exec_out.data.stdout_utf8_lossy(), "recovered-tensorlake-ok");

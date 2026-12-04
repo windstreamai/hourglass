@@ -137,10 +137,7 @@ fn render_aligned_markdown_table(
 ) -> String {
     debug_assert_eq!(headers.len(), alignments.len());
 
-    let mut widths: Vec<usize> = headers
-        .iter()
-        .map(|h| h.chars().count().max(3))
-        .collect();
+    let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count().max(3)).collect();
 
     for row in rows {
         for (idx, cell) in row.iter().enumerate() {
@@ -236,6 +233,7 @@ fn format_os_environment(os: OsEnvironment) -> &'static str {
     match os {
         OsEnvironment::Linux => "linux",
         OsEnvironment::Macos => "macos",
+        OsEnvironment::Windows => "windows",
         OsEnvironment::IsolateRuntime => "isolate_runtime",
     }
 }

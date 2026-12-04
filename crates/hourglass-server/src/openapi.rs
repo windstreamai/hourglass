@@ -90,7 +90,7 @@ pub fn build_openapi_document() -> Value {
         "info": {
             "title": "Hourglass Sandbox Router API",
             "version": server_version(),
-            "description": "Capability-gated HTTP/SSE gateway for AI agent sandboxes across Docker, Fly Machines, E2B, Cloudflare Containers, Modal, Daytona, Blaxel, Tensorlake, Boat.dev, Namespace Cloud (macOS), and Smol Machines with scrubbed cost, latency, and reliability receipts.",
+            "description": "Capability-gated HTTP/SSE gateway for AI agent sandboxes across Docker, Fly Machines, E2B, Cloudflare Containers, Modal, Daytona (Linux & Windows), Blaxel, Tensorlake, Boat.dev, Namespace Cloud (macOS & Windows), and Smol Machines with scrubbed cost, latency, and reliability receipts.",
             "license": {
                 "name": "Apache-2.0",
                 "identifier": "Apache-2.0"
@@ -481,7 +481,7 @@ fn build_openapi_core_schemas() -> Value {
                 },
                 "OsEnvironment": {
                     "type": "string",
-                    "enum": ["linux", "macos", "isolate_runtime"]
+                    "enum": ["linux", "macos", "windows", "isolate_runtime"]
                 },
                 "IsolationTier": {
                     "type": "string",
@@ -769,7 +769,9 @@ fn build_openapi_core_schemas() -> Value {
                         "state": { "$ref": "#/components/schemas/SandboxState" },
                         "exit_code": { "type": "integer" },
                         "active_duration_ms": { "type": "integer" },
-                        "failure_code": { "$ref": "#/components/schemas/FailureCode" }
+                        "failure_code": { "$ref": "#/components/schemas/FailureCode" },
+                        "resources": { "$ref": "#/components/schemas/ResourceSpec" },
+                        "peak_memory_mb": { "type": "integer", "minimum": 0 }
                     }
                 },
                 "ExecHttpRequest": {
@@ -894,7 +896,8 @@ fn build_openapi_receipt_and_envelope_schemas() -> Value {
                         "memory_mb": { "type": "integer" },
                         "vcpu_seconds": { "type": "number" },
                         "memory_gb_seconds": { "type": "number" },
-                        "disk_gb_seconds": { "type": "number" }
+                        "disk_gb_seconds": { "type": "number" },
+                        "peak_memory_mb": { "type": "integer", "minimum": 0 }
                     }
                 },
                 "ReceiptCost": {
@@ -1021,6 +1024,7 @@ fn build_openapi_receipt_and_envelope_schemas() -> Value {
                         "teardown_ms": { "$ref": "#/components/schemas/LatencyStats" },
                         "total_vcpu_seconds": { "type": "number" },
                         "total_memory_gb_seconds": { "type": "number" },
+                        "max_peak_memory_mb": { "type": "integer", "minimum": 0 },
                         "total_catalog_estimated_cost_usd": { "type": "number" },
                         "total_provider_reported_cost_usd": { "type": ["number", "null"] },
                         "reported_cost_receipt_count": { "type": "integer", "minimum": 0 },

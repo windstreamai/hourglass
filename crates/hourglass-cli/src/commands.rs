@@ -17,6 +17,7 @@ use hourglass_core::adapters::blaxel::BlaxelProvider;
 use hourglass_core::adapters::boat::BoatProvider;
 use hourglass_core::adapters::cloudflare::CloudflareProvider;
 use hourglass_core::adapters::daytona::DaytonaProvider;
+use hourglass_core::adapters::daytona_windows::DaytonaWindowsProvider;
 use hourglass_core::adapters::docker::{
     CliDockerRuntime, DockerCommandFailure, DockerExecSpec, DockerProvider, DockerRuntime,
     PROVIDER_ID as DOCKER_PROVIDER_ID,
@@ -25,6 +26,7 @@ use hourglass_core::adapters::e2b::E2bProvider;
 use hourglass_core::adapters::fly::FlyProvider;
 use hourglass_core::adapters::modal::ModalProvider;
 use hourglass_core::adapters::namespace::NamespaceProvider;
+use hourglass_core::adapters::namespace_windows::NamespaceWindowsProvider;
 use hourglass_core::adapters::smolmachines::SmolMachinesProvider;
 use hourglass_core::adapters::tensorlake::TensorlakeProvider;
 use hourglass_core::router::SandboxRouter;
@@ -53,7 +55,7 @@ use crate::format::{
 pub const DEFAULT_CONFIG_PATH: &str = "hourglass.toml";
 
 /// Canonical built-in provider IDs in display order.
-pub const CANONICAL_PROVIDER_IDS: [&str; 11] = [
+pub const CANONICAL_PROVIDER_IDS: [&str; 13] = [
     "docker",
     "fly",
     "e2b",
@@ -65,6 +67,8 @@ pub const CANONICAL_PROVIDER_IDS: [&str; 11] = [
     "boat",
     "namespace",
     "smolmachines",
+    "namespace_windows",
+    "daytona_windows",
 ];
 
 const CLI_SANDBOX_STATE_FILENAME: &str = "cli_sandboxes.json";
@@ -128,6 +132,7 @@ impl From<CliIsolationTier> for IsolationTier {
 pub enum CliOsEnvironment {
     Linux,
     Macos,
+    Windows,
     IsolateRuntime,
 }
 
@@ -136,6 +141,7 @@ impl From<CliOsEnvironment> for OsEnvironment {
         match value {
             CliOsEnvironment::Linux => Self::Linux,
             CliOsEnvironment::Macos => Self::Macos,
+            CliOsEnvironment::Windows => Self::Windows,
             CliOsEnvironment::IsolateRuntime => Self::IsolateRuntime,
         }
     }
@@ -231,7 +237,7 @@ pub struct SandboxCreateArgs {
     #[arg(long, value_enum, value_name = "TIER")]
     pub min_isolation: Option<CliIsolationTier>,
 
-    /// Optional guest OS environment required by the Capability Gate (`linux`, `macos`, `isolate-runtime`).
+    /// Optional guest OS environment required by the Capability Gate (`linux`, `macos`, `windows`, `isolate-runtime`).
     #[arg(long, value_enum, value_name = "OS")]
     pub os: Option<CliOsEnvironment>,
 }
@@ -543,6 +549,8 @@ pub fn build_providers_report(
     probe_cfg.providers.boat.enabled = true;
     probe_cfg.providers.namespace.enabled = true;
     probe_cfg.providers.smolmachines.enabled = true;
+    probe_cfg.providers.namespace_windows.enabled = true;
+    probe_cfg.providers.daytona_windows.enabled = true;
 
     let probe_creds = match env_overrides {
         Some(map) => EnvConfigCredentialSource::with_env_map(probe_cfg, map)?,
@@ -561,6 +569,8 @@ pub fn build_providers_report(
         BoatProvider::default_capabilities(),
         NamespaceProvider::default_capabilities(),
         SmolMachinesProvider::default_capabilities(),
+        NamespaceWindowsProvider::default_capabilities(),
+        DaytonaWindowsProvider::default_capabilities(),
     ];
 
     let ctx = RequestAuthContext::default();
@@ -702,7 +712,13 @@ impl StatelessCliDockerProvider {
         &self,
         sandbox_id: &str,
         fallback_mode: WorkloadMode,
-    ) -> (String, WorkloadMode, ResourceSpec, u64) {
+    ) -> (
+        String,
+        WorkloadMode,
+        ResourceSpec,
+        Option<ResourceSpec>,
+        u64,
+    ) {
         if let Some(store) = &self.state_store {
             if let Some(rec) = store.get(sandbox_id) {
                 let cid = rec
@@ -711,13 +727,15 @@ impl StatelessCliDockerProvider {
                 let grace = rec
                     .drain_grace_secs
                     .unwrap_or(DEFAULT_DOCKER_DRAIN_GRACE_SECS);
-                return (cid, rec.mode, rec.resources, grace);
+                let known = Some(rec.resources.clone());
+                return (cid, rec.mode, rec.resources, known, grace);
             }
         }
         (
             sandbox_id.to_string(),
             fallback_mode,
             ResourceSpec::default(),
+            None,
             DEFAULT_DOCKER_DRAIN_GRACE_SECS,
         )
     }
@@ -730,10 +748,12 @@ impl StatelessCliDockerProvider {
         operation: SandboxOperation,
         resources_spec: &ResourceSpec,
         metered_ms: u64,
+        peak_memory_mb: Option<u64>,
         timings: ReceiptTimings,
         outcome: ReceiptOutcome,
     ) -> Receipt {
-        let resources = ReceiptResources::from_spec_and_duration_ms(resources_spec, metered_ms);
+        let resources = ReceiptResources::from_spec_and_duration_ms(resources_spec, metered_ms)
+            .with_peak_memory_mb(peak_memory_mb);
         let cost = self
             .catalog
             .as_ref()
@@ -784,6 +804,7 @@ impl StatelessCliDockerProvider {
             operation,
             resources_spec,
             metered_ms,
+            None,
             timings,
             err.to_receipt_outcome(),
         );
@@ -901,7 +922,7 @@ impl SandboxProvider for StatelessCliDockerProvider {
                 Err(_) => {}
             }
 
-            let (container_id, mode, resources, _) =
+            let (container_id, mode, resources, _, _) =
                 self.resolve_stateless_target(sandbox_id, WorkloadMode::Command);
             if mode != WorkloadMode::Command {
                 let err = HourglassError::config(ConfigErrorKind::UnsupportedWorkloadMode {
@@ -927,8 +948,8 @@ impl SandboxProvider for StatelessCliDockerProvider {
             let timeout =
                 Duration::from_millis(req.timeout_ms.unwrap_or(DEFAULT_DOCKER_EXEC_TIMEOUT_MS));
             let spec = DockerExecSpec {
-                docker_host,
-                container_id,
+                docker_host: docker_host.clone(),
+                container_id: container_id.clone(),
                 argv: req.argv.clone(),
                 cwd: req.cwd.clone(),
                 env: req.env.clone(),
@@ -940,12 +961,21 @@ impl SandboxProvider for StatelessCliDockerProvider {
             match self.runtime.exec_container(&spec).await {
                 Ok(res) => {
                     let exec_ms = (start.elapsed().as_millis() as u64).max(res.elapsed_ms);
+                    let peak_memory_mb = self
+                        .runtime
+                        .read_peak_memory_mb(
+                            &docker_host,
+                            &container_id,
+                            Duration::from_millis(DEFAULT_DOCKER_INSPECT_TIMEOUT_MS),
+                        )
+                        .await;
                     let receipt = self.make_receipt(
                         Some(sandbox_id.to_string()),
                         WorkloadMode::Command,
                         SandboxOperation::Exec,
                         &resources,
                         exec_ms.max(1),
+                        peak_memory_mb,
                         ReceiptTimings {
                             exec_ms: Some(exec_ms),
                             ..ReceiptTimings::default()
@@ -991,7 +1021,7 @@ impl SandboxProvider for StatelessCliDockerProvider {
                 Err(_) => {}
             }
 
-            let (container_id, mode, resources, _) =
+            let (container_id, mode, resources, _, _) =
                 self.resolve_stateless_target(sandbox_id, WorkloadMode::Command);
             if mode != WorkloadMode::Command {
                 let err = HourglassError::config(ConfigErrorKind::UnsupportedWorkloadMode {
@@ -1045,6 +1075,7 @@ impl SandboxProvider for StatelessCliDockerProvider {
                         SandboxOperation::WriteFile,
                         &resources,
                         file_io_ms.max(1),
+                        None,
                         ReceiptTimings {
                             file_io_ms: Some(file_io_ms),
                             ..ReceiptTimings::default()
@@ -1090,7 +1121,7 @@ impl SandboxProvider for StatelessCliDockerProvider {
                 Err(_) => {}
             }
 
-            let (container_id, mode, resources, _) =
+            let (container_id, mode, resources, _, _) =
                 self.resolve_stateless_target(sandbox_id, WorkloadMode::Command);
             if mode != WorkloadMode::Command {
                 let err = HourglassError::config(ConfigErrorKind::UnsupportedWorkloadMode {
@@ -1143,6 +1174,7 @@ impl SandboxProvider for StatelessCliDockerProvider {
                         SandboxOperation::ReadFile,
                         &resources,
                         file_io_ms.max(1),
+                        None,
                         ReceiptTimings {
                             file_io_ms: Some(file_io_ms),
                             ..ReceiptTimings::default()
@@ -1192,7 +1224,7 @@ impl SandboxProvider for StatelessCliDockerProvider {
                 Err(_) => {}
             }
 
-            let (container_id, mode, resources, _) =
+            let (container_id, mode, resources, known_resources, _) =
                 self.resolve_stateless_target(sandbox_id, WorkloadMode::Command);
             let docker_host = self.resolve_docker_host(
                 Some(sandbox_id.to_string()),
@@ -1223,6 +1255,14 @@ impl SandboxProvider for StatelessCliDockerProvider {
                     let failure_code = inspected.oom_killed.then_some(FailureCode::OomKilled);
                     let exit_code = (!inspected.running).then_some(inspected.exit_code);
                     let active_ms = inspected.active_duration_ms.unwrap_or(1);
+                    let peak_memory_mb = self
+                        .runtime
+                        .read_peak_memory_mb(
+                            &docker_host,
+                            &container_id,
+                            Duration::from_millis(DEFAULT_DOCKER_INSPECT_TIMEOUT_MS),
+                        )
+                        .await;
 
                     let status_out = SandboxStatus {
                         sandbox_id: sandbox_id.to_string(),
@@ -1232,6 +1272,8 @@ impl SandboxProvider for StatelessCliDockerProvider {
                         exit_code,
                         active_duration_ms: inspected.active_duration_ms,
                         failure_code,
+                        resources: known_resources,
+                        peak_memory_mb,
                     };
                     let receipt = self.make_receipt(
                         Some(sandbox_id.to_string()),
@@ -1239,6 +1281,7 @@ impl SandboxProvider for StatelessCliDockerProvider {
                         SandboxOperation::Status,
                         &resources,
                         active_ms.max(1),
+                        peak_memory_mb,
                         ReceiptTimings {
                             active_duration_ms: inspected.active_duration_ms,
                             ..ReceiptTimings::default()
@@ -1278,7 +1321,7 @@ impl SandboxProvider for StatelessCliDockerProvider {
                 Err(_) => {}
             }
 
-            let (container_id, mode, resources, drain_grace_secs) =
+            let (container_id, mode, resources, known_resources, drain_grace_secs) =
                 self.resolve_stateless_target(sandbox_id, WorkloadMode::Worker);
             if mode != WorkloadMode::Worker {
                 let err = HourglassError::config(ConfigErrorKind::UnsupportedWorkloadMode {
@@ -1301,6 +1344,14 @@ impl SandboxProvider for StatelessCliDockerProvider {
                 SandboxOperation::Drain,
                 &resources,
             )?;
+            let peak_memory_mb = self
+                .runtime
+                .read_peak_memory_mb(
+                    &docker_host,
+                    &container_id,
+                    Duration::from_millis(DEFAULT_DOCKER_INSPECT_TIMEOUT_MS),
+                )
+                .await;
             let timeout = Duration::from_secs(drain_grace_secs.saturating_add(10));
             let start = Instant::now();
             match self
@@ -1318,6 +1369,8 @@ impl SandboxProvider for StatelessCliDockerProvider {
                         exit_code: None,
                         active_duration_ms: None,
                         failure_code: None,
+                        resources: known_resources,
+                        peak_memory_mb,
                     };
                     let receipt = self.make_receipt(
                         Some(sandbox_id.to_string()),
@@ -1325,6 +1378,7 @@ impl SandboxProvider for StatelessCliDockerProvider {
                         SandboxOperation::Drain,
                         &resources,
                         drain_ms.max(1),
+                        peak_memory_mb,
                         ReceiptTimings {
                             drain_ms: Some(drain_ms),
                             ..ReceiptTimings::default()
@@ -1368,7 +1422,7 @@ impl SandboxProvider for StatelessCliDockerProvider {
                 Err(_) => {}
             }
 
-            let (container_id, mode, resources, _) =
+            let (container_id, mode, resources, _, _) =
                 self.resolve_stateless_target(sandbox_id, WorkloadMode::Command);
             let docker_host = self.resolve_docker_host(
                 Some(sandbox_id.to_string()),
@@ -1376,6 +1430,14 @@ impl SandboxProvider for StatelessCliDockerProvider {
                 SandboxOperation::Destroy,
                 &resources,
             )?;
+            let peak_memory_mb = self
+                .runtime
+                .read_peak_memory_mb(
+                    &docker_host,
+                    &container_id,
+                    Duration::from_millis(DEFAULT_DOCKER_INSPECT_TIMEOUT_MS),
+                )
+                .await;
             let start = Instant::now();
             match self
                 .runtime
@@ -1394,6 +1456,7 @@ impl SandboxProvider for StatelessCliDockerProvider {
                         SandboxOperation::Destroy,
                         &resources,
                         teardown_ms.max(1),
+                        peak_memory_mb,
                         ReceiptTimings {
                             teardown_ms: Some(teardown_ms),
                             ..ReceiptTimings::default()
@@ -1445,6 +1508,8 @@ pub fn build_cli_providers(
             "boat" => effective_cfg.providers.boat.enabled = true,
             "namespace" => effective_cfg.providers.namespace.enabled = true,
             "smolmachines" => effective_cfg.providers.smolmachines.enabled = true,
+            "namespace_windows" => effective_cfg.providers.namespace_windows.enabled = true,
+            "daytona_windows" => effective_cfg.providers.daytona_windows.enabled = true,
             other => {
                 return Err(HourglassError::config(ConfigErrorKind::UnknownProvider {
                     provider_id: other.to_string(),
@@ -1527,6 +1592,20 @@ pub fn build_cli_providers(
         providers.push(Arc::new(SmolMachinesProvider::with_config(
             Arc::clone(&creds),
             effective_cfg.providers.smolmachines.clone(),
+            Some(catalog.clone()),
+        )));
+    }
+    if effective_cfg.providers.namespace_windows.enabled {
+        providers.push(Arc::new(NamespaceWindowsProvider::with_config(
+            Arc::clone(&creds),
+            effective_cfg.providers.namespace_windows.clone(),
+            Some(catalog.clone()),
+        )));
+    }
+    if effective_cfg.providers.daytona_windows.enabled {
+        providers.push(Arc::new(DaytonaWindowsProvider::with_config(
+            Arc::clone(&creds),
+            effective_cfg.providers.daytona_windows.clone(),
             Some(catalog.clone()),
         )));
     }

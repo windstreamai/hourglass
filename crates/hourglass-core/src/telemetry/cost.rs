@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{PricingCatalog, ProviderRateCard};
 use crate::error::{ConfigErrorKind, FailureCode, HourglassError};
-use crate::types::{BillingModel, Receipt, ReceiptCost, ReceiptResources, ReceiptTimings};
+use crate::types::{
+    BillingModel, Receipt, ReceiptCost, ReceiptResources, ReceiptTimings, SandboxOperation,
+};
 
 /// Optional minimum billing floor applied during catalog cost estimation for providers
 /// that enforce minimum billable duration or per-operation minimum charges.
@@ -232,11 +234,114 @@ pub fn estimate_receipt_cost_with_floor(
         })
     })?;
 
-    let estimated = estimate_cost_usd(card, &receipt.resources, &receipt.timings, floor)?;
+    let zero_timings = ReceiptTimings::default();
+    let effective_timings = if (receipt.operation == SandboxOperation::Status
+        || (card.billing_model == BillingModel::Uptime
+            && matches!(
+                receipt.operation,
+                SandboxOperation::Destroy | SandboxOperation::Drain
+            )))
+        && receipt.resources.vcpu_seconds == 0.0
+        && receipt.resources.memory_gb_seconds == 0.0
+    {
+        &zero_timings
+    } else {
+        &receipt.timings
+    };
+    let estimated = estimate_cost_usd(card, &receipt.resources, effective_timings, floor)?;
     Ok(ReceiptCost {
         billing_model: card.billing_model,
         pricing_catalog_version: catalog.pricing_catalog_version.clone(),
         catalog_estimated_cost_usd: estimated,
         provider_reported_cost_usd: receipt.cost.provider_reported_cost_usd,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::DEFAULT_PRICING_CATALOG_VERSION;
+    use crate::types::{ReceiptOutcome, ResourceSpec, WorkloadMode};
+
+    #[test]
+    fn zero_delta_status_receipt_is_not_reinflated_from_cumulative_active_duration_ms() {
+        let catalog = PricingCatalog::builtin().expect("builtin pricing catalog");
+        let spec = ResourceSpec::new(2.0, 4_096);
+        let zero_resources = ReceiptResources::from_spec_and_duration_ms(&spec, 0);
+        let status_receipt = Receipt::new(
+            Some("sbx_status_zero_delta".to_string()),
+            "daytona_windows",
+            WorkloadMode::Command,
+            SandboxOperation::Status,
+            false,
+            ReceiptTimings {
+                active_duration_ms: Some(45_000),
+                ..ReceiptTimings::default()
+            },
+            zero_resources,
+            ReceiptCost {
+                billing_model: BillingModel::Uptime,
+                pricing_catalog_version: DEFAULT_PRICING_CATALOG_VERSION.to_string(),
+                catalog_estimated_cost_usd: 0.0,
+                provider_reported_cost_usd: None,
+            },
+            ReceiptOutcome::success(),
+        );
+
+        let cost = estimate_receipt_cost(&status_receipt, &catalog).expect("estimate status cost");
+        assert_eq!(cost.catalog_estimated_cost_usd, 0.0);
+    }
+
+    #[test]
+    fn zero_delta_uptime_destroy_and_drain_receipts_are_not_reinflated_from_stage_timings() {
+        let catalog = PricingCatalog::builtin().expect("builtin pricing catalog");
+        let mut dtn_spec = ResourceSpec::new(2.0, 8_192);
+        dtn_spec.disk_mb = Some(61_440);
+        let destroy_receipt = Receipt::new(
+            Some("sbx_destroy_zero_delta".to_string()),
+            "daytona_windows",
+            WorkloadMode::Worker,
+            SandboxOperation::Destroy,
+            false,
+            ReceiptTimings {
+                teardown_ms: Some(350),
+                ..ReceiptTimings::default()
+            },
+            ReceiptResources::from_spec_and_duration_ms(&dtn_spec, 0),
+            ReceiptCost {
+                billing_model: BillingModel::Uptime,
+                pricing_catalog_version: DEFAULT_PRICING_CATALOG_VERSION.to_string(),
+                catalog_estimated_cost_usd: 0.0,
+                provider_reported_cost_usd: None,
+            },
+            ReceiptOutcome::success(),
+        );
+        let destroy_cost =
+            estimate_receipt_cost(&destroy_receipt, &catalog).expect("estimate destroy cost");
+        assert_eq!(destroy_cost.catalog_estimated_cost_usd, 0.0);
+
+        let ns_spec = ResourceSpec::new(2.0, 4_096);
+        let drain_receipt = Receipt::new(
+            Some("sbx_drain_zero_delta".to_string()),
+            "namespace_windows",
+            WorkloadMode::Worker,
+            SandboxOperation::Drain,
+            false,
+            ReceiptTimings {
+                drain_ms: Some(210),
+                ..ReceiptTimings::default()
+            },
+            ReceiptResources::from_spec_and_duration_ms(&ns_spec, 0),
+            ReceiptCost {
+                billing_model: BillingModel::Uptime,
+                pricing_catalog_version: DEFAULT_PRICING_CATALOG_VERSION.to_string(),
+                catalog_estimated_cost_usd: 0.0,
+                provider_reported_cost_usd: None,
+            },
+            ReceiptOutcome::success(),
+        );
+        let drain_cost =
+            estimate_receipt_cost(&drain_receipt, &catalog).expect("estimate drain cost");
+        assert_eq!(drain_cost.catalog_estimated_cost_usd, 0.0);
+    }
 }

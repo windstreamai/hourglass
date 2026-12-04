@@ -11,10 +11,10 @@ pub mod types;
 
 pub use config::{
     BlaxelProviderConfig, BoatProviderConfig, CloudflareProviderConfig, DaytonaProviderConfig,
-    DockerProviderConfig, E2bProviderConfig, FlyProviderConfig, HourglassConfig,
-    ModalProviderConfig, NamespaceProviderConfig, PricingCatalog, ProviderRateCard,
-    ProvidersConfig, ServerConfig, SmolMachinesProviderConfig, TelemetryConfig, TelemetrySinkKind,
-    TensorlakeProviderConfig, DEFAULT_PRICING_CATALOG_VERSION,
+    DaytonaWindowsProviderConfig, DockerProviderConfig, E2bProviderConfig, FlyProviderConfig,
+    HourglassConfig, ModalProviderConfig, NamespaceProviderConfig, NamespaceWindowsProviderConfig,
+    PricingCatalog, ProviderRateCard, ProvidersConfig, ServerConfig, SmolMachinesProviderConfig,
+    TelemetryConfig, TelemetrySinkKind, TensorlakeProviderConfig, DEFAULT_PRICING_CATALOG_VERSION,
 };
 pub use error::{ConfigErrorKind, DiagnosticStep, FailureCode, FailureFamily, HourglassError};
 pub use router::{filter_eligible_providers, CheapestStrategy};

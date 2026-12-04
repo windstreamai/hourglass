@@ -66,6 +66,7 @@ struct SandboxSessionMeta {
     envd_base_url: String,
     envd_access_token: Option<String>,
     resources: ResourceSpec,
+    observed_resources: Option<ResourceSpec>,
     created_at: Instant,
 }
 
@@ -343,6 +344,8 @@ impl E2bProvider {
             exit_code: None,
             active_duration_ms: Some(active_duration_ms),
             failure_code: None,
+            resources: session.as_ref().and_then(|s| s.observed_resources.clone()),
+            peak_memory_mb: None,
         };
         let timings = ReceiptTimings {
             active_duration_ms: Some(active_duration_ms),
@@ -829,6 +832,19 @@ impl SandboxProvider for E2bProvider {
             created.domain.as_deref(),
         );
 
+        let observed_at_create = match (created.cpu_count, created.memory_mb) {
+            (Some(vcpu), Some(memory_mb)) if vcpu.is_finite() && vcpu > 0.0 && memory_mb > 0 => {
+                Some(ResourceSpec {
+                    vcpu,
+                    memory_mb,
+                    disk_mb: None,
+                })
+            }
+            _ => None,
+        };
+        let metered_resources = observed_at_create
+            .clone()
+            .unwrap_or_else(|| req.resources.clone());
         let session = SandboxSessionMeta {
             remote_sandbox_id: remote_sandbox_id.clone(),
             envd_base_url,
@@ -836,7 +852,8 @@ impl SandboxProvider for E2bProvider {
                 .envd_access_token
                 .map(|t| t.trim().to_string())
                 .filter(|t| !t.is_empty()),
-            resources: req.resources.clone(),
+            resources: metered_resources.clone(),
+            observed_resources: observed_at_create,
             created_at: Instant::now(),
         };
 
@@ -865,7 +882,7 @@ impl SandboxProvider for E2bProvider {
             WorkloadMode::Command,
             SandboxOperation::Create,
             cold_start,
-            &req.resources,
+            &metered_resources,
             provision_ms,
             timings,
             ReceiptOutcome::success(),
@@ -1395,13 +1412,27 @@ impl SandboxProvider for E2bProvider {
             })?;
 
         let state = map_e2b_sandbox_state(detail.state.as_deref());
-        let resources_spec = match (&session, detail.cpu_count, detail.memory_mb) {
-            (Some(s), _, _) => s.resources.clone(),
-            (None, Some(vcpu), Some(memory_mb)) if vcpu > 0.0 && memory_mb > 0 => {
-                ResourceSpec::new(vcpu, memory_mb)
+        let known_status_resources = match (detail.cpu_count, detail.memory_mb, &session) {
+            (Some(vcpu), Some(memory_mb), _) if vcpu.is_finite() && vcpu > 0.0 && memory_mb > 0 => {
+                let obs = ResourceSpec {
+                    vcpu,
+                    memory_mb,
+                    disk_mb: None,
+                };
+                let mut guard = self
+                    .sessions
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(existing) = guard.get_mut(sandbox_id) {
+                    existing.observed_resources = Some(obs.clone());
+                    existing.resources = obs.clone();
+                }
+                Some(obs)
             }
-            _ => fallback_resources,
+            (_, _, Some(s)) => s.observed_resources.clone(),
+            _ => None,
         };
+        let resources_spec = known_status_resources.clone().unwrap_or(fallback_resources);
 
         let active_duration_ms = detail
             .active_duration_ms
@@ -1430,6 +1461,8 @@ impl SandboxProvider for E2bProvider {
             exit_code: detail.exit_code,
             active_duration_ms: Some(active_duration_ms),
             failure_code,
+            resources: known_status_resources,
+            peak_memory_mb: None,
         };
         let timings = ReceiptTimings {
             active_duration_ms: Some(active_duration_ms),
@@ -1592,6 +1625,10 @@ struct E2bCreateSandboxWireResponse {
     domain: Option<String>,
     #[serde(default, rename = "coldStart", alias = "cold_start")]
     cold_start: Option<bool>,
+    #[serde(default, rename = "cpuCount", alias = "cpu_count")]
+    cpu_count: Option<f64>,
+    #[serde(default, rename = "memoryMB", alias = "memory_mb")]
+    memory_mb: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -2346,6 +2383,7 @@ mod tests {
             envd_base_url: "https://49983-sbx_abc123.e2b.dev".to_string(),
             envd_access_token: Some(TEST_ENVD_ACCESS_TOKEN.to_string()),
             resources: ResourceSpec::default(),
+            observed_resources: None,
             created_at: Instant::now(),
         };
         let meta_debug = format!("{session_meta:?}");
@@ -2374,7 +2412,7 @@ mod tests {
             assert_eq!(rcpt.mode, WorkloadMode::Command);
             assert_eq!(rcpt.measurement_vantage, MeasurementVantage::InPath);
             assert_eq!(rcpt.cost.billing_model, BillingModel::Uptime);
-            assert_eq!(rcpt.cost.pricing_catalog_version, "2026.12.1");
+            assert_eq!(rcpt.cost.pricing_catalog_version, "2026.12.2");
             assert!(rcpt.outcome.ok);
         }
         assert!(receipts[0].timings.provision_ms.is_some());
@@ -2738,5 +2776,66 @@ mod tests {
             .await
             .expect_err("exec after destroy must fail");
         assert_eq!(post_destroy_err.failure_code(), FailureCode::Aborted);
+    }
+
+    #[tokio::test]
+    async fn e2b_create_receipt_meters_and_estimates_cost_from_observed_allocation() {
+        let ctrl_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/sandboxes"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "sandboxID": "sbx_e2b_alloc_01",
+                "clientID": "cli01",
+                "envdAccessToken": TEST_ENVD_ACCESS_TOKEN,
+                "coldStart": true,
+                "cpuCount": 2.0,
+                "memoryMB": 1024
+            })))
+            .mount(&ctrl_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/sandboxes/sbx_e2b_alloc_01"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "sandboxID": "sbx_e2b_alloc_01",
+                "state": "running"
+            })))
+            .mount(&ctrl_server)
+            .await;
+
+        let provider = build_test_provider(&ctrl_server.uri(), None);
+        let mut req = CreateSandboxRequest::command("base");
+        req.resources = ResourceSpec::new(1.0, 512);
+
+        let created = provider.create(&req).await.expect("create succeeds");
+        assert_eq!(created.receipt.resources.vcpu, 2.0);
+        assert_eq!(created.receipt.resources.memory_mb, 1024);
+
+        let requested_only_rcpt = provider.build_receipt(
+            Some("sbx_e2b_alloc_01".to_string()),
+            WorkloadMode::Command,
+            SandboxOperation::Create,
+            true,
+            &req.resources,
+            created.receipt.timings.provision_ms.unwrap_or(1),
+            created.receipt.timings.clone(),
+            ReceiptOutcome::success(),
+        );
+        assert!(
+            created.receipt.cost.catalog_estimated_cost_usd
+                > requested_only_rcpt.cost.catalog_estimated_cost_usd
+                || created.receipt.timings.provision_ms == Some(0),
+            "create receipt cost must reflect observed 2 vCPU / 1024 MiB allocation"
+        );
+
+        let status_out = provider
+            .status("sbx_e2b_alloc_01")
+            .await
+            .expect("status retains create allocation");
+        assert_eq!(
+            status_out.data.resources,
+            Some(ResourceSpec::new(2.0, 1024))
+        );
+        assert_eq!(status_out.receipt.resources.vcpu, 2.0);
+        assert_eq!(status_out.receipt.resources.memory_mb, 1024);
     }
 }

@@ -239,7 +239,7 @@ async fn openapi_parity_and_live_schema_validation() {
         },
         BillingModel::ActiveCpu,
     ));
-    let (service, _ledger) = make_test_service_with_providers(vec![docker_fake, cf_fake]);
+    let (service, ledger) = make_test_service_with_providers(vec![docker_fake, cf_fake]);
     let (base_url, server_task) =
         spawn_test_gateway(service, GatewayAuthConfig::unauthenticated()).await;
     let client = reqwest::Client::new();
@@ -291,7 +291,7 @@ async fn openapi_parity_and_live_schema_validation() {
     let typed_providers: ProvidersListResponse =
         serde_json::from_value(providers_val).expect("deserialize ProvidersListResponse");
     assert_eq!(typed_providers.providers.len(), 2);
-    assert_eq!(typed_providers.pricing_catalog_version, "2026.12.1");
+    assert_eq!(typed_providers.pricing_catalog_version, "2026.12.2");
 
     let create_resp = client
         .post(format!("{base_url}/v1/sandboxes"))
@@ -332,6 +332,49 @@ async fn openapi_parity_and_live_schema_validation() {
         );
     }
 
+    let created_id = create_val["data"]["sandbox_id"]
+        .as_str()
+        .expect("created sandbox_id")
+        .to_string();
+    let live_status_val: Value = client
+        .get(format!("{base_url}/v1/sandboxes/{created_id}"))
+        .send()
+        .await
+        .expect("GET /v1/sandboxes/{id}")
+        .json()
+        .await
+        .unwrap();
+    assert_matches_openapi_schema(
+        &parsed_doc,
+        &json!({ "$ref": "#/components/schemas/SandboxStatusEnvelope" }),
+        &live_status_val,
+        "GET /v1/sandboxes/{id} (resources Some, peak_memory_mb omitted)",
+    );
+    assert!(live_status_val["data"]["resources"].is_object());
+    assert!(live_status_val["data"].get("peak_memory_mb").is_none());
+
+    // Also validate `SandboxStatusEnvelope` and `Receipt` when `peak_memory_mb: Some(...)` is populated,
+    // and verify `GET /v1/stats` validates `ProviderBenchmarkSummary.max_peak_memory_mb` against OpenAPI!
+    let mut peak_rcpt: Receipt =
+        serde_json::from_value(live_status_val["receipt"].clone()).expect("parse Receipt");
+    peak_rcpt.receipt_id = Receipt::new_receipt_id();
+    peak_rcpt.resources = peak_rcpt.resources.with_peak_memory_mb(Some(384));
+    ledger
+        .record_receipt(&peak_rcpt)
+        .expect("record receipt with peak_memory_mb");
+
+    let mut status_with_peak: OutcomeEnvelope<SandboxStatus> =
+        serde_json::from_value(live_status_val).expect("parse SandboxStatusEnvelope");
+    status_with_peak.data.peak_memory_mb = Some(384);
+    status_with_peak.receipt = peak_rcpt;
+    let status_with_peak_val = serde_json::to_value(&status_with_peak).unwrap();
+    assert_matches_openapi_schema(
+        &parsed_doc,
+        &json!({ "$ref": "#/components/schemas/SandboxStatusEnvelope" }),
+        &status_with_peak_val,
+        "SandboxStatusEnvelope (resources + peak_memory_mb Some)",
+    );
+
     let stats_val: Value = client
         .get(format!("{base_url}/v1/stats"))
         .send()
@@ -346,6 +389,7 @@ async fn openapi_parity_and_live_schema_validation() {
         &stats_val,
         "GET /v1/stats",
     );
+    assert_eq!(stats_val["summaries"][0]["max_peak_memory_mb"], json!(384));
 
     server_task.abort();
 }
@@ -626,7 +670,7 @@ async fn bearer_auth_byok_rejection_and_canary_scrubbing_across_all_error_paths(
     assert_eq!(health_resp.status(), 200);
     let health: HealthResponse = health_resp.json().await.unwrap();
     assert!(health.ok);
-    assert_eq!(health.version, "0.2.0");
+    assert_eq!(health.version, "0.3.0");
 
     let spec_resp = client
         .get(format!("{base_url}/openapi.json"))
@@ -1040,6 +1084,8 @@ async fn full_lifecycle_round_trip_command_and_worker_modes_with_stats() {
     stateless_cfg.providers.fly.enabled = true;
     stateless_cfg.providers.e2b.enabled = true;
     stateless_cfg.providers.cloudflare.enabled = true;
+    stateless_cfg.providers.namespace_windows.enabled = true;
+    stateless_cfg.providers.daytona_windows.enabled = true;
     stateless_cfg.default_strategy = hourglass_core::RoutingStrategySpec::WeightedSplit {
         weights: BTreeMap::from([("docker".to_string(), 50), ("cloudflare".to_string(), 50)]),
     };
@@ -1052,7 +1098,17 @@ async fn full_lifecycle_round_trip_command_and_worker_modes_with_stats() {
         .iter()
         .map(|p| p.provider_id.as_str())
         .collect();
-    assert_eq!(registered_ids, vec!["docker", "fly", "e2b", "cloudflare"]);
+    assert_eq!(
+        registered_ids,
+        vec![
+            "docker",
+            "fly",
+            "e2b",
+            "cloudflare",
+            "namespace_windows",
+            "daytona_windows"
+        ]
+    );
     let stateless_stats = assembled.query_stats(&ReceiptFilter::new()).unwrap();
     assert!(!stateless_stats.ledger_active);
     assert!(stateless_stats.summaries.is_empty());

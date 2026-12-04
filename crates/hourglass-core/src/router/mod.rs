@@ -5,8 +5,8 @@ pub mod strategies;
 
 pub use engine::{SandboxRouter, SandboxRouterBuilder};
 pub use strategies::{
-    CheapestStrategy, ExplicitStrategy, FallbackChainStrategy, WeightedSplitStrategy,
-    strategy_from_spec,
+    strategy_from_spec, CheapestStrategy, ExplicitStrategy, FallbackChainStrategy,
+    WeightedSplitStrategy,
 };
 
 use crate::traits::SandboxProvider;
@@ -22,9 +22,7 @@ pub fn filter_eligible_providers<'a>(
     providers: &[&'a dyn SandboxProvider],
     req: &CreateSandboxRequest,
 ) -> Vec<&'a dyn SandboxProvider> {
-    if !req.resources.vcpu.is_finite()
-        || req.resources.vcpu <= 0.0
-        || req.resources.memory_mb == 0
+    if !req.resources.vcpu.is_finite() || req.resources.vcpu <= 0.0 || req.resources.memory_mb == 0
     {
         return Vec::new();
     }
@@ -42,17 +40,7 @@ pub fn filter_eligible_providers<'a>(
             if !caps.satisfies(&req.capabilities, req.mode, &req.egress) {
                 return false;
             }
-            if let Some(ceiling) = provider.max_resources() {
-                if !req.resources.fits_within(&ceiling) {
-                    return false;
-                }
-                if let Some(min_res) = &req.capabilities.min_resources {
-                    if !min_res.fits_within(&ceiling) {
-                        return false;
-                    }
-                }
-            }
-            true
+            provider.supports_request(req)
         })
         .collect()
 }
@@ -66,10 +54,10 @@ mod tests {
     use async_trait::async_trait;
 
     use super::*;
-    use crate::config::{DEFAULT_PRICING_CATALOG_VERSION, PricingCatalog};
+    use crate::config::{PricingCatalog, DEFAULT_PRICING_CATALOG_VERSION};
     use crate::conformance::{
-        DEFAULT_CANARY_SECRET, FakeFailureInjection, FakeSandboxProvider,
-        assert_error_no_canary_leak, assert_no_canary_leak,
+        assert_error_no_canary_leak, assert_no_canary_leak, FakeFailureInjection,
+        FakeSandboxProvider, DEFAULT_CANARY_SECRET,
     };
     use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError};
     use crate::traits::{ReceiptSink, RoutingStrategy, SandboxProvider};
@@ -679,13 +667,11 @@ mod tests {
     async fn weighted_split_distribution_validation_and_subset_renormalization() {
         // 1. Weight validation: empty map and zero weights are rejected.
         assert!(WeightedSplitStrategy::new(BTreeMap::new()).is_err());
-        assert!(
-            WeightedSplitStrategy::new(BTreeMap::from([
-                ("docker".to_string(), 90),
-                ("fly".to_string(), 0),
-            ]))
-            .is_err()
-        );
+        assert!(WeightedSplitStrategy::new(BTreeMap::from([
+            ("docker".to_string(), 90),
+            ("fly".to_string(), 0),
+        ]))
+        .is_err());
         assert!(WeightedSplitStrategy::new(BTreeMap::from([(String::new(), 10)])).is_err());
 
         // 2. Deterministic seeded 90/10 distribution over 1,000 calls.
@@ -870,7 +856,10 @@ mod tests {
         let Err(direct_err) = CheapestStrategy.select(&eligible, &req) else {
             panic!("CheapestStrategy::select must reject");
         };
-        assert_eq!(direct_err.failure_code(), FailureCode::CapabilityUnsatisfied);
+        assert_eq!(
+            direct_err.failure_code(),
+            FailureCode::CapabilityUnsatisfied
+        );
         let Err(candidates_err) = CheapestStrategy.select_candidates(&eligible, &req) else {
             panic!("CheapestStrategy::select_candidates must reject");
         };
@@ -889,7 +878,10 @@ mod tests {
             .create(&req, Some(&RoutingStrategySpec::Cheapest))
             .await
             .expect_err("SandboxRouter must reject Cheapest strategy");
-        assert_eq!(router_err.failure_code(), FailureCode::CapabilityUnsatisfied);
+        assert_eq!(
+            router_err.failure_code(),
+            FailureCode::CapabilityUnsatisfied
+        );
         assert_eq!(router_err.diagnostic_step(), DiagnosticStep::RouteSelect);
         assert_eq!(sink.len(), 1);
         assert_eq!(sink.snapshot()[0].operation, SandboxOperation::RouteGate);
@@ -900,15 +892,15 @@ mod tests {
     async fn router_full_lifecycles_registry_cleanup_and_canary_secret_scrubbing() {
         let canary = DEFAULT_CANARY_SECRET;
 
-        let failing_primary = Arc::new(
-            FakeSandboxProvider::new("fly").with_failure_injection(FakeFailureInjection {
+        let failing_primary = Arc::new(FakeSandboxProvider::new("fly").with_failure_injection(
+            FakeFailureInjection {
                 status_code: 502,
                 step: DiagnosticStep::Provision,
                 raw_upstream_body: format!(
                     r#"{{"upstream_error":"container crash with env={canary} and token={canary}"}}"#
                 ),
-            }),
-        );
+            },
+        ));
         let healthy_docker = Arc::new(FakeSandboxProvider::new("docker"));
         let healthy_cf = Arc::new(FakeSandboxProvider::new("cloudflare"));
         let sink = Arc::new(RecordingReceiptSink::default());
@@ -971,10 +963,7 @@ mod tests {
 
         let mut exec_req = ExecRequest::new(["/bin/sh", "-c", "printf 'exec-ok'"]);
         exec_req.env.insert("EXEC_CANARY_SECRET", canary);
-        let exec_env = router
-            .exec(&sbx_id, &exec_req)
-            .await
-            .expect("router exec");
+        let exec_env = router.exec(&sbx_id, &exec_req).await.expect("router exec");
         assert_eq!(exec_env.data.stdout_utf8_lossy(), "exec-ok");
         assert_eq!(
             exec_env.receipt.measurement_vantage,
@@ -1087,7 +1076,10 @@ mod tests {
 
         let explicit = ExplicitStrategy::new("fly");
         assert_eq!(explicit.name(), "explicit");
-        assert_eq!(explicit.select(&eligible, &req).unwrap().provider_id(), "fly");
+        assert_eq!(
+            explicit.select(&eligible, &req).unwrap().provider_id(),
+            "fly"
+        );
 
         let chain = FallbackChainStrategy::new(vec![
             "cloudflare".into(),
@@ -1183,7 +1175,10 @@ mod tests {
             .status_on("nonexistent_provider", &c1.data.sandbox_id)
             .await
             .expect_err("unknown provider must fail");
-        assert_eq!(unknown_err.failure_code(), FailureCode::CapabilityUnsatisfied);
+        assert_eq!(
+            unknown_err.failure_code(),
+            FailureCode::CapabilityUnsatisfied
+        );
         assert!(unknown_err.receipt().is_some());
     }
 }
