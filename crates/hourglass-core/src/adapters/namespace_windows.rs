@@ -116,7 +116,8 @@ struct NamespaceWindowsSession {
     guest_env: BTreeMap<String, String>,
     guest_env_loaded: bool,
     drain_provenance: DrainProvenance,
-    undrained_worker_failed: bool,
+    undrained_failure: Option<(FailureCode, Option<i32>)>,
+    observed_unsolicited_stop: bool,
     accumulated_active_ms: u64,
     active_since: Option<Instant>,
     last_billed_at: Option<Instant>,
@@ -731,13 +732,19 @@ impl NamespaceWindowsProvider {
                 .as_ref()
                 .and_then(|em| em.command_service_endpoint.clone()),
         );
-        let (recovered_state, _, _) = resolve_namespace_status_and_diagnostics(
-            observed_mode.unwrap_or(fallback_mode),
-            raw_lifecycle,
-            &parsed,
-            false,
-        );
-        let undrained_worker_failed = is_inactive || recovered_state == SandboxState::Failed;
+        let (recovered_state, recovered_ec, recovered_fc) =
+            resolve_namespace_status_and_diagnostics(
+                observed_mode.unwrap_or(fallback_mode),
+                raw_lifecycle,
+                &parsed,
+                false,
+            );
+        let undrained_failure = (recovered_state == SandboxState::Failed).then(|| {
+            (
+                recovered_fc.unwrap_or(FailureCode::WorkerEntrypointFailed),
+                recovered_ec,
+            )
+        });
         let now = Instant::now();
         let recovered = NamespaceWindowsSession {
             mode: observed_mode,
@@ -748,7 +755,8 @@ impl NamespaceWindowsProvider {
             guest_env: BTreeMap::new(),
             guest_env_loaded: observed_mode != Some(WorkloadMode::Command),
             drain_provenance: DrainProvenance::None,
-            undrained_worker_failed,
+            undrained_failure,
+            observed_unsolicited_stop: is_inactive,
             accumulated_active_ms: 0,
             active_since: should_meter.then_some(now),
             last_billed_at: should_meter.then_some(now),
@@ -757,8 +765,13 @@ impl NamespaceWindowsProvider {
 
         let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = guard.get_mut(instance_id) {
-            if existing.drain_provenance == DrainProvenance::None && undrained_worker_failed {
-                existing.undrained_worker_failed = true;
+            if existing.drain_provenance == DrainProvenance::None {
+                if undrained_failure.is_some() {
+                    existing.undrained_failure = undrained_failure;
+                }
+                if is_inactive {
+                    existing.observed_unsolicited_stop = true;
+                }
             }
             existing.partial_resources.merge_from(parsed_partial);
             if let Some(obs) = existing.partial_resources.resolve() {
@@ -852,7 +865,8 @@ impl NamespaceWindowsProvider {
         };
         if !had_session {
             session.drain_provenance = DrainProvenance::None;
-            session.undrained_worker_failed = false;
+            session.undrained_failure = None;
+            session.observed_unsolicited_stop = false;
             if session.active_since.is_none() {
                 session.active_since = Some(op_started.min(now));
             }
@@ -872,7 +886,8 @@ impl NamespaceWindowsProvider {
             0
         } else {
             session.drain_provenance = DrainProvenance::None;
-            session.undrained_worker_failed = false;
+            session.undrained_failure = None;
+            session.observed_unsolicited_stop = false;
             session.paused_at = None;
             session.active_since = Some(op_started.min(now));
             session.last_billed_at = Some(now);
@@ -880,6 +895,7 @@ impl NamespaceWindowsProvider {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn pause_session_on_drain(
         &self,
         sandbox_id: &str,
@@ -888,12 +904,15 @@ impl NamespaceWindowsProvider {
         partial_resources: PartialNamespaceResources,
         observed_resources: Option<ResourceSpec>,
         mark_drained: bool,
+        failed_details: Option<(FailureCode, Option<i32>)>,
     ) -> (Option<u64>, u64) {
         let now = Instant::now();
         let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = guard.get_mut(sandbox_id) {
-            if mark_drained {
+            if mark_drained && failed_details.is_none() {
                 existing.drain_provenance = DrainProvenance::ConfirmedInactive;
+            } else if let Some(fd) = failed_details {
+                existing.undrained_failure = Some(fd);
             }
             existing.partial_resources.merge_from(partial_resources);
             if let Some(obs) = existing.partial_resources.resolve().or(observed_resources) {
@@ -930,12 +949,13 @@ impl NamespaceWindowsProvider {
                     observed_resources,
                     guest_env: BTreeMap::new(),
                     guest_env_loaded: true,
-                    drain_provenance: if mark_drained {
+                    drain_provenance: if mark_drained && failed_details.is_none() {
                         DrainProvenance::ConfirmedInactive
                     } else {
                         DrainProvenance::None
                     },
-                    undrained_worker_failed: !mark_drained,
+                    undrained_failure: failed_details,
+                    observed_unsolicited_stop: !mark_drained,
                     accumulated_active_ms: drain_ms.max(1),
                     active_since: None,
                     last_billed_at: None,
@@ -946,6 +966,7 @@ impl NamespaceWindowsProvider {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_draining_session_ms(
         &self,
         sandbox_id: &str,
@@ -954,12 +975,15 @@ impl NamespaceWindowsProvider {
         partial_resources: PartialNamespaceResources,
         observed_resources: Option<ResourceSpec>,
         mark_drained: bool,
+        failed_details: Option<(FailureCode, Option<i32>)>,
     ) -> (Option<u64>, u64) {
         let now = Instant::now();
         let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = guard.get_mut(sandbox_id) {
-            if mark_drained {
+            if mark_drained && failed_details.is_none() {
                 existing.drain_provenance = DrainProvenance::InFlight;
+            } else if let Some(fd) = failed_details {
+                existing.undrained_failure = Some(fd);
             }
             existing.partial_resources.merge_from(partial_resources);
             if let Some(obs) = existing.partial_resources.resolve().or(observed_resources) {
@@ -996,12 +1020,13 @@ impl NamespaceWindowsProvider {
                     observed_resources,
                     guest_env: BTreeMap::new(),
                     guest_env_loaded: true,
-                    drain_provenance: if mark_drained {
+                    drain_provenance: if mark_drained && failed_details.is_none() {
                         DrainProvenance::InFlight
                     } else {
                         DrainProvenance::None
                     },
-                    undrained_worker_failed: !mark_drained,
+                    undrained_failure: failed_details,
+                    observed_unsolicited_stop: !mark_drained,
                     accumulated_active_ms: 0,
                     active_since: Some(now),
                     last_billed_at: Some(now),
@@ -2059,7 +2084,8 @@ impl SandboxProvider for NamespaceWindowsProvider {
                     guest_env: guest_env_ref.clone(),
                     guest_env_loaded: true,
                     drain_provenance: DrainProvenance::None,
-                    undrained_worker_failed: false,
+                    undrained_failure: None,
+                    observed_unsolicited_stop: false,
                     accumulated_active_ms: 0,
                     active_since: Some(ready_at),
                     last_billed_at: Some(ready_at),
@@ -2678,7 +2704,9 @@ impl SandboxProvider for NamespaceWindowsProvider {
                         }
                     }
                 };
-                let was_drained = raw_was_drained && !existing.undrained_worker_failed;
+                let was_drained = raw_was_drained
+                    && existing.undrained_failure.is_none()
+                    && !existing.observed_unsolicited_stop;
                 existing.partial_resources.merge_from(parsed_partial);
                 if let Some(obs) = existing.partial_resources.resolve() {
                     existing.observed_resources = Some(obs);
@@ -2695,20 +2723,37 @@ impl SandboxProvider for NamespaceWindowsProvider {
                     existing.guest_env_loaded = observed_mode != Some(WorkloadMode::Command);
                 }
                 let eff_mode = existing.mode.unwrap_or(WorkloadMode::Command);
-                let (resolved_st, resolved_ec, resolved_fc) =
+                let (mut resolved_st, mut resolved_ec, mut resolved_fc) =
                     resolve_namespace_status_and_diagnostics(
                         eff_mode,
                         lifecycle.as_deref(),
                         &parsed,
                         was_drained,
                     );
-                if !was_drained && (is_inactive || resolved_st == SandboxState::Failed) {
-                    existing.undrained_worker_failed = true;
-                } else if !is_inactive
+                if resolved_st != SandboxState::Failed && is_inactive {
+                    if let Some((saved_fc, saved_ec)) = existing.undrained_failure {
+                        resolved_st = SandboxState::Failed;
+                        resolved_ec = resolved_ec.or(saved_ec);
+                        resolved_fc = Some(saved_fc);
+                    }
+                }
+                if !was_drained {
+                    if resolved_st == SandboxState::Failed {
+                        existing.undrained_failure = Some((
+                            resolved_fc.unwrap_or(FailureCode::WorkerEntrypointFailed),
+                            resolved_ec,
+                        ));
+                    }
+                    if is_inactive {
+                        existing.observed_unsolicited_stop = true;
+                    }
+                }
+                if !is_inactive
                     && has_explicit_lifecycle
                     && matches!(resolved_st, SandboxState::Running | SandboxState::Pending)
                 {
-                    existing.undrained_worker_failed = false;
+                    existing.undrained_failure = None;
+                    existing.observed_unsolicited_stop = false;
                 }
                 let current_obs = existing.observed_resources.clone();
                 let current_spec = existing.resources.clone();
@@ -2769,7 +2814,12 @@ impl SandboxProvider for NamespaceWindowsProvider {
                         &parsed,
                         false,
                     );
-                let undrained_failed = is_inactive || resolved_st == SandboxState::Failed;
+                let undrained_failure = (resolved_st == SandboxState::Failed).then(|| {
+                    (
+                        resolved_fc.unwrap_or(FailureCode::WorkerEntrypointFailed),
+                        resolved_ec,
+                    )
+                });
                 guard.insert(
                     sandbox_id.to_string(),
                     NamespaceWindowsSession {
@@ -2781,7 +2831,8 @@ impl SandboxProvider for NamespaceWindowsProvider {
                         guest_env: BTreeMap::new(),
                         guest_env_loaded: observed_mode != Some(WorkloadMode::Command),
                         drain_provenance: DrainProvenance::None,
-                        undrained_worker_failed: undrained_failed,
+                        undrained_failure,
+                        observed_unsolicited_stop: is_inactive,
                         accumulated_active_ms: u64::from(is_inactive),
                         active_since: should_start_meter.then_some(now),
                         last_billed_at: should_start_meter.then_some(now),
@@ -2859,7 +2910,8 @@ impl SandboxProvider for NamespaceWindowsProvider {
             },
         )?;
 
-        let session = match existing_session.filter(|s| s.mode.is_some()) {
+        let was_warm_session = existing_session.as_ref().is_some_and(|s| s.mode.is_some());
+        let mut session = match existing_session.filter(|s| s.mode.is_some()) {
             Some(s) => s,
             None => {
                 self.ensure_session(
@@ -2872,11 +2924,9 @@ impl SandboxProvider for NamespaceWindowsProvider {
             }
         };
         self.require_worker_mode(sandbox_id, session.mode, &session.resources)?;
-        let allow_graceful_sigterm = !session.undrained_worker_failed
-            && !(session.paused_at.is_some() && session.drain_provenance == DrainProvenance::None);
         let mut partial_acc = session.partial_resources;
-        let mut observed_resources = session.observed_resources;
-        let resources_spec = session.resources;
+        let mut observed_resources = session.observed_resources.clone();
+        let mut resources_spec = session.resources.clone();
 
         let (token, base_url, _) = self.resolve_creds(
             Some(sandbox_id.to_string()),
@@ -2884,6 +2934,126 @@ impl SandboxProvider for NamespaceWindowsProvider {
             SandboxOperation::Drain,
             &resources_spec,
         )?;
+
+        // Obtain and classify a fresh pre-suspend observation on warm sessions so an unsolicited
+        // worker failure or an unobserved restart since a prior drain is reconciled before
+        // calling `SuspendInstance`.
+        if was_warm_session {
+            let pre_url = format!("{base_url}{DESCRIBE_INSTANCE_PATH}");
+            if let Ok(pre_resp) = self
+                .http
+                .post(&pre_url)
+                .bearer_auth(&token)
+                .header("Connect-Protocol-Version", "1")
+                .json(&NamespaceInstanceIdRequest {
+                    instance_id: sandbox_id,
+                })
+                .send()
+                .await
+            {
+                if pre_resp.status().is_success() {
+                    if let Ok(pre_env) = pre_resp.json::<NamespaceInstanceEnvelope>().await {
+                        let pre_id = pre_env.instance_id.as_deref().or_else(|| {
+                            pre_env
+                                .metadata
+                                .as_ref()
+                                .map(|m| m.instance_id.as_str())
+                                .filter(|id| !id.is_empty())
+                        });
+                        if pre_id.is_none_or(|id| id == sandbox_id) {
+                            let pre_partial = parse_partial_namespace_resources(&pre_env);
+                            partial_acc.merge_from(pre_partial);
+                            observed_resources = partial_acc.resolve().or(observed_resources);
+                            resources_spec = observed_resources.clone().unwrap_or_else(|| {
+                                extract_resources_from_envelope(&pre_env, &resources_spec)
+                            });
+                            let pre_lc = pre_env
+                                .metadata
+                                .as_ref()
+                                .and_then(|m| m.lifecycle.as_deref());
+                            let pre_has_explicit_lc =
+                                pre_lc.map(str::trim).is_some_and(|s| !s.is_empty());
+                            let pre_vm_state = map_namespace_state(pre_lc);
+                            let pre_inactive = matches!(
+                                pre_vm_state,
+                                SandboxState::Stopped | SandboxState::Failed
+                            );
+
+                            let mut guard =
+                                self.sessions.write().unwrap_or_else(|e| e.into_inner());
+                            if let Some(existing) = guard.get_mut(sandbox_id) {
+                                let raw_was_drained = match existing.drain_provenance {
+                                    DrainProvenance::None => false,
+                                    DrainProvenance::InFlight => {
+                                        if pre_inactive {
+                                            existing.drain_provenance =
+                                                DrainProvenance::ConfirmedInactive;
+                                            true
+                                        } else if pre_vm_state == SandboxState::Pending {
+                                            existing.drain_provenance = DrainProvenance::None;
+                                            false
+                                        } else {
+                                            true
+                                        }
+                                    }
+                                    DrainProvenance::ConfirmedInactive => {
+                                        if !pre_inactive && pre_has_explicit_lc {
+                                            existing.drain_provenance = DrainProvenance::None;
+                                            false
+                                        } else {
+                                            true
+                                        }
+                                    }
+                                };
+                                let pre_was_drained = raw_was_drained
+                                    && existing.undrained_failure.is_none()
+                                    && !existing.observed_unsolicited_stop;
+                                let (pre_st, pre_ec, pre_fc) =
+                                    resolve_namespace_status_and_diagnostics(
+                                        WorkloadMode::Worker,
+                                        pre_lc,
+                                        &pre_env,
+                                        pre_was_drained,
+                                    );
+                                if !pre_was_drained {
+                                    if pre_st == SandboxState::Failed {
+                                        existing.undrained_failure = Some((
+                                            pre_fc.unwrap_or(FailureCode::WorkerEntrypointFailed),
+                                            pre_ec,
+                                        ));
+                                    }
+                                    if pre_inactive {
+                                        existing.observed_unsolicited_stop = true;
+                                    }
+                                }
+                                if !pre_inactive
+                                    && pre_has_explicit_lc
+                                    && matches!(
+                                        pre_st,
+                                        SandboxState::Running | SandboxState::Pending
+                                    )
+                                {
+                                    existing.undrained_failure = None;
+                                    existing.observed_unsolicited_stop = false;
+                                }
+                                existing.partial_resources.merge_from(pre_partial);
+                                if let Some(obs) = existing.partial_resources.resolve() {
+                                    existing.observed_resources = Some(obs);
+                                }
+                                existing.resources = resources_spec.clone();
+                                session = existing.clone();
+                            }
+                        }
+                    }
+                } else {
+                    let _ = pre_resp.bytes().await;
+                }
+            }
+        }
+
+        let allow_graceful_sigterm = session.undrained_failure.is_none()
+            && !session.observed_unsolicited_stop
+            && !(session.paused_at.is_some() && session.drain_provenance == DrainProvenance::None);
         let url = format!("{base_url}{SUSPEND_INSTANCE_PATH}");
         let started = Instant::now();
         let response = self
@@ -2925,9 +3095,8 @@ impl SandboxProvider for NamespaceWindowsProvider {
             ));
         }
         let suspend_bytes = response.bytes().await.unwrap_or_default();
-        let mut resources_spec = resources_spec;
         let mut vm_confirmed_inactive = false;
-        let mut failed_details: Option<(FailureCode, Option<i32>)> = None;
+        let mut failed_details: Option<(FailureCode, Option<i32>)> = session.undrained_failure;
         let mut observed_exit_code: Option<i32> = None;
         if !suspend_bytes.is_empty() {
             if let Ok(env) = serde_json::from_slice::<NamespaceInstanceEnvelope>(&suspend_bytes) {
@@ -3040,6 +3209,7 @@ impl SandboxProvider for NamespaceWindowsProvider {
                 partial_acc,
                 observed_resources.clone(),
                 allow_graceful_sigterm,
+                failed_details,
             )
         } else {
             self.record_draining_session_ms(
@@ -3049,6 +3219,7 @@ impl SandboxProvider for NamespaceWindowsProvider {
                 partial_acc,
                 observed_resources.clone(),
                 allow_graceful_sigterm,
+                failed_details,
             )
         };
         let state = if failed_details.is_some() {
@@ -6871,6 +7042,7 @@ mod tests {
             .spawn_worker(&worker_req, Some(&explicit_ns))
             .await
             .expect("spawn worker nsc_win_restart_after_drain");
+        *desc_body.lock().unwrap() = create_body.lock().unwrap().clone();
 
         *suspend_body.lock().unwrap() = json!({
             "metadata": {
@@ -7124,5 +7296,87 @@ mod tests {
             Some(FailureCode::WorkerEntrypointFailed)
         );
         assert!(!cold_then_dr.receipt.outcome.ok);
+
+        // 7. Warm session with NO intervening `status()` call: worker exits unsolicited with 143
+        //    while VM remains `READY`, then `drain()` runs (`SuspendInstance` returns `SUSPENDED`
+        //    even if `SuspendInstance` omits `applications`): pre-suspend inspection must retain
+        //    the terminal worker failure on both `drain()` and subsequent `status()` polls.
+        *create_body.lock().unwrap() = json!({
+            "metadata": {
+                "instanceId": "nsc_win_unpolled_ready_143",
+                "status": "READY",
+                "documentedPurpose": DOCUMENTED_PURPOSE_WORKER,
+                "shape": { "virtualCpu": 4, "memoryMegabytes": 8_192 },
+                "applications": [
+                    { "name": "hourglass-worker", "status": "RUNNING" }
+                ]
+            }
+        });
+        router
+            .spawn_worker(&worker_req, Some(&explicit_ns))
+            .await
+            .expect("spawn worker nsc_win_unpolled_ready_143");
+
+        *desc_body.lock().unwrap() = json!({
+            "metadata": {
+                "instanceId": "nsc_win_unpolled_ready_143",
+                "status": "READY",
+                "documentedPurpose": DOCUMENTED_PURPOSE_WORKER,
+                "shape": { "virtualCpu": 4, "memoryMegabytes": 8_192 },
+                "applications": [
+                    {
+                        "name": "hourglass-worker",
+                        "status": "EXITED",
+                        "exitCode": 143
+                    }
+                ]
+            }
+        });
+        *suspend_body.lock().unwrap() = json!({
+            "metadata": {
+                "instanceId": "nsc_win_unpolled_ready_143",
+                "status": "SUSPENDED",
+                "documentedPurpose": DOCUMENTED_PURPOSE_WORKER,
+                "shape": { "virtualCpu": 4, "memoryMegabytes": 8_192 },
+                "applications": [
+                    {
+                        "name": "hourglass-worker",
+                        "status": "EXITED",
+                        "exitCode": 143
+                    }
+                ]
+            }
+        });
+        let unpolled_drain = router
+            .drain("nsc_win_unpolled_ready_143")
+            .await
+            .expect("drain on warm session with unpolled READY EXITED/143");
+        assert_eq!(unpolled_drain.data.state, SandboxState::Failed);
+        assert_eq!(unpolled_drain.data.exit_code, Some(143));
+        assert_eq!(
+            unpolled_drain.data.failure_code,
+            Some(FailureCode::WorkerEntrypointFailed)
+        );
+        assert!(!unpolled_drain.receipt.outcome.ok);
+
+        *desc_body.lock().unwrap() = json!({
+            "metadata": {
+                "instanceId": "nsc_win_unpolled_ready_143",
+                "status": "SUSPENDED",
+                "documentedPurpose": DOCUMENTED_PURPOSE_WORKER,
+                "shape": { "virtualCpu": 4, "memoryMegabytes": 8_192 }
+            }
+        });
+        let post_unpolled_st = router
+            .status("nsc_win_unpolled_ready_143")
+            .await
+            .expect("status after unpolled failure drain even with omitted applications");
+        assert_eq!(post_unpolled_st.data.state, SandboxState::Failed);
+        assert_eq!(post_unpolled_st.data.exit_code, Some(143));
+        assert_eq!(
+            post_unpolled_st.data.failure_code,
+            Some(FailureCode::WorkerEntrypointFailed)
+        );
+        assert!(!post_unpolled_st.receipt.outcome.ok);
     }
 }
