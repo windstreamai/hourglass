@@ -2412,7 +2412,7 @@ mod tests {
             assert_eq!(rcpt.mode, WorkloadMode::Command);
             assert_eq!(rcpt.measurement_vantage, MeasurementVantage::InPath);
             assert_eq!(rcpt.cost.billing_model, BillingModel::Uptime);
-            assert_eq!(rcpt.cost.pricing_catalog_version, "2026.12.1");
+            assert_eq!(rcpt.cost.pricing_catalog_version, "2026.12.2");
             assert!(rcpt.outcome.ok);
         }
         assert!(receipts[0].timings.provision_ms.is_some());

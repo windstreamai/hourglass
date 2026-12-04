@@ -90,7 +90,7 @@ pub fn build_openapi_document() -> Value {
         "info": {
             "title": "Hourglass Sandbox Router API",
             "version": server_version(),
-            "description": "Capability-gated HTTP/SSE gateway for AI agent sandboxes across Docker, Fly Machines, E2B, Cloudflare Containers, Modal, Daytona, Blaxel, Tensorlake, Boat.dev, Namespace Cloud (macOS), and Smol Machines with scrubbed cost, latency, and reliability receipts.",
+            "description": "Capability-gated HTTP/SSE gateway for AI agent sandboxes across Docker, Fly Machines, E2B, Cloudflare Containers, Modal, Daytona (Linux & Windows), Blaxel, Tensorlake, Boat.dev, Namespace Cloud (macOS & Windows), and Smol Machines with scrubbed cost, latency, and reliability receipts.",
             "license": {
                 "name": "Apache-2.0",
                 "identifier": "Apache-2.0"
@@ -481,7 +481,7 @@ fn build_openapi_core_schemas() -> Value {
                 },
                 "OsEnvironment": {
                     "type": "string",
-                    "enum": ["linux", "macos", "isolate_runtime"]
+                    "enum": ["linux", "macos", "windows", "isolate_runtime"]
                 },
                 "IsolationTier": {
                     "type": "string",

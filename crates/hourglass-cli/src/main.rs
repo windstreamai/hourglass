@@ -166,7 +166,7 @@ mod tests {
     use crate::bench::{run_bench_with_providers, BenchCommandArgs};
     use crate::commands::{
         build_providers_report, run_sandbox_with_router, CliDestroyAck, CliExecOutputData,
-        CliFileReadData, CliFileWriteAck, CliIsolationTier, CliSandboxStateStore,
+        CliFileReadData, CliFileWriteAck, CliIsolationTier, CliOsEnvironment, CliSandboxStateStore,
         SandboxCommandArgs, SandboxSubcommand, StatelessCliDockerProvider,
     };
     use crate::format::{
@@ -311,6 +311,27 @@ mod tests {
             other => panic!("expected Sandbox, got {other:?}"),
         }
 
+        let parsed_win_create = Cli::try_parse_from([
+            "hourglass",
+            "sandbox",
+            "create",
+            "--os",
+            "windows",
+            "--min-isolation",
+            "micro-vm",
+        ])
+        .expect("parse `sandbox create --os windows`");
+        match parsed_win_create.command {
+            Some(Commands::Sandbox(SandboxCommandArgs {
+                action: SandboxSubcommand::Create(c),
+                ..
+            })) => {
+                assert_eq!(c.os, Some(CliOsEnvironment::Windows));
+                assert_eq!(OsEnvironment::from(c.os.unwrap()), OsEnvironment::Windows);
+            }
+            other => panic!("expected Sandbox Create, got {other:?}"),
+        }
+
         let parsed_exec = Cli::try_parse_from([
             "hourglass",
             "sandbox",
@@ -398,6 +419,8 @@ mod tests {
         assert!(!cfg.is_provider_enabled("fly"));
         assert!(!cfg.is_provider_enabled("e2b"));
         assert!(!cfg.is_provider_enabled("cloudflare"));
+        assert!(!cfg.is_provider_enabled("namespace_windows"));
+        assert!(!cfg.is_provider_enabled("daytona_windows"));
         assert_eq!(cfg.server.bind, "127.0.0.1:8080");
         assert_eq!(cfg.telemetry.sink, TelemetrySinkKind::LocalLedger);
         assert_eq!(
@@ -442,13 +465,29 @@ mod tests {
         ]);
 
         let report = build_providers_report(&cfg, &catalog, Some(env_map)).unwrap();
-        assert_eq!(report.providers.len(), 11);
+        assert_eq!(report.providers.len(), 13);
         assert_eq!(report.providers[10].provider_id, "smolmachines");
         assert!(!report.providers[10].enabled);
         assert!(!report.providers[10].configured);
         assert!(report.providers[10].capabilities.secret_proxy_supported);
         assert!(report.providers[10].capabilities.snapshot_pause_supported);
         assert_eq!(report.providers[10].billing_model, BillingModel::ActiveCpu);
+        assert_eq!(report.providers[11].provider_id, "namespace_windows");
+        assert_eq!(
+            report.providers[11].capabilities.os_environment,
+            OsEnvironment::Windows
+        );
+        assert_eq!(report.providers[11].billing_model, BillingModel::Uptime);
+        assert_eq!(report.providers[12].provider_id, "daytona_windows");
+        assert_eq!(
+            report.providers[12].capabilities.os_environment,
+            OsEnvironment::Windows
+        );
+        assert_eq!(
+            report.providers[12].capabilities.isolation_tier,
+            IsolationTier::MicroVm
+        );
+        assert_eq!(report.providers[12].billing_model, BillingModel::Uptime);
         assert_eq!(report.providers[0].provider_id, "docker");
         assert!(report.providers[0].enabled);
         assert!(report.providers[0].configured);
@@ -1078,7 +1117,7 @@ mod tests {
 
         let parsed_report: BenchmarkReportJson =
             serde_json::from_str(&all_json).expect("parse BenchmarkReportJson");
-        assert_eq!(parsed_report.pricing_catalog_version, "2026.12.1");
+        assert_eq!(parsed_report.pricing_catalog_version, "2026.12.2");
         assert_eq!(parsed_report.summaries.len(), 5);
 
         // Verify strict `(provider, mode, measurement_vantage)` separation on `cloudflare`:
@@ -1579,5 +1618,644 @@ mod tests {
             serde_json::from_str(&destroy_out).unwrap();
         assert!(destroy_env.data.destroyed);
         assert!(state_store.get(&sandbox_id).is_none());
+    }
+
+    #[tokio::test]
+    async fn bench_selects_windows_cmd_and_powershell_entrypoints_for_windows_providers() {
+        use hourglass_core::conformance::FakeSandboxProvider;
+
+        struct RecordingWindowsBenchProvider {
+            inner: FakeSandboxProvider,
+            seen_exec_argv: Mutex<Vec<Vec<String>>>,
+            seen_worker_entrypoints: Mutex<Vec<Vec<String>>>,
+        }
+
+        impl SandboxProvider for RecordingWindowsBenchProvider {
+            fn capabilities(&self) -> &CapabilityDescriptor {
+                self.inner.capabilities()
+            }
+
+            fn create<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                req: &'life1 CreateSandboxRequest,
+            ) -> BoxFut<'async_trait, Result<OutcomeEnvelope<SandboxHandle>, HourglassError>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    if req.mode == WorkloadMode::Worker {
+                        self.seen_worker_entrypoints
+                            .lock()
+                            .unwrap()
+                            .push(req.entrypoint.clone());
+                    }
+                    self.inner.create(req).await
+                })
+            }
+
+            fn exec<'life0, 'life1, 'life2, 'async_trait>(
+                &'life0 self,
+                sandbox_id: &'life1 str,
+                req: &'life2 ExecRequest,
+            ) -> BoxFut<'async_trait, Result<OutcomeEnvelope<ExecOutput>, HourglassError>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                'life2: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    self.seen_exec_argv.lock().unwrap().push(req.argv.clone());
+                    self.inner.exec(sandbox_id, req).await
+                })
+            }
+
+            fn write_file<'life0, 'life1, 'life2, 'async_trait>(
+                &'life0 self,
+                sandbox_id: &'life1 str,
+                req: &'life2 FileWriteRequest,
+            ) -> BoxFut<'async_trait, Result<OutcomeEnvelope<()>, HourglassError>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                'life2: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move { self.inner.write_file(sandbox_id, req).await })
+            }
+
+            fn read_file<'life0, 'life1, 'life2, 'async_trait>(
+                &'life0 self,
+                sandbox_id: &'life1 str,
+                path: &'life2 str,
+            ) -> BoxFut<'async_trait, Result<OutcomeEnvelope<FileReadResponse>, HourglassError>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                'life2: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move { self.inner.read_file(sandbox_id, path).await })
+            }
+
+            fn status<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                sandbox_id: &'life1 str,
+            ) -> BoxFut<'async_trait, Result<OutcomeEnvelope<SandboxStatus>, HourglassError>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move { self.inner.status(sandbox_id).await })
+            }
+
+            fn drain<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                sandbox_id: &'life1 str,
+            ) -> BoxFut<'async_trait, Result<OutcomeEnvelope<SandboxStatus>, HourglassError>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move { self.inner.drain(sandbox_id).await })
+            }
+
+            fn destroy<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                sandbox_id: &'life1 str,
+            ) -> BoxFut<'async_trait, Result<OutcomeEnvelope<()>, HourglassError>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move { self.inner.destroy(sandbox_id).await })
+            }
+        }
+
+        let win_provider = Arc::new(RecordingWindowsBenchProvider {
+            inner: FakeSandboxProvider::with_capabilities(
+                CapabilityDescriptor {
+                    provider_id: "namespace_windows".to_string(),
+                    os_environment: OsEnvironment::Windows,
+                    isolation_tier: IsolationTier::MicroVm,
+                    egress_modes: vec![EgressCapability::None, EgressCapability::Full],
+                    secret_proxy_supported: false,
+                    zero_ambient_credentials: true,
+                    warm_pool_supported: true,
+                    snapshot_pause_supported: true,
+                    command_mode: true,
+                    worker_mode: true,
+                },
+                BillingModel::Uptime,
+            ),
+            seen_exec_argv: Mutex::new(Vec::new()),
+            seen_worker_entrypoints: Mutex::new(Vec::new()),
+        });
+
+        let catalog = PricingCatalog::builtin().unwrap();
+        let ledger = Arc::new(LocalLedgerSink::in_memory().unwrap());
+        let providers: Vec<Arc<dyn SandboxProvider>> =
+            vec![Arc::clone(&win_provider) as Arc<dyn SandboxProvider>];
+
+        let cmd_json = run_bench_with_providers(
+            &BenchCommandArgs {
+                providers: Some(vec!["namespace_windows".into()]),
+                iterations: 1,
+                mode: CliWorkloadMode::Command,
+                image: "windows-small".into(),
+                ledger: None,
+                format: TableOutputFormat::Json,
+                output: None,
+            },
+            &catalog,
+            Arc::clone(&ledger),
+            providers.clone(),
+        )
+        .await
+        .expect("windows command bench");
+        let parsed_cmd: BenchmarkReportJson = serde_json::from_str(&cmd_json).unwrap();
+        assert_eq!(parsed_cmd.summaries[0].summary.failed_ops, 0);
+        assert_eq!(
+            win_provider.seen_exec_argv.lock().unwrap().as_slice(),
+            &[vec![
+                "cmd.exe".to_string(),
+                "/c".to_string(),
+                "echo ok".to_string()
+            ]]
+        );
+
+        run_bench_with_providers(
+            &BenchCommandArgs {
+                providers: Some(vec!["namespace_windows".into()]),
+                iterations: 1,
+                mode: CliWorkloadMode::Worker,
+                image: "windows-small".into(),
+                ledger: None,
+                format: TableOutputFormat::Json,
+                output: None,
+            },
+            &catalog,
+            Arc::clone(&ledger),
+            providers,
+        )
+        .await
+        .expect("windows worker bench");
+        assert_eq!(
+            win_provider
+                .seen_worker_entrypoints
+                .lock()
+                .unwrap()
+                .as_slice(),
+            &[vec![
+                "powershell.exe".to_string(),
+                "-NoProfile".to_string(),
+                "-NonInteractive".to_string(),
+                "-Command".to_string(),
+                "Start-Sleep -Seconds 30".to_string()
+            ]]
+        );
+
+        // Verify real `NamespaceWindowsProvider` `CreateInstance` wire payloads from `hourglass bench`:
+        // 1) Default `BenchCommandArgs` (`image: "alpine:3.20"`) omits `imageRef` so Namespace runs
+        //    the native Windows host PowerShell entrypoint rather than requesting a Linux image.
+        // 2) Explicit `--image` override is forwarded verbatim in `applications[0].imageRef`.
+        let ns_server = wiremock::MockServer::start().await;
+        let captured_create_payloads: Arc<Mutex<Vec<serde_json::Value>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let ns_destroyed = Arc::new(Mutex::new(false));
+        struct CaptureCreate {
+            payloads: Arc<Mutex<Vec<serde_json::Value>>>,
+            destroyed: Arc<Mutex<bool>>,
+        }
+        impl wiremock::Respond for CaptureCreate {
+            fn respond(&self, req: &wiremock::Request) -> wiremock::ResponseTemplate {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                *self.destroyed.lock().unwrap() = false;
+                self.payloads.lock().unwrap().push(body);
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "metadata": {
+                        "instanceId": "nsc_bench_win_worker",
+                        "status": "READY",
+                        "documentedPurpose": "hourglass ephemeral Windows sandbox [mode=worker]",
+                        "shape": { "virtualCpu": 2, "memoryMegabytes": 4_096 },
+                        "applications": [
+                            { "name": "hourglass-worker", "status": "RUNNING" }
+                        ]
+                    }
+                }))
+            }
+        }
+        struct BenchNsDescribe(Arc<Mutex<bool>>);
+        impl wiremock::Respond for BenchNsDescribe {
+            fn respond(&self, _req: &wiremock::Request) -> wiremock::ResponseTemplate {
+                let st = if *self.0.lock().unwrap() {
+                    "DESTROYED"
+                } else {
+                    "READY"
+                };
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "metadata": {
+                        "instanceId": "nsc_bench_win_worker",
+                        "status": st,
+                        "documentedPurpose": "hourglass ephemeral Windows sandbox [mode=worker]",
+                        "shape": { "virtualCpu": 2, "memoryMegabytes": 4_096 },
+                        "applications": [
+                            { "name": "hourglass-worker", "status": "RUNNING" }
+                        ]
+                    }
+                }))
+            }
+        }
+        struct BenchNsDestroy(Arc<Mutex<bool>>);
+        impl wiremock::Respond for BenchNsDestroy {
+            fn respond(&self, _req: &wiremock::Request) -> wiremock::ResponseTemplate {
+                *self.0.lock().unwrap() = true;
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({}))
+            }
+        }
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/namespace.cloud.compute.v1beta.ComputeService/CreateInstance",
+            ))
+            .respond_with(CaptureCreate {
+                payloads: Arc::clone(&captured_create_payloads),
+                destroyed: Arc::clone(&ns_destroyed),
+            })
+            .mount(&ns_server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/namespace.cloud.compute.v1beta.ComputeService/DescribeInstance",
+            ))
+            .respond_with(BenchNsDescribe(Arc::clone(&ns_destroyed)))
+            .mount(&ns_server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/namespace.cloud.compute.v1beta.ComputeService/SuspendInstance",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "metadata": {
+                        "instanceId": "nsc_bench_win_worker",
+                        "status": "SUSPENDED",
+                        "documentedPurpose": "hourglass ephemeral Windows sandbox [mode=worker]",
+                        "shape": { "virtualCpu": 2, "memoryMegabytes": 4_096 }
+                    }
+                })),
+            )
+            .mount(&ns_server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/namespace.cloud.compute.v1beta.ComputeService/DestroyInstance",
+            ))
+            .respond_with(BenchNsDestroy(Arc::clone(&ns_destroyed)))
+            .mount(&ns_server)
+            .await;
+
+        struct StaticNsCreds(String);
+        impl hourglass_core::CredentialSource for StaticNsCreds {
+            fn resolve(
+                &self,
+                _provider_id: &str,
+                _ctx: &hourglass_core::RequestAuthContext,
+            ) -> Result<hourglass_core::ProviderCredentials, HourglassError> {
+                Ok(hourglass_core::ProviderCredentials::Namespace {
+                    api_token: "nsc_bench_test_tok".to_string(),
+                    api_base_url: self.0.clone(),
+                    region: None,
+                    macos_arch: "arm64".to_string(),
+                })
+            }
+        }
+
+        let real_ns_win = Arc::new(
+            hourglass_core::adapters::namespace_windows::NamespaceWindowsProvider::with_config(
+                Arc::new(StaticNsCreds(ns_server.uri())),
+                hourglass_core::NamespaceWindowsProviderConfig {
+                    enabled: true,
+                    api_base_url: Some(ns_server.uri()),
+                    region: None,
+                    windows_arch: Some("amd64".to_string()),
+                },
+                Some(catalog.clone()),
+            ),
+        );
+        let real_providers: Vec<Arc<dyn SandboxProvider>> =
+            vec![real_ns_win as Arc<dyn SandboxProvider>];
+
+        // Default bench args (`image: "alpine:3.20"`) -> omits `imageRef` on Namespace Windows!
+        run_bench_with_providers(
+            &BenchCommandArgs {
+                providers: Some(vec!["namespace_windows".into()]),
+                iterations: 1,
+                mode: CliWorkloadMode::Worker,
+                ..BenchCommandArgs::default()
+            },
+            &catalog,
+            Arc::clone(&ledger),
+            real_providers.clone(),
+        )
+        .await
+        .expect("default image worker bench on real NamespaceWindowsProvider");
+
+        // Explicit Windows container image override -> preserved in `applications[0].imageRef`!
+        let explicit_win_img = "mcr.microsoft.com/windows/nanoserver:ltsc2022";
+        run_bench_with_providers(
+            &BenchCommandArgs {
+                providers: Some(vec!["namespace_windows".into()]),
+                iterations: 1,
+                mode: CliWorkloadMode::Worker,
+                image: explicit_win_img.into(),
+                ..BenchCommandArgs::default()
+            },
+            &catalog,
+            Arc::clone(&ledger),
+            real_providers,
+        )
+        .await
+        .expect("explicit image worker bench on real NamespaceWindowsProvider");
+
+        let payloads = captured_create_payloads.lock().unwrap().clone();
+        assert_eq!(payloads.len(), 2);
+        assert_eq!(payloads[0]["shape"]["os"], "windows");
+        assert_eq!(payloads[0]["applications"][0]["command"], "powershell.exe");
+        assert!(
+            payloads[0]["applications"][0].get("imageRef").is_none(),
+            "default alpine:3.20 benchmark must omit Linux imageRef on Namespace Windows"
+        );
+        assert_eq!(
+            payloads[1]["applications"][0]["imageRef"], explicit_win_img,
+            "explicit Windows image override must be preserved on Namespace Windows"
+        );
+
+        // Verify real `DaytonaWindowsProvider` `POST /api/sandbox` wire payloads from `hourglass bench`:
+        // 1) Default `BenchCommandArgs` (`image: "alpine:3.20"`) honors configured
+        //    `providers.daytona_windows.default_snapshot` across BOTH `Command` and `Worker` modes.
+        // 2) Explicit `--image` override takes precedence over `default_snapshot`.
+        let dtn_server = wiremock::MockServer::start().await;
+        let captured_dtn_creates: Arc<Mutex<Vec<serde_json::Value>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let dtn_destroyed = Arc::new(Mutex::new(false));
+        let dtn_stopped = Arc::new(Mutex::new(false));
+        let dtn_last_mode = Arc::new(Mutex::new("command".to_string()));
+        let dtn_last_file: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+
+        struct CaptureDaytonaCreate {
+            uri: String,
+            payloads: Arc<Mutex<Vec<serde_json::Value>>>,
+            destroyed: Arc<Mutex<bool>>,
+            stopped: Arc<Mutex<bool>>,
+            last_mode: Arc<Mutex<String>>,
+        }
+        impl wiremock::Respond for CaptureDaytonaCreate {
+            fn respond(&self, req: &wiremock::Request) -> wiremock::ResponseTemplate {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                *self.destroyed.lock().unwrap() = false;
+                *self.stopped.lock().unwrap() = false;
+                if let Some(m) = body
+                    .get("labels")
+                    .and_then(|l| l.get("hourglass.mode"))
+                    .and_then(|v| v.as_str())
+                {
+                    *self.last_mode.lock().unwrap() = m.to_string();
+                }
+                let snap = body
+                    .get("snapshot")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("windows-small")
+                    .to_string();
+                self.payloads.lock().unwrap().push(body);
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "dtn_bench_win_sbx",
+                    "state": "started",
+                    "snapshot": snap,
+                    "toolboxProxyUrl": format!("{}/toolbox", self.uri)
+                }))
+            }
+        }
+        struct BenchDaytonaGet {
+            destroyed: Arc<Mutex<bool>>,
+            stopped: Arc<Mutex<bool>>,
+            last_mode: Arc<Mutex<String>>,
+        }
+        impl wiremock::Respond for BenchDaytonaGet {
+            fn respond(&self, _req: &wiremock::Request) -> wiremock::ResponseTemplate {
+                let st = if *self.destroyed.lock().unwrap() {
+                    "destroyed"
+                } else if *self.stopped.lock().unwrap() {
+                    "stopped"
+                } else {
+                    "started"
+                };
+                let mode = self.last_mode.lock().unwrap().clone();
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "dtn_bench_win_sbx",
+                    "state": st,
+                    "snapshot": "custom-win-prep",
+                    "labels": { "hourglass.mode": mode }
+                }))
+            }
+        }
+        struct BenchDaytonaStop(Arc<Mutex<bool>>);
+        impl wiremock::Respond for BenchDaytonaStop {
+            fn respond(&self, _req: &wiremock::Request) -> wiremock::ResponseTemplate {
+                *self.0.lock().unwrap() = true;
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({}))
+            }
+        }
+        struct BenchDaytonaDelete(Arc<Mutex<bool>>);
+        impl wiremock::Respond for BenchDaytonaDelete {
+            fn respond(&self, _req: &wiremock::Request) -> wiremock::ResponseTemplate {
+                *self.0.lock().unwrap() = true;
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({}))
+            }
+        }
+        struct BenchDaytonaExec(Arc<Mutex<String>>);
+        impl wiremock::Respond for BenchDaytonaExec {
+            fn respond(&self, req: &wiremock::Request) -> wiremock::ResponseTemplate {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let env = body.get("env").and_then(|e| e.as_object());
+                if let Some(b64) = env
+                    .and_then(|e| e.get("HG_IO_B64"))
+                    .and_then(|v| v.as_str())
+                {
+                    *self.0.lock().unwrap() = b64.to_string();
+                    wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "exitCode": 0,
+                        "result": ""
+                    }))
+                } else if env.and_then(|e| e.get("HG_IO_PATH")).is_some() {
+                    let stored = self.0.lock().unwrap().clone();
+                    wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "exitCode": 0,
+                        "result": stored
+                    }))
+                } else {
+                    wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "exitCode": 0,
+                        "result": "ok\r\n"
+                    }))
+                }
+            }
+        }
+
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/api/sandbox"))
+            .respond_with(CaptureDaytonaCreate {
+                uri: dtn_server.uri(),
+                payloads: Arc::clone(&captured_dtn_creates),
+                destroyed: Arc::clone(&dtn_destroyed),
+                stopped: Arc::clone(&dtn_stopped),
+                last_mode: Arc::clone(&dtn_last_mode),
+            })
+            .mount(&dtn_server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/api/sandbox/dtn_bench_win_sbx"))
+            .respond_with(BenchDaytonaGet {
+                destroyed: Arc::clone(&dtn_destroyed),
+                stopped: Arc::clone(&dtn_stopped),
+                last_mode: Arc::clone(&dtn_last_mode),
+            })
+            .mount(&dtn_server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/api/sandbox/dtn_bench_win_sbx/stop",
+            ))
+            .respond_with(BenchDaytonaStop(Arc::clone(&dtn_stopped)))
+            .mount(&dtn_server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .and(wiremock::matchers::path("/api/sandbox/dtn_bench_win_sbx"))
+            .respond_with(BenchDaytonaDelete(Arc::clone(&dtn_destroyed)))
+            .mount(&dtn_server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/toolbox/dtn_bench_win_sbx/process/execute",
+            ))
+            .respond_with(BenchDaytonaExec(Arc::clone(&dtn_last_file)))
+            .mount(&dtn_server)
+            .await;
+
+        let mut dtn_cfg = HourglassConfig::default();
+        dtn_cfg.providers.daytona_windows = hourglass_core::DaytonaWindowsProviderConfig {
+            enabled: true,
+            api_base_url: Some(format!("{}/api", dtn_server.uri())),
+            toolbox_base_url: Some(format!("{}/toolbox", dtn_server.uri())),
+            target: Some("us".to_string()),
+            default_snapshot: Some("custom-win-prep".to_string()),
+        };
+        let dtn_creds = Arc::new(
+            hourglass_core::EnvConfigCredentialSource::with_env_map(
+                dtn_cfg.clone(),
+                BTreeMap::from([(
+                    "DAYTONA_API_KEY".to_string(),
+                    "dtn_bench_test_key".to_string(),
+                )]),
+            )
+            .unwrap(),
+        );
+        let real_dtn_win = Arc::new(
+            hourglass_core::adapters::daytona_windows::DaytonaWindowsProvider::with_config(
+                dtn_creds,
+                dtn_cfg.providers.daytona_windows,
+                Some(catalog.clone()),
+            )
+            .with_teardown_poll_policy(1, std::time::Duration::from_millis(1)),
+        );
+        let dtn_providers: Vec<Arc<dyn SandboxProvider>> =
+            vec![real_dtn_win as Arc<dyn SandboxProvider>];
+
+        // 1) Command benchmark with default `--image` honors `default_snapshot = "custom-win-prep"`.
+        let dtn_cmd_report_raw = run_bench_with_providers(
+            &BenchCommandArgs {
+                providers: Some(vec!["daytona_windows".into()]),
+                iterations: 1,
+                mode: CliWorkloadMode::Command,
+                format: TableOutputFormat::Json,
+                ..BenchCommandArgs::default()
+            },
+            &catalog,
+            Arc::clone(&ledger),
+            dtn_providers.clone(),
+        )
+        .await
+        .expect("default image command bench on DaytonaWindowsProvider");
+        let dtn_cmd_report: BenchmarkReportJson =
+            serde_json::from_str(&dtn_cmd_report_raw).unwrap();
+        let dtn_cmd_row = dtn_cmd_report
+            .summaries
+            .iter()
+            .find(|r| {
+                r.summary.provider == "daytona_windows" && r.summary.mode == WorkloadMode::Command
+            })
+            .expect("daytona_windows command summary");
+        assert_eq!(dtn_cmd_row.summary.failed_ops, 0);
+
+        // 2) Worker benchmark with default `--image` also honors `default_snapshot = "custom-win-prep"`.
+        let dtn_worker_report_raw = run_bench_with_providers(
+            &BenchCommandArgs {
+                providers: Some(vec!["daytona_windows".into()]),
+                iterations: 1,
+                mode: CliWorkloadMode::Worker,
+                format: TableOutputFormat::Json,
+                ..BenchCommandArgs::default()
+            },
+            &catalog,
+            Arc::clone(&ledger),
+            dtn_providers.clone(),
+        )
+        .await
+        .expect("default image worker bench on DaytonaWindowsProvider");
+        let dtn_worker_report: BenchmarkReportJson =
+            serde_json::from_str(&dtn_worker_report_raw).unwrap();
+        let dtn_worker_row = dtn_worker_report
+            .summaries
+            .iter()
+            .find(|r| {
+                r.summary.provider == "daytona_windows" && r.summary.mode == WorkloadMode::Worker
+            })
+            .expect("daytona_windows worker summary");
+        assert_eq!(dtn_worker_row.summary.failed_ops, 0);
+
+        // 3) Explicit `--image windows-medium` override takes precedence over `default_snapshot`.
+        run_bench_with_providers(
+            &BenchCommandArgs {
+                providers: Some(vec!["daytona_windows".into()]),
+                iterations: 1,
+                mode: CliWorkloadMode::Worker,
+                image: "windows-medium".into(),
+                ..BenchCommandArgs::default()
+            },
+            &catalog,
+            Arc::clone(&ledger),
+            dtn_providers,
+        )
+        .await
+        .expect("explicit snapshot worker bench on DaytonaWindowsProvider");
+
+        let dtn_creates = captured_dtn_creates.lock().unwrap().clone();
+        assert_eq!(dtn_creates.len(), 3);
+        assert_eq!(
+            dtn_creates[0]["snapshot"], "custom-win-prep",
+            "Command benchmark must honor providers.daytona_windows.default_snapshot"
+        );
+        assert_eq!(
+            dtn_creates[1]["snapshot"], "custom-win-prep",
+            "Worker benchmark must honor providers.daytona_windows.default_snapshot"
+        );
+        assert_eq!(
+            dtn_creates[2]["snapshot"], "windows-medium",
+            "Explicit --image override must take precedence over default_snapshot"
+        );
     }
 }

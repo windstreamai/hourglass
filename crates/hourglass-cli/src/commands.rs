@@ -17,6 +17,7 @@ use hourglass_core::adapters::blaxel::BlaxelProvider;
 use hourglass_core::adapters::boat::BoatProvider;
 use hourglass_core::adapters::cloudflare::CloudflareProvider;
 use hourglass_core::adapters::daytona::DaytonaProvider;
+use hourglass_core::adapters::daytona_windows::DaytonaWindowsProvider;
 use hourglass_core::adapters::docker::{
     CliDockerRuntime, DockerCommandFailure, DockerExecSpec, DockerProvider, DockerRuntime,
     PROVIDER_ID as DOCKER_PROVIDER_ID,
@@ -25,6 +26,7 @@ use hourglass_core::adapters::e2b::E2bProvider;
 use hourglass_core::adapters::fly::FlyProvider;
 use hourglass_core::adapters::modal::ModalProvider;
 use hourglass_core::adapters::namespace::NamespaceProvider;
+use hourglass_core::adapters::namespace_windows::NamespaceWindowsProvider;
 use hourglass_core::adapters::smolmachines::SmolMachinesProvider;
 use hourglass_core::adapters::tensorlake::TensorlakeProvider;
 use hourglass_core::router::SandboxRouter;
@@ -53,7 +55,7 @@ use crate::format::{
 pub const DEFAULT_CONFIG_PATH: &str = "hourglass.toml";
 
 /// Canonical built-in provider IDs in display order.
-pub const CANONICAL_PROVIDER_IDS: [&str; 11] = [
+pub const CANONICAL_PROVIDER_IDS: [&str; 13] = [
     "docker",
     "fly",
     "e2b",
@@ -65,6 +67,8 @@ pub const CANONICAL_PROVIDER_IDS: [&str; 11] = [
     "boat",
     "namespace",
     "smolmachines",
+    "namespace_windows",
+    "daytona_windows",
 ];
 
 const CLI_SANDBOX_STATE_FILENAME: &str = "cli_sandboxes.json";
@@ -128,6 +132,7 @@ impl From<CliIsolationTier> for IsolationTier {
 pub enum CliOsEnvironment {
     Linux,
     Macos,
+    Windows,
     IsolateRuntime,
 }
 
@@ -136,6 +141,7 @@ impl From<CliOsEnvironment> for OsEnvironment {
         match value {
             CliOsEnvironment::Linux => Self::Linux,
             CliOsEnvironment::Macos => Self::Macos,
+            CliOsEnvironment::Windows => Self::Windows,
             CliOsEnvironment::IsolateRuntime => Self::IsolateRuntime,
         }
     }
@@ -231,7 +237,7 @@ pub struct SandboxCreateArgs {
     #[arg(long, value_enum, value_name = "TIER")]
     pub min_isolation: Option<CliIsolationTier>,
 
-    /// Optional guest OS environment required by the Capability Gate (`linux`, `macos`, `isolate-runtime`).
+    /// Optional guest OS environment required by the Capability Gate (`linux`, `macos`, `windows`, `isolate-runtime`).
     #[arg(long, value_enum, value_name = "OS")]
     pub os: Option<CliOsEnvironment>,
 }
@@ -543,6 +549,8 @@ pub fn build_providers_report(
     probe_cfg.providers.boat.enabled = true;
     probe_cfg.providers.namespace.enabled = true;
     probe_cfg.providers.smolmachines.enabled = true;
+    probe_cfg.providers.namespace_windows.enabled = true;
+    probe_cfg.providers.daytona_windows.enabled = true;
 
     let probe_creds = match env_overrides {
         Some(map) => EnvConfigCredentialSource::with_env_map(probe_cfg, map)?,
@@ -561,6 +569,8 @@ pub fn build_providers_report(
         BoatProvider::default_capabilities(),
         NamespaceProvider::default_capabilities(),
         SmolMachinesProvider::default_capabilities(),
+        NamespaceWindowsProvider::default_capabilities(),
+        DaytonaWindowsProvider::default_capabilities(),
     ];
 
     let ctx = RequestAuthContext::default();
@@ -1498,6 +1508,8 @@ pub fn build_cli_providers(
             "boat" => effective_cfg.providers.boat.enabled = true,
             "namespace" => effective_cfg.providers.namespace.enabled = true,
             "smolmachines" => effective_cfg.providers.smolmachines.enabled = true,
+            "namespace_windows" => effective_cfg.providers.namespace_windows.enabled = true,
+            "daytona_windows" => effective_cfg.providers.daytona_windows.enabled = true,
             other => {
                 return Err(HourglassError::config(ConfigErrorKind::UnknownProvider {
                     provider_id: other.to_string(),
@@ -1580,6 +1592,20 @@ pub fn build_cli_providers(
         providers.push(Arc::new(SmolMachinesProvider::with_config(
             Arc::clone(&creds),
             effective_cfg.providers.smolmachines.clone(),
+            Some(catalog.clone()),
+        )));
+    }
+    if effective_cfg.providers.namespace_windows.enabled {
+        providers.push(Arc::new(NamespaceWindowsProvider::with_config(
+            Arc::clone(&creds),
+            effective_cfg.providers.namespace_windows.clone(),
+            Some(catalog.clone()),
+        )));
+    }
+    if effective_cfg.providers.daytona_windows.enabled {
+        providers.push(Arc::new(DaytonaWindowsProvider::with_config(
+            Arc::clone(&creds),
+            effective_cfg.providers.daytona_windows.clone(),
             Some(catalog.clone()),
         )));
     }

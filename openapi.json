@@ -528,6 +528,7 @@
         "enum": [
           "linux",
           "macos",
+          "windows",
           "isolate_runtime"
         ],
         "type": "string"
@@ -1191,7 +1192,7 @@
     }
   },
   "info": {
-    "description": "Capability-gated HTTP/SSE gateway for AI agent sandboxes across Docker, Fly Machines, E2B, Cloudflare Containers, Modal, Daytona, Blaxel, Tensorlake, Boat.dev, Namespace Cloud (macOS), and Smol Machines with scrubbed cost, latency, and reliability receipts.",
+    "description": "Capability-gated HTTP/SSE gateway for AI agent sandboxes across Docker, Fly Machines, E2B, Cloudflare Containers, Modal, Daytona (Linux & Windows), Blaxel, Tensorlake, Boat.dev, Namespace Cloud (macOS & Windows), and Smol Machines with scrubbed cost, latency, and reliability receipts.",
     "license": {
       "identifier": "Apache-2.0",
       "name": "Apache-2.0"

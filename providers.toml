@@ -1,6 +1,6 @@
 # Hourglass OSS Provider Rate Card
 # Used to compute deterministic catalog_estimated_cost_usd alongside provider_reported_cost_usd.
-pricing_catalog_version = "2026.12.1"
+pricing_catalog_version = "2026.12.2"
 
 [providers.docker]
 display_name = "Docker Engine (Local)"
@@ -87,5 +87,21 @@ display_name = "Smol Machines"
 billing_model = "active_cpu"
 vcpu_per_second_usd = 0.00001389
 memory_gb_per_second_usd = 0.00000450
+disk_gb_per_second_usd = 0.00000003
+base_invocation_usd = 0.0
+
+[providers.namespace_windows]
+display_name = "Namespace Cloud (Windows)"
+billing_model = "uptime"
+vcpu_per_second_usd = 0.00005000
+memory_gb_per_second_usd = 0.0
+disk_gb_per_second_usd = 0.0
+base_invocation_usd = 0.0
+
+[providers.daytona_windows]
+display_name = "Daytona Sandboxes (Windows)"
+billing_model = "uptime"
+vcpu_per_second_usd = 0.00002800
+memory_gb_per_second_usd = 0.00000900
 disk_gb_per_second_usd = 0.00000003
 base_invocation_usd = 0.0

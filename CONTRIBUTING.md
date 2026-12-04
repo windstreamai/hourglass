@@ -75,7 +75,7 @@ Iterate locally and verify your work using the workspace test and smoke-check co
   # Core capability gate, routing strategies, conformance harness, and telemetry sinks
   cargo test -p hourglass-core
 
-  # Scoped provider adapter suites (docker, fly, e2b, cloudflare)
+  # Scoped provider adapter suites (docker, fly, e2b, cloudflare, modal, daytona, daytona_windows, blaxel, tensorlake, boat, namespace, namespace_windows, smolmachines)
   cargo test -p hourglass-core adapters::
 
   # Axum HTTP/SSE gateway & OpenAPI 3.1 parity integration suite

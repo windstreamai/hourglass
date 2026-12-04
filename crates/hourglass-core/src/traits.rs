@@ -33,6 +33,27 @@ pub trait SandboxProvider: Send + Sync {
         None
     }
 
+    /// Request-aware eligibility check invoked by [`crate::router::filter_eligible_providers`].
+    ///
+    /// By default, enforces [`Self::max_resources`] against `req.resources` and
+    /// `req.capabilities.min_resources`. Providers whose effective resource ceiling depends on
+    /// request fields (such as an explicit snapshot tier versus a configured default snapshot)
+    /// can override this method so Stage 1 filtering neither over-clamps explicit overrides nor
+    /// admits generic requests that exceed built-in tiers.
+    fn supports_request(&self, req: &CreateSandboxRequest) -> bool {
+        if let Some(ceiling) = self.max_resources() {
+            if !req.resources.fits_within(&ceiling) {
+                return false;
+            }
+            if let Some(min_res) = &req.capabilities.min_resources {
+                if !min_res.fits_within(&ceiling) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// Provisions a sandbox in `Command` or `Worker` mode according to `req.mode`.
     async fn create(
         &self,
@@ -578,6 +599,126 @@ impl CredentialSource for EnvConfigCredentialSource {
                         .unwrap_or_else(|| "arm64".to_string()),
                 })
             }
+            "daytona_windows" => {
+                let api_key = self.require_var("daytona_windows", "DAYTONA_API_KEY")?;
+                let win_cfg = &self.config.providers.daytona_windows;
+                let base_cfg = &self.config.providers.daytona;
+                let api_base_url = win_cfg
+                    .api_base_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        base_cfg
+                            .api_base_url
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or("https://app.daytona.io/api")
+                    .to_string();
+                let toolbox_base_url = win_cfg
+                    .toolbox_base_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        base_cfg
+                            .toolbox_base_url
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or("https://proxy.app.daytona.io/toolbox")
+                    .to_string();
+                let target = win_cfg
+                    .target
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        base_cfg
+                            .target
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    });
+                Ok(ProviderCredentials::Daytona {
+                    api_key,
+                    api_base_url,
+                    toolbox_base_url,
+                    target,
+                })
+            }
+            "namespace_windows" => {
+                let raw_token = self.require_var("namespace_windows", "NAMESPACE_API_TOKEN")?;
+                let api_token = if raw_token.trim_start().starts_with('{') {
+                    serde_json::from_str::<serde_json::Value>(&raw_token)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("bearer_token")
+                                .or_else(|| v.get("bearerToken"))
+                                .or_else(|| v.get("token"))
+                                .and_then(|s| s.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        })
+                        .unwrap_or(raw_token)
+                } else {
+                    raw_token
+                };
+                let win_cfg = &self.config.providers.namespace_windows;
+                let mac_cfg = &self.config.providers.namespace;
+                let region = win_cfg
+                    .region
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        mac_cfg
+                            .region
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or("us")
+                    .to_string();
+                let api_base_url = self
+                    .read_var("NAMESPACE_SANDBOX_URL")
+                    .or_else(|| {
+                        win_cfg
+                            .api_base_url
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    })
+                    .or_else(|| {
+                        mac_cfg
+                            .api_base_url
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_else(|| format!("https://{region}.compute.namespaceapis.com"));
+                let windows_arch = win_cfg
+                    .windows_arch
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("amd64")
+                    .to_string();
+                Ok(ProviderCredentials::Namespace {
+                    api_token,
+                    api_base_url,
+                    region: Some(region),
+                    macos_arch: windows_arch,
+                })
+            }
             "smolmachines" => {
                 let api_key = self
                     .read_var("SMOL_CLOUD_TOKEN")
@@ -864,5 +1005,72 @@ mod tests {
             .resolve("e2b", &RequestAuthContext::default())
             .unwrap_err();
         assert_eq!(missing.failure_code(), FailureCode::AuthFailed);
+    }
+
+    #[test]
+    fn env_credential_source_resolves_windows_providers_with_shared_tokens_and_base_fallbacks() {
+        let mut cfg = HourglassConfig::default();
+        cfg.providers.namespace_windows.enabled = true;
+        cfg.providers.daytona_windows.enabled = true;
+        cfg.providers.namespace.region = Some("eu".to_string());
+        cfg.providers.namespace.api_base_url =
+            Some("https://eu-shared.compute.namespaceapis.com".to_string());
+        cfg.providers.daytona.api_base_url = Some("https://shared.daytona.example/api".to_string());
+        cfg.providers.daytona.toolbox_base_url =
+            Some("https://shared.daytona.example/toolbox".to_string());
+        cfg.providers.daytona.target = Some("eu".to_string());
+
+        let canary = "hg_v03_win_ctrl_secret_54321";
+        let env_map = BTreeMap::from([
+            ("NAMESPACE_API_TOKEN".to_string(), canary.to_string()),
+            ("DAYTONA_API_KEY".to_string(), canary.to_string()),
+        ]);
+
+        let source = EnvConfigCredentialSource::with_env_map(cfg, env_map).unwrap();
+        let ctx = RequestAuthContext::default();
+
+        let ns_win = source.resolve("namespace_windows", &ctx).unwrap();
+        assert_eq!(ns_win.expose_control_plane_token(), Some(canary));
+        assert!(!format!("{ns_win:?}").contains(canary));
+        assert_eq!(
+            ns_win,
+            ProviderCredentials::Namespace {
+                api_token: canary.to_string(),
+                api_base_url: "https://eu-shared.compute.namespaceapis.com".to_string(),
+                region: Some("eu".to_string()),
+                macos_arch: "amd64".to_string(),
+            }
+        );
+
+        let dtn_win = source.resolve("daytona_windows", &ctx).unwrap();
+        assert_eq!(dtn_win.expose_control_plane_token(), Some(canary));
+        assert!(!format!("{dtn_win:?}").contains(canary));
+        assert_eq!(
+            dtn_win,
+            ProviderCredentials::Daytona {
+                api_key: canary.to_string(),
+                api_base_url: "https://shared.daytona.example/api".to_string(),
+                toolbox_base_url: "https://shared.daytona.example/toolbox".to_string(),
+                target: Some("eu".to_string()),
+            }
+        );
+
+        // Default region ("us") and arch ("amd64") when neither namespace_windows nor namespace sets overrides.
+        let mut defaults_cfg = HourglassConfig::default();
+        defaults_cfg.providers.namespace_windows.enabled = true;
+        let defaults_src = EnvConfigCredentialSource::with_env_map(
+            defaults_cfg,
+            BTreeMap::from([("NAMESPACE_API_TOKEN".to_string(), canary.to_string())]),
+        )
+        .unwrap();
+        assert_eq!(
+            defaults_src.resolve("namespace_windows", &ctx).unwrap(),
+            ProviderCredentials::Namespace {
+                api_token: canary.to_string(),
+                api_base_url: "https://us.compute.namespaceapis.com".to_string(),
+                region: Some("us".to_string()),
+                macos_arch: "amd64".to_string(),
+            }
+        );
     }
 }

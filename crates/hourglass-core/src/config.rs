@@ -9,7 +9,7 @@ use crate::error::{ConfigErrorKind, HourglassError};
 use crate::types::{BillingModel, ReceiptCost, ReceiptResources, RoutingStrategySpec};
 
 /// Default bundled provider pricing catalog version.
-pub const DEFAULT_PRICING_CATALOG_VERSION: &str = "2026.12.1";
+pub const DEFAULT_PRICING_CATALOG_VERSION: &str = "2026.12.2";
 
 const BUILTIN_PROVIDERS_TOML: &str = include_str!("../../../providers.toml");
 
@@ -112,6 +112,8 @@ impl HourglassConfig {
             "boat" => self.providers.boat.enabled,
             "namespace" => self.providers.namespace.enabled,
             "smolmachines" => self.providers.smolmachines.enabled,
+            "namespace_windows" => self.providers.namespace_windows.enabled,
+            "daytona_windows" => self.providers.daytona_windows.enabled,
             other => self
                 .providers
                 .extra
@@ -197,6 +199,10 @@ pub struct ProvidersConfig {
     pub namespace: NamespaceProviderConfig,
     #[serde(default)]
     pub smolmachines: SmolMachinesProviderConfig,
+    #[serde(default)]
+    pub namespace_windows: NamespaceWindowsProviderConfig,
+    #[serde(default)]
+    pub daytona_windows: DaytonaWindowsProviderConfig,
     #[serde(flatten)]
     pub extra: BTreeMap<String, GenericProviderConfig>,
 }
@@ -328,6 +334,34 @@ pub struct SmolMachinesProviderConfig {
     pub api_base_url: Option<String>,
 }
 
+/// `[providers.namespace_windows]` settings (token resolved via `NAMESPACE_API_TOKEN`, cloud Windows VMs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct NamespaceWindowsProviderConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_arch: Option<String>,
+}
+
+/// `[providers.daytona_windows]` settings (API key resolved via `DAYTONA_API_KEY`, cloud Windows VMs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DaytonaWindowsProviderConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toolbox_base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_snapshot: Option<String>,
+}
+
 /// Extensible provider entry for custom/future adapters.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct GenericProviderConfig {
@@ -398,7 +432,7 @@ pub struct PricingCatalog {
 }
 
 impl PricingCatalog {
-    /// Loads the embedded workspace `providers.toml` catalog (`2026.12.1`).
+    /// Loads the embedded workspace `providers.toml` catalog (`2026.12.2`).
     pub fn builtin() -> Result<Self, HourglassError> {
         Self::from_toml_str(BUILTIN_PROVIDERS_TOML)
     }
@@ -529,7 +563,7 @@ allow_byok = true
     #[test]
     fn loads_builtin_providers_toml_catalog_and_estimates_costs() {
         let catalog = PricingCatalog::builtin().expect("valid builtin providers.toml");
-        assert_eq!(catalog.pricing_catalog_version, "2026.12.1");
+        assert_eq!(catalog.pricing_catalog_version, "2026.12.2");
         assert_eq!(
             catalog.providers["docker"].billing_model,
             BillingModel::Local
@@ -567,6 +601,14 @@ allow_byok = true
         assert_eq!(
             catalog.providers["smolmachines"].billing_model,
             BillingModel::ActiveCpu
+        );
+        assert_eq!(
+            catalog.providers["namespace_windows"].billing_model,
+            BillingModel::Uptime
+        );
+        assert_eq!(
+            catalog.providers["daytona_windows"].billing_model,
+            BillingModel::Uptime
         );
 
         let res = ReceiptResources {

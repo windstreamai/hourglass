@@ -291,7 +291,7 @@ async fn openapi_parity_and_live_schema_validation() {
     let typed_providers: ProvidersListResponse =
         serde_json::from_value(providers_val).expect("deserialize ProvidersListResponse");
     assert_eq!(typed_providers.providers.len(), 2);
-    assert_eq!(typed_providers.pricing_catalog_version, "2026.12.1");
+    assert_eq!(typed_providers.pricing_catalog_version, "2026.12.2");
 
     let create_resp = client
         .post(format!("{base_url}/v1/sandboxes"))
@@ -1084,6 +1084,8 @@ async fn full_lifecycle_round_trip_command_and_worker_modes_with_stats() {
     stateless_cfg.providers.fly.enabled = true;
     stateless_cfg.providers.e2b.enabled = true;
     stateless_cfg.providers.cloudflare.enabled = true;
+    stateless_cfg.providers.namespace_windows.enabled = true;
+    stateless_cfg.providers.daytona_windows.enabled = true;
     stateless_cfg.default_strategy = hourglass_core::RoutingStrategySpec::WeightedSplit {
         weights: BTreeMap::from([("docker".to_string(), 50), ("cloudflare".to_string(), 50)]),
     };
@@ -1096,7 +1098,17 @@ async fn full_lifecycle_round_trip_command_and_worker_modes_with_stats() {
         .iter()
         .map(|p| p.provider_id.as_str())
         .collect();
-    assert_eq!(registered_ids, vec!["docker", "fly", "e2b", "cloudflare"]);
+    assert_eq!(
+        registered_ids,
+        vec![
+            "docker",
+            "fly",
+            "e2b",
+            "cloudflare",
+            "namespace_windows",
+            "daytona_windows"
+        ]
+    );
     let stateless_stats = assembled.query_stats(&ReceiptFilter::new()).unwrap();
     assert!(!stateless_stats.ledger_active);
     assert!(stateless_stats.summaries.is_empty());

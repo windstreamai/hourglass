@@ -116,3 +116,20 @@ region = "us"
 # Set `enabled = true` and export `SMOL_CLOUD_TOKEN` (plus optional `SMOL_CLOUD_URL` override).
 enabled = false
 # api_base_url = "https://api.smolmachines.com"
+
+[providers.namespace_windows]
+# Namespace Cloud Windows (`Command` + `Worker` modes, `windows` OS, `micro_vm` isolation, `uptime` billing).
+# Shares `NAMESPACE_API_TOKEN` (and optional `NAMESPACE_SANDBOX_URL`) with `[providers.namespace]`.
+enabled = false
+# region = "us"
+# windows_arch = "amd64"
+# api_base_url = "https://us.compute.namespaceapis.com"
+
+[providers.daytona_windows]
+# Daytona Sandboxes Windows (`Command` + `Worker` modes, `windows` OS, `micro_vm` isolation, `uptime` billing).
+# Shares `DAYTONA_API_KEY` (and inherits `[providers.daytona]` endpoint/target defaults when omitted).
+enabled = false
+# default_snapshot = "windows-small"
+# target = "us"
+# api_base_url = "https://app.daytona.io/api"
+# toolbox_base_url = "https://proxy.app.daytona.io/toolbox"

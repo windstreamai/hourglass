@@ -2995,7 +2995,7 @@ mod tests {
         for rcpt in &receipts {
             assert_eq!(rcpt.provider, "fly");
             assert_eq!(rcpt.cost.billing_model, BillingModel::Uptime);
-            assert_eq!(rcpt.cost.pricing_catalog_version, "2026.12.1");
+            assert_eq!(rcpt.cost.pricing_catalog_version, "2026.12.2");
             assert!(rcpt.cost.catalog_estimated_cost_usd > 0.0);
             assert!(rcpt.resources.vcpu_seconds > 0.0);
             assert!(rcpt.resources.memory_gb_seconds > 0.0);

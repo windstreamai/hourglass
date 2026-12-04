@@ -14,11 +14,13 @@ use hourglass_core::adapters::blaxel::BlaxelProvider;
 use hourglass_core::adapters::boat::BoatProvider;
 use hourglass_core::adapters::cloudflare::{CloudflareProvider, ExecEventStream};
 use hourglass_core::adapters::daytona::DaytonaProvider;
+use hourglass_core::adapters::daytona_windows::DaytonaWindowsProvider;
 use hourglass_core::adapters::docker::DockerProvider;
 use hourglass_core::adapters::e2b::E2bProvider;
 use hourglass_core::adapters::fly::FlyProvider;
 use hourglass_core::adapters::modal::ModalProvider;
 use hourglass_core::adapters::namespace::NamespaceProvider;
+use hourglass_core::adapters::namespace_windows::NamespaceWindowsProvider;
 use hourglass_core::adapters::smolmachines::SmolMachinesProvider;
 use hourglass_core::adapters::tensorlake::TensorlakeProvider;
 use hourglass_core::router::SandboxRouter;
@@ -402,6 +404,22 @@ impl GatewayService {
             providers.push(Arc::new(SmolMachinesProvider::with_config(
                 Arc::clone(&credential_source),
                 config.providers.smolmachines.clone(),
+                Some(catalog.clone()),
+            )));
+        }
+
+        if config.providers.namespace_windows.enabled {
+            providers.push(Arc::new(NamespaceWindowsProvider::with_config(
+                Arc::clone(&credential_source),
+                config.providers.namespace_windows.clone(),
+                Some(catalog.clone()),
+            )));
+        }
+
+        if config.providers.daytona_windows.enabled {
+            providers.push(Arc::new(DaytonaWindowsProvider::with_config(
+                Arc::clone(&credential_source),
+                config.providers.daytona_windows.clone(),
                 Some(catalog.clone()),
             )));
         }

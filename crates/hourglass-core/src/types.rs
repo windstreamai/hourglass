@@ -18,6 +18,8 @@ pub enum OsEnvironment {
     Linux,
     #[serde(alias = "darwin")]
     Macos,
+    #[serde(alias = "win32")]
+    Windows,
     IsolateRuntime,
 }
 
@@ -860,5 +862,58 @@ mod tests {
         let with_peak = base_res.with_peak_memory_mb(Some(384));
         let with_peak_val: serde_json::Value = serde_json::to_value(&with_peak).unwrap();
         assert_eq!(with_peak_val["peak_memory_mb"], serde_json::json!(384));
+    }
+
+    #[test]
+    fn os_environment_windows_and_win32_alias_roundtrip_across_json_toml_and_capability_gate() {
+        assert_eq!(
+            serde_json::to_string(&OsEnvironment::Windows).unwrap(),
+            "\"windows\""
+        );
+        let from_windows: OsEnvironment = serde_json::from_str("\"windows\"").unwrap();
+        assert_eq!(from_windows, OsEnvironment::Windows);
+        let from_win32: OsEnvironment = serde_json::from_str("\"win32\"").unwrap();
+        assert_eq!(from_win32, OsEnvironment::Windows);
+
+        let reqs = CapabilityRequirements {
+            os_environment: Some(OsEnvironment::Windows),
+            ..CapabilityRequirements::default()
+        };
+        let toml_text = toml::to_string(&reqs).expect("serialize CapabilityRequirements to TOML");
+        assert!(toml_text.contains("os_environment = \"windows\""));
+        let parsed_toml: CapabilityRequirements =
+            toml::from_str(&toml_text).expect("deserialize windows TOML");
+        assert_eq!(parsed_toml.os_environment, Some(OsEnvironment::Windows));
+
+        let alias_toml: CapabilityRequirements =
+            toml::from_str("os_environment = \"win32\"\n").expect("deserialize win32 alias TOML");
+        assert_eq!(alias_toml.os_environment, Some(OsEnvironment::Windows));
+
+        let win_caps = CapabilityDescriptor {
+            provider_id: "namespace_windows".to_string(),
+            os_environment: OsEnvironment::Windows,
+            isolation_tier: IsolationTier::MicroVm,
+            egress_modes: vec![EgressCapability::None, EgressCapability::Full],
+            secret_proxy_supported: false,
+            zero_ambient_credentials: true,
+            warm_pool_supported: true,
+            snapshot_pause_supported: true,
+            command_mode: true,
+            worker_mode: true,
+        };
+        let linux_caps = CapabilityDescriptor {
+            provider_id: "docker".to_string(),
+            os_environment: OsEnvironment::Linux,
+            ..win_caps.clone()
+        };
+
+        // Unspecified `os_environment: None` continues to match any OS unless specified.
+        assert!(win_caps.satisfies(
+            &CapabilityRequirements::default(),
+            WorkloadMode::Command,
+            &EgressPolicy::None
+        ));
+        assert!(win_caps.satisfies(&reqs, WorkloadMode::Command, &EgressPolicy::None));
+        assert!(!linux_caps.satisfies(&reqs, WorkloadMode::Command, &EgressPolicy::None));
     }
 }
