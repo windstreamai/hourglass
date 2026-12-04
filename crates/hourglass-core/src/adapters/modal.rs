@@ -407,7 +407,9 @@ impl ModalProvider {
         stopped_active_ms: Option<u64>,
     ) -> HourglassError {
         let gpu_us = match stopped_active_ms {
-            Some(stop_ms) => self.settle_gpu_status_us(sandbox_id, SandboxState::Stopped, stop_ms),
+            Some(stop_ms) => {
+                self.settle_gpu_status_us(sandbox_id, op_generation, SandboxState::Stopped, stop_ms)
+            }
             None => self.settle_gpu_operation_us(sandbox_id, op_generation, elapsed_ms),
         };
         let active_cpu_ms = match stopped_active_ms {
@@ -585,6 +587,7 @@ impl ModalProvider {
     fn settle_gpu_status_us(
         &self,
         sandbox_id: &str,
+        expected_generation: Option<u64>,
         state: SandboxState,
         active_duration_ms: u64,
     ) -> u64 {
@@ -597,7 +600,9 @@ impl ModalProvider {
             .unwrap_or_else(|e| e.into_inner())
             .get_mut(sandbox_id)
         {
-            return entry.gpu_cursor.settle_status_us(state, stop_ms, now);
+            return entry
+                .gpu_cursor
+                .settle_status_us(expected_generation, state, stop_ms, now);
         }
         0
     }
@@ -1338,6 +1343,7 @@ impl SandboxProvider for ModalProvider {
         sandbox_id: &str,
     ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError> {
         let tracked = self.tracked(sandbox_id);
+        let pre_get_generation = tracked.as_ref().map(|t| t.gpu_cursor.generation());
         let fallback_mode = tracked
             .as_ref()
             .map(|t| t.mode)
@@ -1429,8 +1435,12 @@ impl SandboxProvider for ModalProvider {
             resources: known_resources,
             peak_memory_mb: None,
         };
-        let gpu_us =
-            self.settle_gpu_status_us(sandbox_id, parsed.status, parsed.active_duration_ms);
+        let gpu_us = self.settle_gpu_status_us(
+            sandbox_id,
+            pre_get_generation,
+            parsed.status,
+            parsed.active_duration_ms,
+        );
         let timings = ReceiptTimings {
             active_duration_ms: Some(parsed.active_duration_ms),
             ..ReceiptTimings::default()

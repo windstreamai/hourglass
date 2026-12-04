@@ -375,6 +375,7 @@ impl TensorlakeProvider {
     fn settle_gpu_status_us(
         &self,
         sandbox_id: &str,
+        expected_generation: Option<u64>,
         state: SandboxState,
         active_duration_ms: Option<u64>,
     ) -> u64 {
@@ -383,12 +384,14 @@ impl TensorlakeProvider {
         let stop_ms = is_terminal.then_some(active_duration_ms).flatten();
         let mut guard = self.gpu_cursors.write().unwrap_or_else(|e| e.into_inner());
         if let Some(cursor) = guard.get_mut(sandbox_id) {
-            cursor.settle_status_us(state, stop_ms, now)
-        } else {
+            cursor.settle_status_us(expected_generation, state, stop_ms, now)
+        } else if expected_generation.is_none() {
             guard.insert(
                 sandbox_id.to_string(),
                 GpuRuntimeCursor::from_provisioned(state, 0, now),
             );
+            0
+        } else {
             0
         }
     }
@@ -1483,6 +1486,7 @@ impl SandboxProvider for TensorlakeProvider {
         sandbox_id: &str,
     ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError> {
         let session = self.session(sandbox_id);
+        let pre_get_generation = self.current_gpu_generation(sandbox_id);
         let (resources_spec, resources_known) = self.known_or_seeded_resources(sandbox_id);
         require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Status).map_err(
             |err| {
@@ -1556,7 +1560,12 @@ impl SandboxProvider for TensorlakeProvider {
             .map(|s| elapsed_ms(s.created_at))
             .unwrap_or(0);
         let state = map_tensorlake_state(parsed.status.as_deref());
-        let gpu_us = self.settle_gpu_status_us(sandbox_id, state, parsed.active_duration_ms);
+        let gpu_us = self.settle_gpu_status_us(
+            sandbox_id,
+            pre_get_generation,
+            state,
+            parsed.active_duration_ms,
+        );
         let known_resources = resources_known.then(|| resources_spec.clone());
         let status_out = SandboxStatus {
             sandbox_id: parsed.id,
@@ -2276,5 +2285,96 @@ mod tests {
             "exec + status + destroy GPU-seconds ({total_gpu_s}) must not double-count intervals over 2 * window ({})",
             2.0 * total_window_s
         );
+    }
+
+    #[tokio::test]
+    async fn stale_running_status_after_stopped_status_does_not_reopen_gpu_cursor_on_destroy() {
+        use crate::types::GpuSpec;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let control_server = MockServer::start().await;
+        let get_seq = Arc::new(AtomicUsize::new(0));
+        let slow_entered = Arc::new(tokio::sync::Notify::new());
+        let slow_entered_hook = Arc::clone(&slow_entered);
+        let get_seq_hook = Arc::clone(&get_seq);
+
+        Mock::given(method("POST"))
+            .and(path("/sandboxes"))
+            .and(bearer_token(TEST_TL_KEY))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "id": "tl_stale_status_gpu_01",
+                "status": "running",
+                "url": "https://tl_stale_status_gpu_01.sandbox.tensorlake.ai"
+            })))
+            .mount(&control_server)
+            .await;
+
+        // Request #1: delayed `running` (120ms); Request #2: fast `terminated` (`Stopped`).
+        Mock::given(method("GET"))
+            .and(path("/sandboxes/tl_stale_status_gpu_01"))
+            .and(bearer_token(TEST_TL_KEY))
+            .respond_with(move |_req: &wiremock::Request| {
+                let n = get_seq_hook.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    slow_entered_hook.notify_waiters();
+                    ResponseTemplate::new(200)
+                        .set_delay(Duration::from_millis(120))
+                        .set_body_json(json!({
+                            "id": "tl_stale_status_gpu_01",
+                            "status": "running"
+                        }))
+                } else {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "id": "tl_stale_status_gpu_01",
+                        "status": "terminated",
+                        "active_duration_ms": 20
+                    }))
+                }
+            })
+            .mount(&control_server)
+            .await;
+
+        Mock::given(method("DELETE"))
+            .and(path("/sandboxes/tl_stale_status_gpu_01"))
+            .and(bearer_token(TEST_TL_KEY))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "ok": true })))
+            .mount(&control_server)
+            .await;
+
+        let provider = Arc::new(tensorlake_for(&control_server.uri()));
+        let mut req = CreateSandboxRequest::command("nvidia/cuda:12.6.0-base-ubuntu24.04");
+        req.resources = ResourceSpec::new(4.0, 16_384).with_gpu(GpuSpec::new("H100", 2));
+        provider.create(&req).await.expect("create GPU sandbox");
+
+        let wait_slow = slow_entered.notified();
+        let p_slow = Arc::clone(&provider);
+        let slow_fut = tokio::spawn(async move { p_slow.status("tl_stale_status_gpu_01").await });
+        wait_slow.await;
+
+        // Newer `status` completes first observing `Stopped` (`terminated`), closing the cursor.
+        let fast_st = provider
+            .status("tl_stale_status_gpu_01")
+            .await
+            .expect("fast stopped status");
+        assert_eq!(fast_st.data.state, SandboxState::Stopped);
+
+        // Delayed `Running` status from gen 0 completes later and MUST NOT reopen the cursor!
+        let slow_st = slow_fut.await.unwrap().expect("delayed running status");
+        assert_eq!(slow_st.receipt.resources.gpu_seconds, Some(0.0));
+        assert!(
+            !provider
+                .current_gpu_runtime_state("tl_stale_status_gpu_01")
+                .unwrap()
+                .active,
+            "stale Running status must not reactivate stopped Tensorlake GPU cursor"
+        );
+
+        // Wait 60ms and call `destroy`: stopped interval MUST bill `0.0` GPU-seconds!
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let del = provider
+            .destroy("tl_stale_status_gpu_01")
+            .await
+            .expect("destroy stopped Tensorlake GPU sandbox");
+        assert_eq!(del.receipt.resources.gpu_seconds, Some(0.0));
     }
 }

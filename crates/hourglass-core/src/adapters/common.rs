@@ -1445,16 +1445,21 @@ impl GpuRuntimeCursor {
 
     /// Atomically settles an authoritative `status` observation.
     ///
-    /// Only an explicit `SandboxState::Running` observation (and still-unexpired `ttl_secs`) may
+    /// Rejects stale observations captured from a prior cursor `generation`, and only allows a
+    /// fresh post-stop `SandboxState::Running` observation (with still-unexpired `ttl_secs`) to
     /// transition an inactive non-destroyed cursor back to `active = true`, advancing `generation`
     /// while preserving `settled_runtime_us` so cumulative stop/TTL bounds remain exact.
     pub(crate) fn settle_status_us(
         &mut self,
+        expected_generation: Option<u64>,
         state: SandboxState,
         authoritative_stop_ms: Option<u64>,
         now: Instant,
     ) -> u64 {
         if self.destroyed {
+            return 0;
+        }
+        if expected_generation != Some(self.generation) {
             return 0;
         }
         let is_terminal = matches!(state, SandboxState::Stopped | SandboxState::Failed);
@@ -2915,31 +2920,56 @@ echo(!a1!^|!a2!^|!a3!^|!a4!\r\n";
 
         // Sandbox stops at t = 10s; status closes the cursor at 10s (10,000,000 us).
         let t10 = t0 + Duration::from_secs(10);
-        let stop_delta_us = cursor.settle_status_us(SandboxState::Stopped, Some(10_000), t10);
+        let stop_delta_us =
+            cursor.settle_status_us(Some(gen0), SandboxState::Stopped, Some(10_000), t10);
         assert_eq!(stop_delta_us, 10_000_000);
         assert!(!cursor.snapshot().active);
-        assert_eq!(cursor.generation(), 1);
+        let gen1 = cursor.generation();
+        assert_eq!(gen1, 1);
 
-        // An already-in-flight operation from gen0 completing late at t = 11s must NOT reopen the
-        // stopped allocation or wipe `settled_runtime_us`.
+        // An already-in-flight operation OR delayed `Running` status from gen0 completing late at
+        // t = 11s must NOT reopen the stopped allocation or wipe `settled_runtime_us`.
         let t11 = t0 + Duration::from_secs(11);
         assert_eq!(cursor.settle_operation_us(Some(gen0), 3_000, false, t11), 0);
         assert_eq!(cursor.settle_operation_us(None, 3_000, false, t11), 0);
+        assert_eq!(
+            cursor.settle_status_us(Some(gen0), SandboxState::Running, None, t11),
+            0
+        );
+        assert_eq!(
+            cursor.settle_status_us(None, SandboxState::Running, None, t11),
+            0
+        );
         assert!(!cursor.snapshot().active);
+        assert_eq!(cursor.generation(), gen1);
 
         // Subsequent terminal status at t = 20s and teardown at t = 25s must emit 0 (total = 10s,
         // never 19s).
         let t20 = t0 + Duration::from_secs(20);
         assert_eq!(
-            cursor.settle_status_us(SandboxState::Stopped, Some(10_000), t20),
+            cursor.settle_status_us(Some(gen1), SandboxState::Stopped, Some(10_000), t20),
             0
         );
 
-        // Even if an upstream resume transitions `Stopped -> Running` at t = 20s, `settled_runtime_us`
-        // (10s) is preserved, the stopped gap [10s, 20s] bills 0, and stale gen0 settlements are rejected.
-        assert_eq!(cursor.settle_status_us(SandboxState::Running, None, t20), 0);
+        // Even if a fresh post-stop observation (`Some(gen1)`) confirms a real upstream resume at
+        // t = 20s, `settled_runtime_us` (10s) is preserved, the stopped gap [10s, 20s] bills 0,
+        // and stale gen0/gen1 settlements are rejected.
+        assert_eq!(
+            cursor.settle_status_us(Some(gen1), SandboxState::Running, None, t20),
+            0
+        );
         let gen2 = cursor.generation();
         assert_eq!(gen2, 2);
+        assert_eq!(
+            cursor.settle_status_us(
+                Some(gen1),
+                SandboxState::Stopped,
+                Some(10_000),
+                t20 + Duration::from_millis(500)
+            ),
+            0
+        );
+        assert!(cursor.snapshot().active);
         assert_eq!(
             cursor.settle_operation_us(Some(gen0), 5_000, false, t20 + Duration::from_secs(1)),
             0
