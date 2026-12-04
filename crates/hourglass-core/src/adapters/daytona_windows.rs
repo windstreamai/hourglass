@@ -1050,6 +1050,14 @@ struct DaytonaGetResponse {
     id: String,
     #[serde(default)]
     state: Option<String>,
+    #[serde(
+        default,
+        alias = "error_reason",
+        alias = "error",
+        alias = "failureReason",
+        alias = "failure_reason"
+    )]
+    error_reason: Option<String>,
     #[serde(default)]
     labels: Option<BTreeMap<String, String>>,
     #[serde(default, alias = "toolbox_proxy_url")]
@@ -1175,6 +1183,35 @@ fn map_daytona_state(raw: Option<&str>) -> SandboxState {
         Some("stopping" | "draining") => SandboxState::Draining,
         Some("stopped" | "archived" | "destroyed" | "deleted") => SandboxState::Stopped,
         _ => SandboxState::Failed,
+    }
+}
+
+fn classify_daytona_failed_state(
+    mode: WorkloadMode,
+    raw_state: Option<&str>,
+    error_reason: Option<&str>,
+) -> FailureCode {
+    let has_oom_hint = |raw: &str| {
+        let lower = raw.to_ascii_lowercase();
+        lower.contains("oom") || lower.contains("out of memory") || lower.contains("out-of-memory")
+    };
+    let has_image_pull_hint = |raw: &str| {
+        let lower = raw.to_ascii_lowercase();
+        lower.contains("image pull")
+            || lower.contains("pull image")
+            || lower.contains("manifest unknown")
+            || lower.contains("image not found")
+    };
+    if raw_state.is_some_and(has_oom_hint) || error_reason.is_some_and(has_oom_hint) {
+        FailureCode::OomKilled
+    } else if raw_state.is_some_and(|s| s.trim().eq_ignore_ascii_case("build_failed"))
+        || error_reason.is_some_and(has_image_pull_hint)
+    {
+        FailureCode::ImagePullFailed
+    } else if mode == WorkloadMode::Worker {
+        FailureCode::WorkerEntrypointFailed
+    } else {
+        FailureCode::Provider5xx
     }
 }
 
@@ -2324,6 +2361,17 @@ impl SandboxProvider for DaytonaWindowsProvider {
         };
 
         let effective_mode = resolved_mode.unwrap_or(WorkloadMode::Command);
+        let failure_code = (state == SandboxState::Failed).then(|| {
+            classify_daytona_failed_state(
+                effective_mode,
+                parsed.state.as_deref(),
+                parsed.error_reason.as_deref(),
+            )
+        });
+        let outcome = match failure_code {
+            Some(code) => ReceiptOutcome::failure(code, DiagnosticStep::Status),
+            None => ReceiptOutcome::success(),
+        };
         let metered_spec = observed
             .clone()
             .unwrap_or_else(default_daytona_windows_resources);
@@ -2334,7 +2382,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
             state,
             exit_code: None,
             active_duration_ms: Some(active_ms),
-            failure_code: None,
+            failure_code,
             resources: observed,
             peak_memory_mb: None,
         };
@@ -2350,7 +2398,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
             &metered_spec,
             metered_ms,
             timings,
-            ReceiptOutcome::success(),
+            outcome,
         );
         Ok(OutcomeEnvelope::new(status_out, receipt))
     }
@@ -2449,6 +2497,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
             .unwrap_or_default();
         let mut observed = observed;
         let mut confirmed_inactive = None;
+        let mut failed_code = None;
         if !stop_bytes.is_empty() {
             if let Ok(info) = serde_json::from_slice::<DaytonaGetResponse>(&stop_bytes) {
                 partial_acc.merge_from(parse_partial_daytona_resources(
@@ -2471,6 +2520,13 @@ impl SandboxProvider for DaytonaWindowsProvider {
                 if info.state.is_some() {
                     let st = map_daytona_state(info.state.as_deref());
                     if matches!(st, SandboxState::Stopped | SandboxState::Failed) {
+                        if st == SandboxState::Failed {
+                            failed_code = Some(classify_daytona_failed_state(
+                                WorkloadMode::Worker,
+                                info.state.as_deref(),
+                                info.error_reason.as_deref(),
+                            ));
+                        }
                         confirmed_inactive = Some(st);
                     }
                 }
@@ -2516,6 +2572,13 @@ impl SandboxProvider for DaytonaWindowsProvider {
                 if info.state.is_some() {
                     let st = map_daytona_state(info.state.as_deref());
                     if matches!(st, SandboxState::Stopped | SandboxState::Failed) {
+                        if st == SandboxState::Failed {
+                            failed_code = Some(classify_daytona_failed_state(
+                                WorkloadMode::Worker,
+                                info.state.as_deref(),
+                                info.error_reason.as_deref(),
+                            ));
+                        }
                         confirmed_inactive = Some(st);
                         break;
                     }
@@ -2552,6 +2615,12 @@ impl SandboxProvider for DaytonaWindowsProvider {
                 (SandboxState::Draining, active_ms, billed_ms)
             }
         };
+        let failure_code = (state == SandboxState::Failed)
+            .then(|| failed_code.unwrap_or(FailureCode::WorkerEntrypointFailed));
+        let outcome = match failure_code {
+            Some(code) => ReceiptOutcome::failure(code, DiagnosticStep::Drain),
+            None => ReceiptOutcome::success(),
+        };
         let status_out = SandboxStatus {
             sandbox_id: sandbox_id.to_string(),
             provider_id: PROVIDER_ID.to_string(),
@@ -2559,7 +2628,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
             state,
             exit_code: None,
             active_duration_ms,
-            failure_code: None,
+            failure_code,
             resources: observed,
             peak_memory_mb: None,
         };
@@ -2575,7 +2644,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
             &metered_spec,
             metered_ms,
             timings,
-            ReceiptOutcome::success(),
+            outcome,
         );
         Ok(OutcomeEnvelope::new(status_out, receipt))
     }
@@ -5949,5 +6018,138 @@ mod tests {
         let cold_missing = daytona_windows_for(&server.uri());
         let missing_err = cold_missing.destroy("dtn_cold_missing").await.unwrap_err();
         assert_eq!(missing_err.upstream_status, Some(404));
+    }
+
+    #[tokio::test]
+    async fn daytona_windows_failed_lifecycles_report_failure_code_and_unsuccessful_receipt() {
+        let canary = DEFAULT_CANARY_SECRET;
+        let server = MockServer::start().await;
+        let worker_state: Arc<Mutex<(String, Option<String>)>> =
+            Arc::new(Mutex::new(("error".to_string(), None)));
+        let cmd_state: Arc<Mutex<(String, Option<String>)>> =
+            Arc::new(Mutex::new(("error".to_string(), None)));
+
+        struct FailedWorkerGet(Arc<Mutex<(String, Option<String>)>>);
+        impl Respond for FailedWorkerGet {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                let (st, reason) = self.0.lock().unwrap().clone();
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "id": "dtn_failed_worker",
+                    "state": st,
+                    "errorReason": reason,
+                    "snapshot": "windows-medium",
+                    "labels": {
+                        HOURGLASS_MODE_LABEL_KEY: "worker"
+                    }
+                }))
+            }
+        }
+
+        struct FailedCmdGet(Arc<Mutex<(String, Option<String>)>>);
+        impl Respond for FailedCmdGet {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                let (st, reason) = self.0.lock().unwrap().clone();
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "id": "dtn_failed_cmd",
+                    "state": st,
+                    "errorReason": reason,
+                    "snapshot": "windows-small",
+                    "labels": {
+                        HOURGLASS_MODE_LABEL_KEY: "command"
+                    }
+                }))
+            }
+        }
+
+        Mock::given(method("GET"))
+            .and(path("/api/sandbox/dtn_failed_worker"))
+            .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+            .respond_with(FailedWorkerGet(Arc::clone(&worker_state)))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/api/sandbox/dtn_failed_cmd"))
+            .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+            .respond_with(FailedCmdGet(Arc::clone(&cmd_state)))
+            .mount(&server)
+            .await;
+
+        let provider = Arc::new(daytona_windows_for(&server.uri()));
+        let router = SandboxRouter::builder()
+            .provider(Arc::clone(&provider) as Arc<dyn SandboxProvider>)
+            .build();
+
+        // 1. Worker in generic `"error"` state -> `SandboxState::Failed`, `WorkerEntrypointFailed`,
+        //    and unsuccessful receipt on both provider and router surfaces.
+        let worker_err_st = router
+            .status_on(PROVIDER_ID, "dtn_failed_worker")
+            .await
+            .expect("status on failed worker");
+        assert_eq!(worker_err_st.data.state, SandboxState::Failed);
+        assert_eq!(worker_err_st.data.mode, WorkloadMode::Worker);
+        assert_eq!(
+            worker_err_st.data.failure_code,
+            Some(FailureCode::WorkerEntrypointFailed)
+        );
+        assert!(!worker_err_st.receipt.outcome.ok);
+        assert_eq!(
+            worker_err_st.receipt.outcome.failure_code,
+            Some(FailureCode::WorkerEntrypointFailed)
+        );
+        assert_eq!(
+            worker_err_st.receipt.outcome.diagnostic_step,
+            Some(DiagnosticStep::Status)
+        );
+
+        // 2. Worker with OOM `errorReason` containing canary secret -> `OomKilled`, scrubbed.
+        *worker_state.lock().unwrap() = (
+            "error".to_string(),
+            Some(format!("guest out of memory ({canary})")),
+        );
+        let worker_oom_st = provider
+            .status("dtn_failed_worker")
+            .await
+            .expect("status on OOM worker");
+        assert_no_canary_leak(&worker_oom_st, canary, "Daytona Windows OOM status");
+        assert_eq!(worker_oom_st.data.state, SandboxState::Failed);
+        assert_eq!(
+            worker_oom_st.data.failure_code,
+            Some(FailureCode::OomKilled)
+        );
+        assert!(!worker_oom_st.receipt.outcome.ok);
+        assert_eq!(
+            worker_oom_st.receipt.outcome.failure_code,
+            Some(FailureCode::OomKilled)
+        );
+
+        // 3. Command sandbox in `"error"` -> `Provider5xx`, and `"build_failed"` -> `ImagePullFailed`.
+        let cmd_err_st = provider
+            .status("dtn_failed_cmd")
+            .await
+            .expect("status on failed command sandbox");
+        assert_eq!(cmd_err_st.data.state, SandboxState::Failed);
+        assert_eq!(cmd_err_st.data.failure_code, Some(FailureCode::Provider5xx));
+        assert!(!cmd_err_st.receipt.outcome.ok);
+        assert_eq!(
+            cmd_err_st.receipt.outcome.failure_code,
+            Some(FailureCode::Provider5xx)
+        );
+
+        *cmd_state.lock().unwrap() = ("build_failed".to_string(), None);
+        let cmd_pull_st = provider
+            .status("dtn_failed_cmd")
+            .await
+            .expect("status on build_failed command sandbox");
+        assert_eq!(cmd_pull_st.data.state, SandboxState::Failed);
+        assert_eq!(
+            cmd_pull_st.data.failure_code,
+            Some(FailureCode::ImagePullFailed)
+        );
+        assert!(!cmd_pull_st.receipt.outcome.ok);
+        assert_eq!(
+            cmd_pull_st.receipt.outcome.failure_code,
+            Some(FailureCode::ImagePullFailed)
+        );
     }
 }

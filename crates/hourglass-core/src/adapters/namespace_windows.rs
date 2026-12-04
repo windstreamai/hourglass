@@ -1127,6 +1127,13 @@ struct NamespaceInstanceMeta {
     instance_id: String,
     #[serde(default, alias = "status")]
     lifecycle: Option<String>,
+    #[serde(
+        default,
+        alias = "failure_reason",
+        alias = "error_message",
+        alias = "error"
+    )]
+    failure_reason: Option<String>,
     #[serde(default)]
     documented_purpose: Option<String>,
     #[serde(default)]
@@ -1136,9 +1143,16 @@ struct NamespaceInstanceMeta {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct NamespaceResponseApplication {
     #[serde(default)]
     name: String,
+    #[serde(default, alias = "state")]
+    status: Option<String>,
+    #[serde(default, alias = "exit_code")]
+    exit_code: Option<i32>,
+    #[serde(default, alias = "failure_reason", alias = "reason")]
+    error: Option<String>,
 }
 
 fn extract_namespace_workload_mode(env: &NamespaceInstanceEnvelope) -> Option<WorkloadMode> {
@@ -1348,6 +1362,81 @@ fn map_namespace_state(raw: Option<&str>) -> SandboxState {
         Some("SUSPENDING" | "STOPPING" | "DRAINING" | "DESTROYING") => SandboxState::Draining,
         Some("SUSPENDED" | "DESTROYED" | "STOPPED" | "TERMINATED") => SandboxState::Stopped,
         _ => SandboxState::Failed,
+    }
+}
+
+fn extract_namespace_app_exit_code(
+    env: &NamespaceInstanceEnvelope,
+    mode: WorkloadMode,
+) -> Option<i32> {
+    let apps = env
+        .metadata
+        .as_ref()
+        .map(|m| m.applications.as_slice())
+        .filter(|a| !a.is_empty())
+        .unwrap_or(env.applications.as_slice());
+    let target_name = match mode {
+        WorkloadMode::Worker => "hourglass-worker",
+        WorkloadMode::Command => "hourglass-command",
+    };
+    apps.iter()
+        .find(|a| a.name.eq_ignore_ascii_case(target_name))
+        .and_then(|a| a.exit_code)
+        .or_else(|| apps.first().and_then(|a| a.exit_code))
+}
+
+fn classify_namespace_failed_state(
+    mode: WorkloadMode,
+    lifecycle: Option<&str>,
+    env: &NamespaceInstanceEnvelope,
+    exit_code: Option<i32>,
+) -> FailureCode {
+    let has_oom_hint = |raw: &str| {
+        let lower = raw.to_ascii_lowercase();
+        lower.contains("oom") || lower.contains("out of memory") || lower.contains("out-of-memory")
+    };
+    let has_image_pull_hint = |raw: &str| {
+        let lower = raw.to_ascii_lowercase();
+        lower.contains("image_pull")
+            || lower.contains("image pull")
+            || lower.contains("pull image")
+            || lower.contains("manifest unknown")
+            || lower.contains("image not found")
+    };
+    let meta_reason = env
+        .metadata
+        .as_ref()
+        .and_then(|m| m.failure_reason.as_deref());
+    let apps = env
+        .metadata
+        .as_ref()
+        .map(|m| m.applications.as_slice())
+        .filter(|a| !a.is_empty())
+        .unwrap_or(env.applications.as_slice());
+    let app_has_oom = apps.iter().any(|a| {
+        a.status.as_deref().is_some_and(has_oom_hint)
+            || a.error.as_deref().is_some_and(has_oom_hint)
+    });
+    let app_has_image_pull = apps.iter().any(|a| {
+        a.status.as_deref().is_some_and(has_image_pull_hint)
+            || a.error.as_deref().is_some_and(has_image_pull_hint)
+    });
+
+    if exit_code == Some(137)
+        || lifecycle.is_some_and(has_oom_hint)
+        || meta_reason.is_some_and(has_oom_hint)
+        || app_has_oom
+    {
+        FailureCode::OomKilled
+    } else if lifecycle.is_some_and(has_image_pull_hint)
+        || meta_reason.is_some_and(has_image_pull_hint)
+        || app_has_image_pull
+    {
+        FailureCode::ImagePullFailed
+    } else if mode == WorkloadMode::Worker {
+        FailureCode::WorkerEntrypointFailed
+    } else {
+        FailureCode::Provider5xx
     }
 }
 
@@ -2410,14 +2499,31 @@ impl SandboxProvider for NamespaceWindowsProvider {
             }
         };
         let effective_mode = resolved_mode.unwrap_or(WorkloadMode::Command);
+        let exit_code = if state == SandboxState::Running {
+            None
+        } else {
+            extract_namespace_app_exit_code(&parsed, effective_mode)
+        };
+        let failure_code = (state == SandboxState::Failed).then(|| {
+            classify_namespace_failed_state(
+                effective_mode,
+                lifecycle.as_deref(),
+                &parsed,
+                exit_code,
+            )
+        });
+        let outcome = match failure_code {
+            Some(code) => ReceiptOutcome::failure(code, DiagnosticStep::Status),
+            None => ReceiptOutcome::success(),
+        };
         let status_out = SandboxStatus {
             sandbox_id: sandbox_id.to_string(),
             provider_id: PROVIDER_ID.to_string(),
             mode: effective_mode,
             state,
-            exit_code: None,
+            exit_code,
             active_duration_ms: Some(active_ms),
-            failure_code: None,
+            failure_code,
             resources: final_observed_resources,
             peak_memory_mb: None,
         };
@@ -2433,7 +2539,7 @@ impl SandboxProvider for NamespaceWindowsProvider {
             &resources_spec,
             metered_ms,
             timings,
-            ReceiptOutcome::success(),
+            outcome,
         );
         Ok(OutcomeEnvelope::new(status_out, receipt))
     }
@@ -2529,6 +2635,7 @@ impl SandboxProvider for NamespaceWindowsProvider {
         let suspend_bytes = response.bytes().await.unwrap_or_default();
         let mut resources_spec = resources_spec;
         let mut confirmed_inactive = None;
+        let mut failed_details: Option<(FailureCode, Option<i32>)> = None;
         if !suspend_bytes.is_empty() {
             if let Ok(env) = serde_json::from_slice::<NamespaceInstanceEnvelope>(&suspend_bytes) {
                 observed_resources =
@@ -2540,6 +2647,12 @@ impl SandboxProvider for NamespaceWindowsProvider {
                 if lc.is_some() {
                     let st = map_namespace_state(lc);
                     if matches!(st, SandboxState::Stopped | SandboxState::Failed) {
+                        if st == SandboxState::Failed {
+                            let ec = extract_namespace_app_exit_code(&env, WorkloadMode::Worker);
+                            let fc =
+                                classify_namespace_failed_state(WorkloadMode::Worker, lc, &env, ec);
+                            failed_details = Some((fc, ec));
+                        }
                         confirmed_inactive = Some(st);
                     }
                 }
@@ -2587,6 +2700,12 @@ impl SandboxProvider for NamespaceWindowsProvider {
                 if lc.is_some() {
                     let st = map_namespace_state(lc);
                     if matches!(st, SandboxState::Stopped | SandboxState::Failed) {
+                        if st == SandboxState::Failed {
+                            let ec = extract_namespace_app_exit_code(&env, WorkloadMode::Worker);
+                            let fc =
+                                classify_namespace_failed_state(WorkloadMode::Worker, lc, &env, ec);
+                            failed_details = Some((fc, ec));
+                        }
                         confirmed_inactive = Some(st);
                         break;
                     }
@@ -2618,14 +2737,26 @@ impl SandboxProvider for NamespaceWindowsProvider {
                 (SandboxState::Draining, active_ms, billed_ms)
             }
         };
+        let (failure_code, exit_code) = if state == SandboxState::Failed {
+            match failed_details {
+                Some((fc, ec)) => (Some(fc), ec),
+                None => (Some(FailureCode::WorkerEntrypointFailed), None),
+            }
+        } else {
+            (None, None)
+        };
+        let outcome = match failure_code {
+            Some(code) => ReceiptOutcome::failure(code, DiagnosticStep::Drain),
+            None => ReceiptOutcome::success(),
+        };
         let status_out = SandboxStatus {
             sandbox_id: sandbox_id.to_string(),
             provider_id: PROVIDER_ID.to_string(),
             mode: WorkloadMode::Worker,
             state,
-            exit_code: None,
+            exit_code,
             active_duration_ms,
-            failure_code: None,
+            failure_code,
             resources: observed_resources,
             peak_memory_mb: None,
         };
@@ -2641,7 +2772,7 @@ impl SandboxProvider for NamespaceWindowsProvider {
             &resources_spec,
             metered_ms,
             timings,
-            ReceiptOutcome::success(),
+            outcome,
         );
         Ok(OutcomeEnvelope::new(status_out, receipt))
     }
@@ -5819,5 +5950,112 @@ mod tests {
             .await
             .expect("cold drain without shape");
         assert_eq!(dr.data.resources, None);
+    }
+
+    #[tokio::test]
+    async fn namespace_windows_failed_lifecycles_report_failure_code_and_unsuccessful_receipt() {
+        let canary = DEFAULT_CANARY_SECRET;
+        let server = MockServer::start().await;
+        let desc_body: Arc<Mutex<serde_json::Value>> = Arc::new(Mutex::new(json!({
+            "metadata": {
+                "instanceId": "nsc_win_failed_01",
+                "status": "FAILED",
+                "documentedPurpose": DOCUMENTED_PURPOSE_WORKER,
+                "applications": [
+                    { "name": "hourglass-worker", "status": "CRASHED", "exitCode": 42 }
+                ]
+            }
+        })));
+
+        struct DynamicDescribe(Arc<Mutex<serde_json::Value>>);
+        impl Respond for DynamicDescribe {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                ResponseTemplate::new(200).set_body_json(self.0.lock().unwrap().clone())
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path(DESCRIBE_INSTANCE_PATH))
+            .respond_with(DynamicDescribe(Arc::clone(&desc_body)))
+            .mount(&server)
+            .await;
+
+        let provider = Arc::new(build_test_provider(server.uri()));
+        let router = SandboxRouter::builder()
+            .provider(Arc::clone(&provider) as Arc<dyn SandboxProvider>)
+            .build();
+
+        // 1. Worker in `"FAILED"` lifecycle -> `SandboxState::Failed`, `WorkerEntrypointFailed`,
+        //    `exit_code: Some(42)`, and unsuccessful receipt on both provider and router surfaces.
+        let worker_err_st = router
+            .status_on(PROVIDER_ID, "nsc_win_failed_01")
+            .await
+            .expect("status on failed Namespace Windows worker");
+        assert_eq!(worker_err_st.data.state, SandboxState::Failed);
+        assert_eq!(worker_err_st.data.mode, WorkloadMode::Worker);
+        assert_eq!(worker_err_st.data.exit_code, Some(42));
+        assert_eq!(
+            worker_err_st.data.failure_code,
+            Some(FailureCode::WorkerEntrypointFailed)
+        );
+        assert!(!worker_err_st.receipt.outcome.ok);
+        assert_eq!(
+            worker_err_st.receipt.outcome.failure_code,
+            Some(FailureCode::WorkerEntrypointFailed)
+        );
+        assert_eq!(
+            worker_err_st.receipt.outcome.diagnostic_step,
+            Some(DiagnosticStep::Status)
+        );
+
+        // 2. Worker with OOM `failureReason` containing canary secret -> `OomKilled`, scrubbed.
+        *desc_body.lock().unwrap() = json!({
+            "metadata": {
+                "instanceId": "nsc_win_failed_01",
+                "status": "FAILED",
+                "failureReason": format!("container OOM killed ({canary})"),
+                "documentedPurpose": DOCUMENTED_PURPOSE_WORKER,
+                "applications": [
+                    { "name": "hourglass-worker", "status": "OOM_KILLED", "exitCode": 137 }
+                ]
+            }
+        });
+        let worker_oom_st = provider
+            .status("nsc_win_failed_01")
+            .await
+            .expect("status on OOM Namespace Windows worker");
+        assert_no_canary_leak(&worker_oom_st, canary, "Namespace Windows OOM status");
+        assert_eq!(worker_oom_st.data.state, SandboxState::Failed);
+        assert_eq!(worker_oom_st.data.exit_code, Some(137));
+        assert_eq!(
+            worker_oom_st.data.failure_code,
+            Some(FailureCode::OomKilled)
+        );
+        assert!(!worker_oom_st.receipt.outcome.ok);
+        assert_eq!(
+            worker_oom_st.receipt.outcome.failure_code,
+            Some(FailureCode::OomKilled)
+        );
+
+        // 3. Command instance in `"FAILED"` lifecycle -> `Provider5xx` + `!outcome.ok`.
+        *desc_body.lock().unwrap() = json!({
+            "metadata": {
+                "instanceId": "nsc_win_failed_cmd",
+                "status": "FAILED",
+                "documentedPurpose": DOCUMENTED_PURPOSE_COMMAND
+            }
+        });
+        let cmd_err_st = provider
+            .status("nsc_win_failed_cmd")
+            .await
+            .expect("status on failed Namespace Windows command instance");
+        assert_eq!(cmd_err_st.data.state, SandboxState::Failed);
+        assert_eq!(cmd_err_st.data.mode, WorkloadMode::Command);
+        assert_eq!(cmd_err_st.data.failure_code, Some(FailureCode::Provider5xx));
+        assert!(!cmd_err_st.receipt.outcome.ok);
+        assert_eq!(
+            cmd_err_st.receipt.outcome.failure_code,
+            Some(FailureCode::Provider5xx)
+        );
     }
 }

@@ -950,16 +950,17 @@ pub(crate) fn build_windows_command_line_args(args: &[String]) -> String {
 
 /// Quotes a single argument token for `cmd.exe /d /v:off /s /c` batch-script (`.bat`/`.cmd`)
 /// invocation using `cmd.exe` batch tokenization rules (rather than CRT backslash escaping):
-/// - Rejects un-escapable `cmd.exe` characters (`\0`, `\r`, `\n`, `%`).
+/// - Rejects un-escapable `cmd.exe` batch characters (`\0`, `\r`, `\n`, `%`, and embedded `"`,
+///   because `cmd.exe` `%~N` strips only outer quotes and leaves doubled `""` inside the parameter).
 /// - Wraps empty tokens, whitespace, and `cmd.exe` delimiters/metacharacters (`&`, `|`, `<`, `>`,
-///   `(`, `)`, `[`, `]`, `{`, `}`, `^`, `=`, `;`, `!`, `+`, `,`, `'`, `~`, `` ` ``, `"`) in `"..."`.
+///   `(`, `)`, `[`, `]`, `{`, `}`, `^`, `=`, `;`, `!`, `+`, `,`, `'`, `~`, `` ` ``) in `"..."`
+///   without altering interior characters.
 /// - Emits `\` verbatim (since `cmd.exe` never treats `\` as an escape character, so CRT-style
-///   backslash doubling would corrupt literal trailing or pre-quote backslashes in `%1`/`%~1`) and
-///   doubles internal `"` as `""` so `cmd.exe`'s quote state machine never exposes metacharacters.
+///   backslash doubling would corrupt literal trailing backslashes in `%1`/`%~1`).
 pub(crate) fn quote_windows_batch_argv_token(arg: &str) -> Option<String> {
     if arg
         .bytes()
-        .any(|b| matches!(b, b'\0' | b'\r' | b'\n' | b'%'))
+        .any(|b| matches!(b, b'\0' | b'\r' | b'\n' | b'%' | b'"'))
     {
         return None;
     }
@@ -970,7 +971,6 @@ pub(crate) fn quote_windows_batch_argv_token(arg: &str) -> Option<String> {
                     c,
                     '\x0b'
                         | '\x0c'
-                        | '"'
                         | '&'
                         | '|'
                         | '<'
@@ -998,19 +998,13 @@ pub(crate) fn quote_windows_batch_argv_token(arg: &str) -> Option<String> {
 
     let mut out = String::with_capacity(arg.len() + 2);
     out.push('"');
-    for ch in arg.chars() {
-        if ch == '"' {
-            out.push_str("\"\"");
-        } else {
-            out.push(ch);
-        }
-    }
+    out.push_str(arg);
     out.push('"');
     Some(out)
 }
 
 /// Joins an argument tail (`argv[1..]`) for safe `cmd.exe /d /v:off /s /c` `.bat`/`.cmd` invocation,
-/// returning `None` if any token contains un-escapable batch characters (`\0`, `\r`, `\n`, `%`).
+/// returning `None` if any token contains un-escapable batch characters (`\0`, `\r`, `\n`, `%`, `"`).
 pub(crate) fn build_windows_batch_command_line_args(args: &[String]) -> Option<String> {
     let mut parts = Vec::with_capacity(args.len());
     for arg in args {
@@ -1727,7 +1721,6 @@ mod tests {
             "/workspace/scripts/build.cmd".to_string(),
             "".to_string(),
             "arg with spaces & a | b < c > d ^ e (f) [g] {h} !bang! ; , = + ~ 'single'".to_string(),
-            r#"{"quote":"inner \"val\"","trail":"C:\workspace\dir\"}"#.to_string(),
             r"C:\workspace\plain_trailing_slash\".to_string(),
             r"C:\workspace\spaced trailing slash\".to_string(),
         ];
@@ -1796,24 +1789,29 @@ mod tests {
             quote_windows_batch_argv_token(r"C:\dir with space\").as_deref(),
             Some(r#""C:\dir with space\""#)
         );
-        assert_eq!(
-            quote_windows_batch_argv_token(r#"a\"b\"#).as_deref(),
-            Some(r#""a\""b\""#)
-        );
+        assert!(quote_windows_batch_argv_token(r#"a\"b\"#).is_none());
 
         let batch_line = &session_env["HG_EXEC_BATCH_ARGS_LINE"];
         let expected_tilde_params: Vec<String> = batch_argv[1..]
             .iter()
-            .map(|a| rewrite_windows_workspace_arg(a).replace('"', "\"\""))
+            .map(|a| rewrite_windows_workspace_arg(a))
             .collect();
         assert_eq!(
             parse_cmd_batch_tilde_args(batch_line),
             expected_tilde_params
         );
 
-        // Un-escapable batch characters (`%`, `\r`, `\n`, `\0`) mark `HG_EXEC_BATCH_UNSAFE=1` while
-        // preserving `HG_EXEC_ARGS_LINE` for native `.exe` targets.
-        for unsafe_arg in ["%PATH%", "100%", "line1\nline2", "line1\rline2"] {
+        // Un-escapable batch characters (`%`, `"`, `\r`, `\n`, `\0`) mark `HG_EXEC_BATCH_UNSAFE=1`
+        // (rejected with exit 126 for `.cmd`/`.bat`) while preserving `HG_EXEC_ARGS_LINE` verbatim
+        // for native `.exe` targets.
+        for unsafe_arg in [
+            "%PATH%",
+            "100%",
+            r#"say "hi" & whoami"#,
+            r#"{"quote":"inner \"val\"","trail":"C:\workspace\dir\"}"#,
+            "line1\nline2",
+            "line1\rline2",
+        ] {
             assert!(quote_windows_batch_argv_token(unsafe_arg).is_none());
             let mut env_check = BTreeMap::new();
             populate_windows_exec_env(
@@ -2004,7 +2002,8 @@ mod tests {
         );
 
         // 3. Invoke a real `.cmd` script through `PS_EXEC_BOOTSTRAP_SCRIPT` (`cmd.exe /d /v:off /s /c`)
-        //    verifying trailing backslashes, spaces, metacharacters, and embedded quotes.
+        //    verifying exact original argument preservation (trailing backslashes, spaces, and batch
+        //    metacharacters) AND explicit rejection (`exit 126`) when an embedded `"` is passed.
         let guest_cmd = format!(r"C:\workspace\{sub}\capture_args.cmd");
         let cmd_source = "@echo off\r\n\
 setlocal DisableDelayedExpansion\r\n\
@@ -2027,16 +2026,22 @@ echo(!a1!^|!a2!^|!a3!^|!a4!\r\n";
             "failed writing capture_args.cmd: stderr={}",
             String::from_utf8_lossy(&write_cmd.stderr)
         );
+        let cmd_inputs = [
+            r"C:\tmp\",
+            r"C:\dir with space\",
+            "say 'hi' & a ^ b (c) !bang! ; , =",
+            r"a\b\c\",
+        ];
         let mut cmd_exec_env = BTreeMap::new();
         populate_windows_exec_env(
             &mut cmd_exec_env,
             &BTreeMap::new(),
             &[
                 guest_cmd.clone(),
-                r"C:\tmp\".to_string(),
-                r"C:\dir with space\".to_string(),
-                r#"say "hi" & whoami"#.to_string(),
-                r#"a\"b\"#.to_string(),
+                cmd_inputs[0].to_string(),
+                cmd_inputs[1].to_string(),
+                cmd_inputs[2].to_string(),
+                cmd_inputs[3].to_string(),
             ],
             None,
             WindowsStdinSource::None,
@@ -2054,7 +2059,35 @@ echo(!a1!^|!a2!^|!a3!^|!a4!\r\n";
         );
         assert_eq!(
             String::from_utf8_lossy(&cmd_out.stdout).trim_end_matches(['\r', '\n']),
-            r#"C:\tmp\|C:\dir with space\|say ""hi"" & whoami|a\""b\"#
+            cmd_inputs.join("|")
+        );
+
+        // Embedded `"` in `.cmd` arguments must be rejected explicitly (exit 126) rather than rewritten.
+        let mut unsafe_quote_env = BTreeMap::new();
+        populate_windows_exec_env(
+            &mut unsafe_quote_env,
+            &BTreeMap::new(),
+            &[guest_cmd.clone(), r#"say "hi" & whoami"#.to_string()],
+            None,
+            WindowsStdinSource::None,
+        );
+        assert_eq!(
+            unsafe_quote_env
+                .get("HG_EXEC_BATCH_UNSAFE")
+                .map(String::as_str),
+            Some("1")
+        );
+        let unsafe_pairs: Vec<(&str, &str)> = unsafe_quote_env
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let unsafe_out = run_ps(PS_EXEC_BOOTSTRAP_SCRIPT, &unsafe_pairs);
+        assert_eq!(
+            unsafe_out.status.code(),
+            Some(126),
+            "embedded quote in .cmd argv must exit 126: stdout={}, stderr={}",
+            String::from_utf8_lossy(&unsafe_out.stdout),
+            String::from_utf8_lossy(&unsafe_out.stderr)
         );
 
         // 4. Reject NTFS hard links inside C:\workspace pointing to an external file on C:\
