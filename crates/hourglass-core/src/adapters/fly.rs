@@ -21,11 +21,11 @@ use crate::config::{FlyProviderConfig, PricingCatalog, DEFAULT_PRICING_CATALOG_V
 use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError};
 use crate::traits::{CredentialSource, ProviderCredentials, RequestAuthContext, SandboxProvider};
 use crate::types::{
-    canonicalize_gpu_model, known_gpu_model_vram_gb, BillingModel, CapabilityDescriptor,
-    CreateSandboxRequest, EgressCapability, ExecOutput, ExecRequest, FileReadResponse,
-    FileWriteRequest, GpuSpec, IsolationTier, OsEnvironment, OutcomeEnvelope, Receipt, ReceiptCost,
-    ReceiptOutcome, ReceiptResources, ReceiptTimings, ResourceSpec, SandboxHandle,
-    SandboxOperation, SandboxState, SandboxStatus, WorkloadMode,
+    canonicalize_gpu_model, known_gpu_model_vram_gb, resolve_requested_gpu, BillingModel,
+    CapabilityDescriptor, CreateSandboxRequest, EgressCapability, ExecOutput, ExecRequest,
+    FileReadResponse, FileWriteRequest, GpuSpec, IsolationTier, OsEnvironment, OutcomeEnvelope,
+    Receipt, ReceiptCost, ReceiptOutcome, ReceiptResources, ReceiptTimings, ResourceSpec,
+    SandboxHandle, SandboxOperation, SandboxState, SandboxStatus, WorkloadMode,
 };
 
 /// Canonical provider identifier for the Fly Machines adapter.
@@ -532,6 +532,65 @@ impl FlyProvider {
         self
     }
 
+    fn normalized_guest_and_resources(
+        &self,
+        req: &CreateSandboxRequest,
+        allocated_gpu: Option<GpuSpec>,
+    ) -> (ResourceSpec, FlyGuestSpec, ResourceSpec) {
+        let mut effective = req.resources.clone();
+        if let Some(min_res) = &req.capabilities.min_resources {
+            if min_res.vcpu.is_finite() && min_res.vcpu > effective.vcpu {
+                effective.vcpu = min_res.vcpu;
+            }
+            if min_res.memory_mb > effective.memory_mb {
+                effective.memory_mb = min_res.memory_mb;
+            }
+            if let Some(min_disk) = min_res.disk_mb {
+                effective.disk_mb = Some(effective.disk_mb.map_or(min_disk, |d| d.max(min_disk)));
+            }
+        }
+        effective.gpu = allocated_gpu.clone();
+        let guest = normalize_fly_guest(&effective, self.cpu_kind);
+        let provisioned = ResourceSpec {
+            vcpu: f64::from(guest.cpus),
+            memory_mb: guest.memory_mb,
+            disk_mb: effective.disk_mb,
+            gpu: allocated_gpu,
+        };
+        (effective, guest, provisioned)
+    }
+
+    fn normalized_resources_within_bounds(
+        &self,
+        req: &CreateSandboxRequest,
+        effective: &ResourceSpec,
+        provisioned: &ResourceSpec,
+    ) -> bool {
+        if let Some(min_res) = &req.capabilities.min_resources {
+            if !min_res.vcpu.is_finite()
+                || min_res.vcpu <= 0.0
+                || min_res.memory_mb == 0
+                || provisioned.vcpu < min_res.vcpu
+                || provisioned.memory_mb < min_res.memory_mb
+            {
+                return false;
+            }
+        }
+        if let Some(ceiling) = &self.max_resources {
+            if !effective.fits_within(ceiling)
+                || !provisioned.fits_within(ceiling)
+                || req
+                    .capabilities
+                    .min_resources
+                    .as_ref()
+                    .is_some_and(|m| !m.fits_within(ceiling))
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     fn resolve_target(
         &self,
         sandbox_id: Option<&str>,
@@ -879,6 +938,38 @@ impl SandboxProvider for FlyProvider {
         self.max_resources.clone()
     }
 
+    fn supports_request(&self, req: &CreateSandboxRequest) -> bool {
+        let requested_gpu = match resolve_requested_gpu(req) {
+            Ok(gpu) => gpu,
+            Err(_) => return false,
+        };
+        let vram_hint = self
+            .max_resources
+            .as_ref()
+            .and_then(|c| c.gpu.as_ref())
+            .and_then(|g| g.min_vram_gb);
+        let allocated_gpu = match requested_gpu {
+            Some(ref gpu) => {
+                let Some(model) = self.capabilities.select_gpu_model_within_ceiling(
+                    gpu,
+                    vram_hint,
+                    self.max_resources.as_ref(),
+                ) else {
+                    return false;
+                };
+                Some(GpuSpec {
+                    model: Some(model),
+                    count: gpu.count,
+                    min_vram_gb: gpu.min_vram_gb,
+                })
+            }
+            None => None,
+        };
+        let (effective, _guest, provisioned) =
+            self.normalized_guest_and_resources(req, allocated_gpu);
+        self.normalized_resources_within_bounds(req, &effective, &provisioned)
+    }
+
     fn current_sandbox_resources(&self, sandbox_id: &str) -> Option<ResourceSpec> {
         self.sessions
             .read()
@@ -923,31 +1014,27 @@ impl SandboxProvider for FlyProvider {
             vram_hint,
             self.max_resources.as_ref(),
         )?;
-        let mut effective_req_resources = req.resources.clone();
-        effective_req_resources.gpu = allocated_gpu.clone();
+        let (effective_req_resources, guest, mut provisioned_resources) =
+            self.normalized_guest_and_resources(req, allocated_gpu.clone());
 
-        if let Some(ceiling) = &self.max_resources {
-            if !effective_req_resources.fits_within(ceiling)
-                || req
-                    .capabilities
-                    .min_resources
-                    .as_ref()
-                    .is_some_and(|m| !m.fits_within(ceiling))
-            {
-                let err = HourglassError::provider(
-                    PROVIDER_ID,
-                    FailureCode::CapabilityUnsatisfied,
-                    DiagnosticStep::CapabilityGate,
-                );
-                return Err(self.attach_failure_receipt(
-                    err,
-                    None,
-                    req.mode,
-                    op,
-                    &effective_req_resources,
-                    ReceiptTimings::default(),
-                ));
-            }
+        if !self.normalized_resources_within_bounds(
+            req,
+            &effective_req_resources,
+            &provisioned_resources,
+        ) {
+            let err = HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::CapabilityUnsatisfied,
+                DiagnosticStep::CapabilityGate,
+            );
+            return Err(self.attach_failure_receipt(
+                err,
+                None,
+                req.mode,
+                op,
+                &effective_req_resources,
+                ReceiptTimings::default(),
+            ));
         }
 
         if req.image.trim().is_empty() {
@@ -993,14 +1080,6 @@ impl SandboxProvider for FlyProvider {
                     cmd: None,
                 }
             }
-        };
-
-        let guest = normalize_fly_guest(&effective_req_resources, self.cpu_kind);
-        let mut provisioned_resources = ResourceSpec {
-            vcpu: f64::from(guest.cpus),
-            memory_mb: guest.memory_mb,
-            disk_mb: req.resources.disk_mb,
-            gpu: allocated_gpu.clone(),
         };
 
         let target = self.resolve_target(None, req.mode, op, &provisioned_resources)?;
@@ -5162,5 +5241,42 @@ mod tests {
         );
         assert_eq!(under_rcpt.resources.gpu_count, None);
         assert_eq!(under_rcpt.resources.gpu_seconds, None);
+
+        // 4. `max_resources` ceiling checks the normalized Fly guest (`performance` CPU 1024 MiB/CPU
+        //    minimum on GPU requests) in both `supports_request` and `create`.
+        let mut small_gpu_req =
+            CreateSandboxRequest::command("nvidia/cuda:12.6.0-base-ubuntu24.04");
+        small_gpu_req.egress = crate::types::EgressPolicy::Full;
+        small_gpu_req.resources = ResourceSpec::new(1.0, 512).with_gpu(GpuSpec::new("A10G", 1));
+
+        let tight_fly = make_fly_provider(
+            "http://127.0.0.1:9",
+            TEST_FLY_CTRL_TOKEN,
+            Some("hg-gpu-app"),
+        )
+        .with_gpu_enabled(true)
+        .with_max_resources(ResourceSpec::new(1.0, 512).with_gpu(GpuSpec::new("A10G", 1)));
+        assert!(
+            !tight_fly.supports_request(&small_gpu_req),
+            "1 vCPU / 512 MiB GPU request promotes to 1024 MiB performance RAM and must fail a 512 MiB ceiling"
+        );
+        let ceiling_err = tight_fly.create(&small_gpu_req).await.unwrap_err();
+        assert_eq!(
+            ceiling_err.failure_code(),
+            FailureCode::CapabilityUnsatisfied
+        );
+        assert_eq!(
+            ceiling_err.diagnostic_step(),
+            DiagnosticStep::CapabilityGate
+        );
+
+        let fitting_fly = make_fly_provider(
+            "http://127.0.0.1:9",
+            TEST_FLY_CTRL_TOKEN,
+            Some("hg-gpu-app"),
+        )
+        .with_gpu_enabled(true)
+        .with_max_resources(ResourceSpec::new(1.0, 1024).with_gpu(GpuSpec::new("A10G", 1)));
+        assert!(fitting_fly.supports_request(&small_gpu_req));
     }
 }

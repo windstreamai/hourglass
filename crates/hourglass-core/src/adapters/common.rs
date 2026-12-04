@@ -2,7 +2,7 @@
 //! construction utilities for cloud sandbox provider adapters.
 
 use std::collections::BTreeMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
@@ -12,7 +12,7 @@ use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError}
 use crate::types::{
     resolve_requested_gpu, BillingModel, CapabilityDescriptor, CreateSandboxRequest, GpuSpec,
     Receipt, ReceiptCost, ReceiptOutcome, ReceiptResources, ReceiptTimings, ResourceSpec,
-    SandboxOperation, WorkloadMode,
+    SandboxOperation, SandboxState, WorkloadMode,
 };
 
 /// Returns elapsed wall-clock milliseconds (clamped to `u64`).
@@ -1220,6 +1220,167 @@ pub(crate) fn build_provider_receipt_with_peak_memory(
         cost,
         outcome,
     )
+}
+
+/// Variant of [`build_provider_receipt`] for `BillingModel::ActiveCpu` GPU-capable providers where
+/// CPU/memory meter active operation duration (`cpu_metered_duration_ms`) while attached GPUs meter
+/// incremental allocated accelerator runtime (`gpu_metered_duration_ms`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_provider_receipt_with_gpu_duration(
+    provider_id: &str,
+    fallback_billing: BillingModel,
+    catalog: Option<&PricingCatalog>,
+    sandbox_id: Option<String>,
+    mode: WorkloadMode,
+    operation: SandboxOperation,
+    cold_start: bool,
+    resources_spec: &ResourceSpec,
+    cpu_metered_duration_ms: u64,
+    gpu_metered_duration_ms: u64,
+    timings: ReceiptTimings,
+    outcome: ReceiptOutcome,
+) -> Receipt {
+    let safe_id = sandbox_id.filter(|id| is_valid_sandbox_id(id));
+    let mut resources =
+        ReceiptResources::from_spec_and_duration_ms(resources_spec, cpu_metered_duration_ms);
+    if let Some(ref gpu) = resources_spec.gpu {
+        if gpu.is_valid() {
+            let gpu_secs = (gpu_metered_duration_ms as f64) / 1000.0;
+            resources.gpu_seconds = Some((gpu.count as f64) * gpu_secs);
+        }
+    }
+    let cost = catalog
+        .and_then(|cat| cat.build_receipt_cost(provider_id, &resources, None).ok())
+        .unwrap_or_else(|| ReceiptCost {
+            billing_model: fallback_billing,
+            pricing_catalog_version: DEFAULT_PRICING_CATALOG_VERSION.to_string(),
+            catalog_estimated_cost_usd: 0.0,
+            provider_reported_cost_usd: None,
+        });
+
+    Receipt::new(
+        safe_id,
+        provider_id,
+        mode,
+        operation,
+        cold_start,
+        timings,
+        resources,
+        cost,
+        outcome,
+    )
+}
+
+/// Monotonic allocated-GPU runtime cursor for `BillingModel::ActiveCpu` providers (`modal`,
+/// `tensorlake`) so background worker/daemon GPU runtime is settled across lifecycle operations
+/// (`status`, `drain`, `destroy`) without double-counting `exec` / `file_io` intervals.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GpuRuntimeCursor {
+    pub active: bool,
+    pub last_billed_at: Option<Instant>,
+}
+
+impl GpuRuntimeCursor {
+    pub(crate) fn from_provisioned(state: SandboxState, now: Instant) -> Self {
+        let active = !matches!(state, SandboxState::Stopped | SandboxState::Failed);
+        Self {
+            active,
+            last_billed_at: active.then_some(now),
+        }
+    }
+
+    pub(crate) const fn seeded() -> Self {
+        Self {
+            active: true,
+            last_billed_at: None,
+        }
+    }
+
+    fn ms_between(start: Instant, end: Instant) -> u64 {
+        end.checked_duration_since(start)
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn credit_operation_ms(&mut self, credited_ms: u64, now: Instant) {
+        if !self.active {
+            self.active = true;
+            self.last_billed_at = Some(now);
+            return;
+        }
+        match self.last_billed_at {
+            Some(last) => {
+                let shifted = last
+                    .checked_add(Duration::from_millis(credited_ms))
+                    .unwrap_or(now);
+                self.last_billed_at = Some(shifted.min(now));
+            }
+            None => {
+                self.last_billed_at = Some(now);
+            }
+        }
+    }
+
+    pub(crate) fn settle_status_ms(&mut self, state: SandboxState, now: Instant) -> u64 {
+        let is_terminal = matches!(state, SandboxState::Stopped | SandboxState::Failed);
+        match (self.active, is_terminal) {
+            (true, false) => {
+                let delta = self
+                    .last_billed_at
+                    .map(|t| Self::ms_between(t, now))
+                    .unwrap_or(0);
+                self.last_billed_at = Some(now);
+                delta
+            }
+            (true, true) => {
+                let delta = self
+                    .last_billed_at
+                    .take()
+                    .map(|t| Self::ms_between(t, now))
+                    .unwrap_or(0);
+                self.active = false;
+                delta
+            }
+            (false, false) => {
+                self.active = true;
+                self.last_billed_at = Some(now);
+                0
+            }
+            (false, true) => 0,
+        }
+    }
+
+    pub(crate) fn settle_drain_ms(
+        &mut self,
+        state: SandboxState,
+        drain_ms: u64,
+        now: Instant,
+    ) -> u64 {
+        if !self.active {
+            return 0;
+        }
+        let is_terminal = matches!(state, SandboxState::Stopped | SandboxState::Failed);
+        let delta = self
+            .last_billed_at
+            .map(|t| Self::ms_between(t, now).max(drain_ms))
+            .unwrap_or(drain_ms);
+        if is_terminal {
+            self.active = false;
+            self.last_billed_at = None;
+        } else {
+            self.last_billed_at = Some(now);
+        }
+        delta
+    }
+
+    pub(crate) fn settle_teardown_ms(self, teardown_ms: u64, now: Instant) -> u64 {
+        if !self.active {
+            return 0;
+        }
+        self.last_billed_at
+            .map(|t| Self::ms_between(t, now).max(teardown_ms))
+            .unwrap_or(teardown_ms)
+    }
 }
 
 /// Resolves and validates the GPU allocation for `req` against `capabilities` (and optional

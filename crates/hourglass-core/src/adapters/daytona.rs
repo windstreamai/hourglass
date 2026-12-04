@@ -1747,9 +1747,11 @@ impl SandboxProvider for DaytonaProvider {
         let state = map_daytona_state(parsed.state.as_deref());
         let is_inactive = matches!(state, SandboxState::Stopped | SandboxState::Failed);
         let now = Instant::now();
-        let (known_resources, metered_resources, active_ms, metered_ms) = {
+        let (known_resources, current_resources, metered_resources, active_ms, metered_ms) = {
             let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = guard.get_mut(sandbox_id) {
+                let prior_resources = existing.resources.clone();
+                let had_active_interval = existing.active_since.is_some();
                 let fb_gpu = existing.resources.gpu.clone();
                 existing.partial_resources.merge_from(parsed_partial);
                 if let Some(obs) = existing.partial_resources.resolve(fb_gpu.as_ref()) {
@@ -1802,9 +1804,17 @@ impl SandboxProvider for DaytonaProvider {
                     }
                     (None, true) => (existing.accumulated_active_ms.max(1), 0),
                 };
+                // Settle the elapsed active interval `[last_billed_at, now]` against the prior
+                // allocation before the newly observed resources take effect for subsequent intervals.
+                let settled_resources = if had_active_interval && delta_ms > 0 {
+                    prior_resources
+                } else {
+                    existing.resources.clone()
+                };
                 (
                     existing.observed_resources.clone(),
                     existing.resources.clone(),
+                    settled_resources,
                     active_ms,
                     delta_ms,
                 )
@@ -1828,7 +1838,7 @@ impl SandboxProvider for DaytonaProvider {
                         paused_at: is_inactive.then_some(now),
                     },
                 );
-                (obs, metered, 1, 0)
+                (obs, metered.clone(), metered, 1, 0)
             }
         };
         if let Some(entry) = self
@@ -1837,7 +1847,7 @@ impl SandboxProvider for DaytonaProvider {
             .unwrap_or_else(|e| e.into_inner())
             .get_mut(sandbox_id)
         {
-            entry.1 = metered_resources.clone();
+            entry.1 = current_resources;
         }
         let status_out = SandboxStatus {
             sandbox_id: parsed.id,
@@ -3142,6 +3152,7 @@ mod tests {
             2.0 * total_active_s
         );
 
+        tokio::time::sleep(Duration::from_millis(25)).await;
         *status_response.lock().unwrap() = json!({
             "id": "dtn_gpu_resize_01",
             "state": "started",
@@ -3158,6 +3169,21 @@ mod tests {
             None,
             "explicit upstream gpu: 0 must clear GPU allocation rather than retaining stale H100"
         );
+        assert_eq!(
+            st_zero.receipt.resources.gpu_model.as_deref(),
+            Some("H100"),
+            "status observing gpu: 0 must settle the preceding 25ms active 2x H100 interval before clearing GPUs"
+        );
+        assert!(st_zero.receipt.resources.gpu_seconds.unwrap() >= 0.04);
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let st_after_zero = provider
+            .status("dtn_gpu_resize_01")
+            .await
+            .expect("subsequent status after gpu: 0");
+        assert_eq!(st_after_zero.receipt.resources.gpu_model, None);
+        assert_eq!(st_after_zero.receipt.resources.gpu_count, None);
+        assert_eq!(st_after_zero.receipt.resources.gpu_seconds, None);
     }
 
     #[tokio::test]

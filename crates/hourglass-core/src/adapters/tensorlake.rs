@@ -16,10 +16,10 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::adapters::common::{
-    build_provider_receipt, elapsed_ms, format_colon_gpu_spec, is_valid_sandbox_id,
-    map_reqwest_transport_error, map_upstream_http_status, normalize_workspace_path,
-    percent_encode_component, require_valid_sandbox_id, resolve_provider_gpu_allocation,
-    validate_exec_argv,
+    build_provider_receipt_with_gpu_duration, elapsed_ms, format_colon_gpu_spec,
+    is_valid_sandbox_id, map_reqwest_transport_error, map_upstream_http_status,
+    normalize_workspace_path, percent_encode_component, require_valid_sandbox_id,
+    resolve_provider_gpu_allocation, validate_exec_argv, GpuRuntimeCursor,
 };
 use crate::config::{PricingCatalog, TensorlakeProviderConfig};
 use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError};
@@ -57,6 +57,7 @@ pub struct TensorlakeProvider {
     process_poll_interval: Duration,
     sessions: RwLock<HashMap<String, TensorlakeSession>>,
     seeded_fallbacks: RwLock<HashMap<String, ResourceSpec>>,
+    gpu_cursors: RwLock<HashMap<String, GpuRuntimeCursor>>,
 }
 
 impl std::fmt::Debug for TensorlakeProvider {
@@ -133,6 +134,7 @@ impl TensorlakeProvider {
             process_poll_interval: DEFAULT_PROCESS_POLL_INTERVAL,
             sessions: RwLock::new(HashMap::new()),
             seeded_fallbacks: RwLock::new(HashMap::new()),
+            gpu_cursors: RwLock::new(HashMap::new()),
         }
     }
 
@@ -344,6 +346,43 @@ impl TensorlakeProvider {
         Ok(entry.proxy_url.clone())
     }
 
+    fn credit_gpu_operation_ms(&self, sandbox_id: &str, credited_ms: u64) {
+        if credited_ms == 0 {
+            return;
+        }
+        let now = Instant::now();
+        self.gpu_cursors
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(sandbox_id.to_string())
+            .or_insert_with(GpuRuntimeCursor::seeded)
+            .credit_operation_ms(credited_ms, now);
+    }
+
+    fn settle_gpu_status_ms(&self, sandbox_id: &str, state: SandboxState) -> u64 {
+        let now = Instant::now();
+        let mut guard = self.gpu_cursors.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(cursor) = guard.get_mut(sandbox_id) {
+            cursor.settle_status_ms(state, now)
+        } else {
+            guard.insert(
+                sandbox_id.to_string(),
+                GpuRuntimeCursor::from_provisioned(state, now),
+            );
+            0
+        }
+    }
+
+    fn settle_gpu_teardown_ms(&self, sandbox_id: &str, teardown_ms: u64) -> u64 {
+        let now = Instant::now();
+        self.gpu_cursors
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(sandbox_id)
+            .map(|cursor| cursor.settle_teardown_ms(teardown_ms, now))
+            .unwrap_or(teardown_ms)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn make_receipt(
         &self,
@@ -356,7 +395,33 @@ impl TensorlakeProvider {
         timings: ReceiptTimings,
         outcome: ReceiptOutcome,
     ) -> Receipt {
-        build_provider_receipt(
+        self.make_receipt_with_gpu_ms(
+            sandbox_id,
+            mode,
+            operation,
+            cold_start,
+            resources_spec,
+            active_cpu_ms,
+            active_cpu_ms,
+            timings,
+            outcome,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_receipt_with_gpu_ms(
+        &self,
+        sandbox_id: Option<String>,
+        mode: WorkloadMode,
+        operation: SandboxOperation,
+        cold_start: bool,
+        resources_spec: &ResourceSpec,
+        active_cpu_ms: u64,
+        gpu_ms: u64,
+        timings: ReceiptTimings,
+        outcome: ReceiptOutcome,
+    ) -> Receipt {
+        build_provider_receipt_with_gpu_duration(
             PROVIDER_ID,
             BillingModel::ActiveCpu,
             self.pricing_catalog.as_ref(),
@@ -366,6 +431,7 @@ impl TensorlakeProvider {
             cold_start,
             resources_spec,
             active_cpu_ms,
+            gpu_ms,
             timings,
             outcome,
         )
@@ -515,6 +581,11 @@ impl SandboxProvider for TensorlakeProvider {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .insert(sandbox_id.to_string(), resources.clone());
+        self.gpu_cursors
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(sandbox_id.to_string())
+            .or_insert_with(GpuRuntimeCursor::seeded);
         true
     }
 
@@ -693,6 +764,8 @@ impl SandboxProvider for TensorlakeProvider {
             })
             .unwrap_or_else(|| format!("https://{}.{sandbox_domain}", created.id));
 
+        let now = Instant::now();
+        let state = map_tensorlake_state(created.status.as_deref());
         let provision_ms = elapsed_ms(started).max(1);
         self.sessions
             .write()
@@ -703,15 +776,22 @@ impl SandboxProvider for TensorlakeProvider {
                     proxy_url,
                     resources: allocated_resources.clone(),
                     resources_known: true,
-                    created_at: Instant::now(),
+                    created_at: now,
                 },
+            );
+        self.gpu_cursors
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                created.id.clone(),
+                GpuRuntimeCursor::from_provisioned(state, now),
             );
 
         let handle = SandboxHandle {
             sandbox_id: created.id.clone(),
             provider_id: PROVIDER_ID.to_string(),
             mode: WorkloadMode::Command,
-            state: map_tensorlake_state(created.status.as_deref()),
+            state,
             provider_instance_id: Some(created.id.clone()),
         };
         let timings = ReceiptTimings {
@@ -1040,6 +1120,7 @@ impl SandboxProvider for TensorlakeProvider {
                     } else {
                         0
                     };
+                    self.credit_gpu_operation_ms(sandbox_id, metered_ms);
                     let rcpt = self.make_receipt(
                         Some(sandbox_id.to_string()),
                         WorkloadMode::Command,
@@ -1054,6 +1135,7 @@ impl SandboxProvider for TensorlakeProvider {
                 }
                 Err(_deadline_elapsed) => {
                     let exec_ms = elapsed_ms(started).max(1);
+                    self.credit_gpu_operation_ms(sandbox_id, exec_ms);
                     let err = HourglassError::provider(
                         PROVIDER_ID,
                         FailureCode::ExecTimeout,
@@ -1078,6 +1160,7 @@ impl SandboxProvider for TensorlakeProvider {
             };
 
         let exec_ms = elapsed_ms(started).max(1);
+        self.credit_gpu_operation_ms(sandbox_id, exec_ms);
         let timings = ReceiptTimings {
             exec_ms: Some(exec_ms),
             ..ReceiptTimings::default()
@@ -1189,6 +1272,7 @@ impl SandboxProvider for TensorlakeProvider {
         }
         let _ = response.bytes().await;
         let file_io_ms = elapsed_ms(started).max(1);
+        self.credit_gpu_operation_ms(sandbox_id, file_io_ms);
         let timings = ReceiptTimings {
             file_io_ms: Some(file_io_ms),
             ..ReceiptTimings::default()
@@ -1305,6 +1389,7 @@ impl SandboxProvider for TensorlakeProvider {
             })?
             .to_vec();
         let file_io_ms = elapsed_ms(started).max(1);
+        self.credit_gpu_operation_ms(sandbox_id, file_io_ms);
         let timings = ReceiptTimings {
             file_io_ms: Some(file_io_ms),
             ..ReceiptTimings::default()
@@ -1405,12 +1490,14 @@ impl SandboxProvider for TensorlakeProvider {
             .as_ref()
             .map(|s| elapsed_ms(s.created_at))
             .unwrap_or(0);
+        let state = map_tensorlake_state(parsed.status.as_deref());
+        let gpu_ms = self.settle_gpu_status_ms(sandbox_id, state);
         let known_resources = resources_known.then(|| resources_spec.clone());
         let status_out = SandboxStatus {
             sandbox_id: parsed.id,
             provider_id: PROVIDER_ID.to_string(),
             mode: WorkloadMode::Command,
-            state: map_tensorlake_state(parsed.status.as_deref()),
+            state,
             exit_code: None,
             active_duration_ms: Some(active_ms),
             failure_code: None,
@@ -1421,13 +1508,14 @@ impl SandboxProvider for TensorlakeProvider {
             active_duration_ms: Some(active_ms),
             ..ReceiptTimings::default()
         };
-        let receipt = self.make_receipt(
+        let receipt = self.make_receipt_with_gpu_ms(
             Some(sandbox_id.to_string()),
             WorkloadMode::Command,
             SandboxOperation::Status,
             false,
             &resources_spec,
             0,
+            gpu_ms,
             timings,
             ReceiptOutcome::success(),
         );
@@ -1518,17 +1606,19 @@ impl SandboxProvider for TensorlakeProvider {
             .remove(sandbox_id);
 
         let teardown_ms = elapsed_ms(started).max(1);
+        let gpu_ms = self.settle_gpu_teardown_ms(sandbox_id, teardown_ms);
         let timings = ReceiptTimings {
             teardown_ms: Some(teardown_ms),
             ..ReceiptTimings::default()
         };
-        let receipt = self.make_receipt(
+        let receipt = self.make_receipt_with_gpu_ms(
             Some(sandbox_id.to_string()),
             WorkloadMode::Command,
             SandboxOperation::Destroy,
             false,
             &resources_spec,
             teardown_ms,
+            gpu_ms,
             timings,
             ReceiptOutcome::success(),
         );
@@ -2039,6 +2129,13 @@ mod tests {
             .mount(&proxy_server)
             .await;
 
+        Mock::given(method("DELETE"))
+            .and(path("/sandboxes/tl_reattach_gpu_01"))
+            .and(bearer_token(TEST_TL_KEY))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "ok": true })))
+            .mount(&control_server)
+            .await;
+
         let provider: Arc<dyn SandboxProvider> = Arc::new(tensorlake_for(&control_server.uri()));
         let router = SandboxRouter::builder()
             .providers(vec![provider])
@@ -2055,6 +2152,26 @@ mod tests {
             seeded_spec.clone(),
         );
 
+        // 1. Initial stateless `status` before any in-process cursor timestamp exists emits `0.0`
+        //    GPU-seconds (never manufacturing cumulative `active_duration_ms`).
+        let st_initial = router
+            .status("tl_reattach_gpu_01")
+            .await
+            .expect("initial stateless Tensorlake GPU status");
+        assert_eq!(st_initial.data.resources, Some(seeded_spec.clone()));
+        assert_eq!(st_initial.receipt.resources.vcpu_seconds, 0.0);
+        assert_eq!(
+            st_initial.receipt.resources.gpu_model.as_deref(),
+            Some("H100")
+        );
+        assert_eq!(st_initial.receipt.resources.gpu_count, Some(2));
+        assert_eq!(st_initial.receipt.resources.gpu_seconds, Some(0.0));
+        assert_eq!(st_initial.receipt.cost.catalog_estimated_cost_usd, 0.0);
+
+        // 2. Subsequent background GPU runtime is settled incrementally on `status` and `destroy`
+        //    without double-counting `exec` intervals, while CPU stays strictly `ActiveCpu`.
+        let window_started = Instant::now();
+        tokio::time::sleep(Duration::from_millis(25)).await;
         let exec_env = router
             .exec("tl_reattach_gpu_01", &ExecRequest::new(["nvidia-smi"]))
             .await
@@ -2066,23 +2183,33 @@ mod tests {
         assert_eq!(exec_env.receipt.resources.gpu_count, Some(2));
         assert!(exec_env.receipt.resources.gpu_seconds.unwrap() > 0.0);
 
-        tokio::time::sleep(Duration::from_millis(15)).await;
-        for _ in 0..2 {
-            let st_env = router
-                .status("tl_reattach_gpu_01")
-                .await
-                .expect("stateless Tensorlake GPU status");
-            assert_eq!(st_env.data.resources, Some(seeded_spec.clone()));
-            assert_eq!(st_env.receipt.resources.vcpu_seconds, 0.0);
-            assert_eq!(st_env.receipt.resources.memory_gb_seconds, 0.0);
-            assert_eq!(st_env.receipt.resources.gpu_model.as_deref(), Some("H100"));
-            assert_eq!(st_env.receipt.resources.gpu_count, Some(2));
-            assert_eq!(
-                st_env.receipt.resources.gpu_seconds,
-                Some(0.0),
-                "observational ActiveCpu status must never manufacture billable GPU-seconds from active_duration_ms"
-            );
-            assert_eq!(st_env.receipt.cost.catalog_estimated_cost_usd, 0.0);
-        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let st_delta = router
+            .status("tl_reattach_gpu_01")
+            .await
+            .expect("incremental Tensorlake GPU status");
+        assert_eq!(st_delta.receipt.resources.vcpu_seconds, 0.0);
+        assert_eq!(st_delta.receipt.resources.memory_gb_seconds, 0.0);
+        assert!(
+            st_delta.receipt.resources.gpu_seconds.unwrap() >= 0.08,
+            "status must settle pre- and post-exec background 2x H100 runtime, got {:?}",
+            st_delta.receipt.resources.gpu_seconds
+        );
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let destroyed = router
+            .destroy("tl_reattach_gpu_01")
+            .await
+            .expect("Tensorlake GPU destroy");
+        let total_window_s = window_started.elapsed().as_secs_f64();
+        let total_gpu_s = exec_env.receipt.resources.gpu_seconds.unwrap()
+            + st_delta.receipt.resources.gpu_seconds.unwrap()
+            + destroyed.receipt.resources.gpu_seconds.unwrap();
+        assert!(destroyed.receipt.resources.gpu_seconds.unwrap() >= 0.03);
+        assert!(
+            total_gpu_s <= 2.0 * total_window_s + 0.02,
+            "exec + status + destroy GPU-seconds ({total_gpu_s}) must not double-count intervals over 2 * window ({})",
+            2.0 * total_window_s
+        );
     }
 }
