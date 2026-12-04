@@ -641,7 +641,7 @@ impl SandboxProvider for CloudflareProvider {
             operation,
             parsed.cold_start,
             timings,
-            &req.resources,
+            &metered_resources,
             parsed.provision_ms,
             ReceiptOutcome::success(),
         );
@@ -1105,15 +1105,19 @@ impl SandboxProvider for CloudflareProvider {
 
         let observed_from_status = sanitize_observed_bridge_resources(parsed.resources);
         if let Some(ref obs) = observed_from_status {
-            if let Some(entry) = self
-                .sandboxes
+            self.sandboxes
                 .lock()
                 .expect("cloudflare sandbox tracking lock")
-                .get_mut(sandbox_id)
-            {
-                entry.observed_resources = Some(obs.clone());
-                entry.resources = obs.clone();
-            }
+                .entry(sandbox_id.to_string())
+                .and_modify(|entry| {
+                    entry.observed_resources = Some(obs.clone());
+                    entry.resources = obs.clone();
+                })
+                .or_insert_with(|| TrackedSandbox {
+                    mode: parsed.mode,
+                    resources: obs.clone(),
+                    observed_resources: Some(obs.clone()),
+                });
         }
         let known_resources = observed_from_status
             .or_else(|| tracked.as_ref().and_then(|t| t.observed_resources.clone()));
@@ -1220,8 +1224,24 @@ impl SandboxProvider for CloudflareProvider {
         };
 
         if let Some(obs) = sanitize_observed_bridge_resources(parsed.resources) {
+            self.sandboxes
+                .lock()
+                .expect("cloudflare sandbox tracking lock")
+                .entry(sandbox_id.to_string())
+                .and_modify(|entry| {
+                    entry.observed_resources = Some(obs.clone());
+                    entry.resources = obs.clone();
+                })
+                .or_insert_with(|| TrackedSandbox {
+                    mode: WorkloadMode::Worker,
+                    resources: obs.clone(),
+                    observed_resources: Some(obs.clone()),
+                });
             known_resources = Some(obs);
         }
+        let effective_metered = known_resources
+            .clone()
+            .unwrap_or_else(|| resources_spec.clone());
         let status_out = SandboxStatus {
             sandbox_id: sandbox_id.to_string(),
             provider_id: PROVIDER_ID.to_string(),
@@ -1243,7 +1263,7 @@ impl SandboxProvider for CloudflareProvider {
             SandboxOperation::Drain,
             false,
             timings,
-            &resources_spec,
+            &effective_metered,
             parsed.drain_ms,
             ReceiptOutcome::success(),
         );
@@ -2797,5 +2817,136 @@ mod tests {
                 .unwrap_err();
             assert_eq!(mode_err.failure_code(), FailureCode::CapabilityUnsatisfied);
         }
+    }
+
+    #[tokio::test]
+    async fn cloudflare_create_and_drain_meter_and_retain_observed_allocations() {
+        let server = MockServer::start().await;
+
+        // 1. Create requests 1 vCPU / 512 MiB, upstream allocates 2 vCPU / 1024 MiB.
+        Mock::given(method("POST"))
+            .and(path("/v1/sandbox"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "id": "sbx_cf_create_obs",
+                "status": "running",
+                "cold_start": true,
+                "provision_ms": 200,
+                "resources": {
+                    "vcpu": 2.0,
+                    "memory_mb": 1024,
+                    "disk_mb": 8192
+                }
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+
+        // 2. Second spawn_worker omits resources on create; drain is the first operation to report
+        //    observed 4 vCPU / 2048 MiB, followed by a status response omitting resources.
+        Mock::given(method("POST"))
+            .and(path("/v1/sandbox"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "id": "sbx_cf_drain_obs",
+                "status": "running",
+                "cold_start": true,
+                "provision_ms": 150
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/sandbox/sbx_cf_drain_obs/drain"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": "draining",
+                "drain_ms": 500,
+                "resources": {
+                    "vcpu": 4.0,
+                    "memory_mb": 2048
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/sandbox/sbx_cf_drain_obs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "sbx_cf_drain_obs",
+                "mode": "worker",
+                "status": "stopped",
+                "exit_code": 0,
+                "active_duration_ms": 900
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/v1/sandbox/sbx_cf_drain_obs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "deleted": true,
+                "teardown_ms": 100
+            })))
+            .mount(&server)
+            .await;
+
+        let provider =
+            CloudflareProvider::new(make_credential_source(&server.uri(), TEST_SANDBOX_API_KEY));
+
+        let mut create_req = CreateSandboxRequest::command("cloudflare/sandbox:latest");
+        create_req.resources = ResourceSpec::new(1.0, 512);
+        let created = provider
+            .create(&create_req)
+            .await
+            .expect("create with observed allocation");
+        assert_eq!(created.receipt.resources.vcpu, 2.0);
+        assert_eq!(created.receipt.resources.memory_mb, 1024);
+
+        let requested_only_rcpt = provider.make_receipt(
+            Some("sbx_cf_create_obs".to_string()),
+            WorkloadMode::Command,
+            SandboxOperation::Create,
+            true,
+            created.receipt.timings.clone(),
+            &create_req.resources,
+            200,
+            ReceiptOutcome::success(),
+        );
+        assert!(
+            created.receipt.cost.catalog_estimated_cost_usd
+                > requested_only_rcpt.cost.catalog_estimated_cost_usd,
+            "create receipt cost must reflect observed 2 vCPU / 1024 MiB allocation"
+        );
+
+        let mut worker_req = CreateSandboxRequest::worker(
+            "cloudflare/sandbox-worker:latest",
+            vec!["node".into(), "worker.mjs".into()],
+        );
+        worker_req.resources = ResourceSpec::new(1.0, 512);
+        provider
+            .spawn_worker(&worker_req)
+            .await
+            .expect("spawn worker without create resources");
+
+        let drained = provider
+            .drain("sbx_cf_drain_obs")
+            .await
+            .expect("drain observes allocation");
+        assert_eq!(drained.data.resources, Some(ResourceSpec::new(4.0, 2048)));
+        assert_eq!(drained.receipt.resources.vcpu, 4.0);
+        assert_eq!(drained.receipt.resources.memory_mb, 2048);
+
+        let status_after = provider
+            .status("sbx_cf_drain_obs")
+            .await
+            .expect("subsequent status without resources retains drain observation");
+        assert_eq!(
+            status_after.data.resources,
+            Some(ResourceSpec::new(4.0, 2048))
+        );
+        assert_eq!(status_after.receipt.resources.vcpu, 4.0);
+        assert_eq!(status_after.receipt.resources.memory_mb, 2048);
+
+        let destroyed = provider
+            .destroy("sbx_cf_drain_obs")
+            .await
+            .expect("destroy meters retained drain allocation");
+        assert_eq!(destroyed.receipt.resources.vcpu, 4.0);
+        assert_eq!(destroyed.receipt.resources.memory_mb, 2048);
     }
 }

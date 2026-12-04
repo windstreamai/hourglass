@@ -563,7 +563,7 @@ impl SandboxProvider for DaytonaProvider {
             image: resolved_image,
             env: req.env.expose_for_guest_injection(),
             network_block_all,
-            auto_stop_interval: (req.ttl_secs / 60).max(1),
+            auto_stop_interval: req.ttl_secs.div_ceil(60).max(1),
             target: target.as_deref(),
             entrypoint: (req.mode == WorkloadMode::Worker && !req.entrypoint.is_empty())
                 .then_some(req.entrypoint.as_slice()),
@@ -742,7 +742,7 @@ impl SandboxProvider for DaytonaProvider {
             command: argv_to_posix_command(&req.argv, None),
             cwd: req.cwd.as_deref(),
             env: req.env.expose_for_guest_injection(),
-            timeout: req.timeout_ms.map(|ms| (ms / 1000).max(1)),
+            timeout: req.timeout_ms.map(|ms| ms.div_ceil(1000).max(1)),
         };
 
         let effective_toolbox = session.toolbox_base_url.as_deref().unwrap_or(&toolbox_base);

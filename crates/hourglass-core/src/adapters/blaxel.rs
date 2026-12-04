@@ -1172,6 +1172,9 @@ impl SandboxProvider for BlaxelProvider {
         }
         let known_resources =
             observed_now.or_else(|| session.as_ref().and_then(|s| s.observed_resources.clone()));
+        let effective_metered = known_resources
+            .clone()
+            .unwrap_or_else(|| resources_spec.clone());
         let status_out = SandboxStatus {
             sandbox_id: parsed.metadata.name,
             provider_id: PROVIDER_ID.to_string(),
@@ -1192,7 +1195,7 @@ impl SandboxProvider for BlaxelProvider {
             mode,
             SandboxOperation::Status,
             false,
-            &resources_spec,
+            &effective_metered,
             0,
             timings,
             ReceiptOutcome::success(),

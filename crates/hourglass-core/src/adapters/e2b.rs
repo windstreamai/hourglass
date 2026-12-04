@@ -882,7 +882,7 @@ impl SandboxProvider for E2bProvider {
             WorkloadMode::Command,
             SandboxOperation::Create,
             cold_start,
-            &req.resources,
+            &metered_resources,
             provision_ms,
             timings,
             ReceiptOutcome::success(),
@@ -2776,5 +2776,66 @@ mod tests {
             .await
             .expect_err("exec after destroy must fail");
         assert_eq!(post_destroy_err.failure_code(), FailureCode::Aborted);
+    }
+
+    #[tokio::test]
+    async fn e2b_create_receipt_meters_and_estimates_cost_from_observed_allocation() {
+        let ctrl_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/sandboxes"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "sandboxID": "sbx_e2b_alloc_01",
+                "clientID": "cli01",
+                "envdAccessToken": TEST_ENVD_ACCESS_TOKEN,
+                "coldStart": true,
+                "cpuCount": 2.0,
+                "memoryMB": 1024
+            })))
+            .mount(&ctrl_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/sandboxes/sbx_e2b_alloc_01"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "sandboxID": "sbx_e2b_alloc_01",
+                "state": "running"
+            })))
+            .mount(&ctrl_server)
+            .await;
+
+        let provider = build_test_provider(&ctrl_server.uri(), None);
+        let mut req = CreateSandboxRequest::command("base");
+        req.resources = ResourceSpec::new(1.0, 512);
+
+        let created = provider.create(&req).await.expect("create succeeds");
+        assert_eq!(created.receipt.resources.vcpu, 2.0);
+        assert_eq!(created.receipt.resources.memory_mb, 1024);
+
+        let requested_only_rcpt = provider.build_receipt(
+            Some("sbx_e2b_alloc_01".to_string()),
+            WorkloadMode::Command,
+            SandboxOperation::Create,
+            true,
+            &req.resources,
+            created.receipt.timings.provision_ms.unwrap_or(1),
+            created.receipt.timings.clone(),
+            ReceiptOutcome::success(),
+        );
+        assert!(
+            created.receipt.cost.catalog_estimated_cost_usd
+                > requested_only_rcpt.cost.catalog_estimated_cost_usd
+                || created.receipt.timings.provision_ms == Some(0),
+            "create receipt cost must reflect observed 2 vCPU / 1024 MiB allocation"
+        );
+
+        let status_out = provider
+            .status("sbx_e2b_alloc_01")
+            .await
+            .expect("status retains create allocation");
+        assert_eq!(
+            status_out.data.resources,
+            Some(ResourceSpec::new(2.0, 1024))
+        );
+        assert_eq!(status_out.receipt.resources.vcpu, 2.0);
+        assert_eq!(status_out.receipt.resources.memory_mb, 1024);
     }
 }

@@ -598,7 +598,7 @@ impl SandboxProvider for TensorlakeProvider {
             WorkloadMode::Command,
             SandboxOperation::Create,
             true,
-            &req.resources,
+            &allocated_resources,
             provision_ms,
             timings,
             ReceiptOutcome::success(),
