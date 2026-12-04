@@ -61,10 +61,12 @@ const MAX_WINDOWS_VCPU: u32 = 32;
 const MAX_WINDOWS_MEMORY_MB: u64 = 131_072;
 const DEFAULT_TEARDOWN_POLL_INTERVAL_MS: u64 = 200;
 const DEFAULT_TEARDOWN_MAX_POLLS: u32 = 100;
+const DOCUMENTED_PURPOSE_COMMAND: &str = "hourglass ephemeral Windows sandbox [mode=command]";
+const DOCUMENTED_PURPOSE_WORKER: &str = "hourglass ephemeral Windows sandbox [mode=worker]";
 
 #[derive(Clone)]
 struct NamespaceWindowsSession {
-    mode: WorkloadMode,
+    mode: Option<WorkloadMode>,
     command_endpoint: Option<String>,
     resources: ResourceSpec,
     guest_env: BTreeMap<String, String>,
@@ -597,7 +599,9 @@ impl NamespaceWindowsProvider {
         operation: SandboxOperation,
     ) -> Result<NamespaceWindowsSession, HourglassError> {
         if let Some(existing) = self.session(instance_id) {
-            return Ok(existing);
+            if existing.mode.is_some() {
+                return Ok(existing);
+            }
         }
 
         let fallback_resources = default_namespace_windows_resources();
@@ -662,6 +666,7 @@ impl NamespaceWindowsProvider {
         })?;
 
         let resources = extract_resources_from_envelope(&parsed, &fallback_resources);
+        let observed_mode = extract_namespace_workload_mode(&parsed);
         let raw_lifecycle = parsed
             .metadata
             .as_ref()
@@ -677,11 +682,11 @@ impl NamespaceWindowsProvider {
         );
         let now = Instant::now();
         let recovered = NamespaceWindowsSession {
-            mode: fallback_mode,
-            command_endpoint,
-            resources,
+            mode: observed_mode,
+            command_endpoint: command_endpoint.clone(),
+            resources: resources.clone(),
             guest_env: BTreeMap::new(),
-            guest_env_loaded: fallback_mode != WorkloadMode::Command,
+            guest_env_loaded: observed_mode != Some(WorkloadMode::Command),
             accumulated_active_ms: 0,
             active_since: should_meter.then_some(now),
             last_billed_at: should_meter.then_some(now),
@@ -689,10 +694,19 @@ impl NamespaceWindowsProvider {
         };
 
         let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
-        let entry = guard
-            .entry(instance_id.to_string())
-            .or_insert_with(|| recovered.clone());
-        Ok(entry.clone())
+        if let Some(existing) = guard.get_mut(instance_id) {
+            existing.resources = resources;
+            if existing.command_endpoint.is_none() {
+                existing.command_endpoint = command_endpoint;
+            }
+            if existing.mode.is_none() && observed_mode.is_some() {
+                existing.mode = observed_mode;
+                existing.guest_env_loaded = observed_mode != Some(WorkloadMode::Command);
+            }
+            return Ok(existing.clone());
+        }
+        guard.insert(instance_id.to_string(), recovered.clone());
+        Ok(recovered)
     }
 
     async fn best_effort_destroy_instance(&self, base_url: &str, token: &str, instance_id: &str) {
@@ -826,7 +840,7 @@ impl NamespaceWindowsProvider {
             guard.insert(
                 sandbox_id.to_string(),
                 NamespaceWindowsSession {
-                    mode: WorkloadMode::Worker,
+                    mode: Some(WorkloadMode::Worker),
                     command_endpoint: None,
                     resources,
                     guest_env: BTreeMap::new(),
@@ -874,7 +888,7 @@ impl NamespaceWindowsProvider {
             guard.insert(
                 sandbox_id.to_string(),
                 NamespaceWindowsSession {
-                    mode: WorkloadMode::Worker,
+                    mode: Some(WorkloadMode::Worker),
                     command_endpoint: None,
                     resources,
                     guest_env: BTreeMap::new(),
@@ -909,13 +923,14 @@ impl NamespaceWindowsProvider {
     fn require_command_mode(
         &self,
         sandbox_id: &str,
-        session_mode: WorkloadMode,
+        session_mode: Option<WorkloadMode>,
         operation: SandboxOperation,
         resources_spec: &ResourceSpec,
     ) -> Result<(), HourglassError> {
-        if session_mode == WorkloadMode::Command {
+        if session_mode == Some(WorkloadMode::Command) {
             return Ok(());
         }
+        let receipt_mode = session_mode.unwrap_or(WorkloadMode::Command);
         let err = HourglassError::config(ConfigErrorKind::UnsupportedWorkloadMode {
             provider_id: PROVIDER_ID.to_string(),
             mode: WorkloadMode::Command,
@@ -923,8 +938,31 @@ impl NamespaceWindowsProvider {
         Err(self.attach_failure_receipt(
             err,
             Some(sandbox_id.to_string()),
-            session_mode,
+            receipt_mode,
             operation,
+            resources_spec,
+        ))
+    }
+
+    fn require_worker_mode(
+        &self,
+        sandbox_id: &str,
+        session_mode: Option<WorkloadMode>,
+        resources_spec: &ResourceSpec,
+    ) -> Result<(), HourglassError> {
+        if session_mode == Some(WorkloadMode::Worker) {
+            return Ok(());
+        }
+        let receipt_mode = session_mode.unwrap_or(WorkloadMode::Worker);
+        let err = HourglassError::config(ConfigErrorKind::UnsupportedWorkloadMode {
+            provider_id: PROVIDER_ID.to_string(),
+            mode: WorkloadMode::Worker,
+        });
+        Err(self.attach_failure_receipt(
+            err,
+            Some(sandbox_id.to_string()),
+            receipt_mode,
+            SandboxOperation::Drain,
             resources_spec,
         ))
     }
@@ -1048,6 +1086,10 @@ struct NamespaceInstanceEnvelope {
     #[serde(default)]
     instance_id: Option<String>,
     #[serde(default)]
+    documented_purpose: Option<String>,
+    #[serde(default)]
+    applications: Vec<NamespaceResponseApplication>,
+    #[serde(default)]
     shape: Option<NamespaceResponseShape>,
     #[serde(default)]
     metadata: Option<NamespaceInstanceMeta>,
@@ -1063,7 +1105,49 @@ struct NamespaceInstanceMeta {
     #[serde(default, alias = "status")]
     lifecycle: Option<String>,
     #[serde(default)]
+    documented_purpose: Option<String>,
+    #[serde(default)]
+    applications: Vec<NamespaceResponseApplication>,
+    #[serde(default)]
     shape: Option<NamespaceResponseShape>,
+}
+
+#[derive(Deserialize)]
+struct NamespaceResponseApplication {
+    #[serde(default)]
+    name: String,
+}
+
+fn extract_namespace_workload_mode(env: &NamespaceInstanceEnvelope) -> Option<WorkloadMode> {
+    if let Some(purpose) = env
+        .metadata
+        .as_ref()
+        .and_then(|m| m.documented_purpose.as_deref())
+        .or(env.documented_purpose.as_deref())
+    {
+        let lower = purpose.to_ascii_lowercase();
+        if lower.contains("[mode=worker]") {
+            return Some(WorkloadMode::Worker);
+        }
+        if lower.contains("[mode=command]") {
+            return Some(WorkloadMode::Command);
+        }
+    }
+    let apps = env
+        .metadata
+        .as_ref()
+        .map(|m| m.applications.as_slice())
+        .filter(|a| !a.is_empty())
+        .unwrap_or(env.applications.as_slice());
+    for app in apps {
+        if app.name.eq_ignore_ascii_case("hourglass-worker") {
+            return Some(WorkloadMode::Worker);
+        }
+        if app.name.eq_ignore_ascii_case("hourglass-command") {
+            return Some(WorkloadMode::Command);
+        }
+    }
+    None
 }
 
 #[derive(Deserialize)]
@@ -1360,6 +1444,10 @@ impl SandboxProvider for NamespaceWindowsProvider {
             Vec::new()
         };
 
+        let documented_purpose = match req.mode {
+            WorkloadMode::Command => DOCUMENTED_PURPOSE_COMMAND,
+            WorkloadMode::Worker => DOCUMENTED_PURPOSE_WORKER,
+        };
         let payload = NamespaceCreateInstanceRequest {
             shape: NamespaceShape {
                 os: "windows",
@@ -1367,7 +1455,7 @@ impl SandboxProvider for NamespaceWindowsProvider {
                 virtual_cpu: vcpu,
                 memory_megabytes: memory_mb,
             },
-            documented_purpose: "hourglass ephemeral Windows sandbox",
+            documented_purpose,
             deadline,
             network_policy,
             applications,
@@ -1604,7 +1692,7 @@ impl SandboxProvider for NamespaceWindowsProvider {
             .insert(
                 instance_id.clone(),
                 NamespaceWindowsSession {
-                    mode: req.mode,
+                    mode: Some(req.mode),
                     command_endpoint,
                     resources: effective_resources.clone(),
                     guest_env: guest_env_ref.clone(),
@@ -1652,12 +1740,14 @@ impl SandboxProvider for NamespaceWindowsProvider {
             .map(|s| s.resources.clone())
             .unwrap_or_else(default_namespace_windows_resources);
         if let Some(s) = &existing_session {
-            self.require_command_mode(
-                sandbox_id,
-                s.mode,
-                SandboxOperation::Exec,
-                &prelim_resources,
-            )?;
+            if s.mode.is_some() {
+                self.require_command_mode(
+                    sandbox_id,
+                    s.mode,
+                    SandboxOperation::Exec,
+                    &prelim_resources,
+                )?;
+            }
         }
         require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Exec).map_err(|err| {
             self.attach_failure_receipt(
@@ -1678,7 +1768,7 @@ impl SandboxProvider for NamespaceWindowsProvider {
             )
         })?;
 
-        let mut session = match existing_session {
+        let mut session = match existing_session.filter(|s| s.mode.is_some()) {
             Some(s) => s,
             None => {
                 self.ensure_session(
@@ -1851,12 +1941,14 @@ impl SandboxProvider for NamespaceWindowsProvider {
             .map(|s| s.resources.clone())
             .unwrap_or_else(default_namespace_windows_resources);
         if let Some(s) = &existing_session {
-            self.require_command_mode(
-                sandbox_id,
-                s.mode,
-                SandboxOperation::WriteFile,
-                &prelim_resources,
-            )?;
+            if s.mode.is_some() {
+                self.require_command_mode(
+                    sandbox_id,
+                    s.mode,
+                    SandboxOperation::WriteFile,
+                    &prelim_resources,
+                )?;
+            }
         }
         let (_canonical_path, guest_path) =
             normalize_windows_workspace_path(&req.path, PROVIDER_ID).map_err(|err| {
@@ -1880,7 +1972,7 @@ impl SandboxProvider for NamespaceWindowsProvider {
             },
         )?;
 
-        let session = match existing_session {
+        let session = match existing_session.filter(|s| s.mode.is_some()) {
             Some(s) => s,
             None => {
                 self.ensure_session(
@@ -1944,12 +2036,14 @@ impl SandboxProvider for NamespaceWindowsProvider {
             .map(|s| s.resources.clone())
             .unwrap_or_else(default_namespace_windows_resources);
         if let Some(s) = &existing_session {
-            self.require_command_mode(
-                sandbox_id,
-                s.mode,
-                SandboxOperation::ReadFile,
-                &prelim_resources,
-            )?;
+            if s.mode.is_some() {
+                self.require_command_mode(
+                    sandbox_id,
+                    s.mode,
+                    SandboxOperation::ReadFile,
+                    &prelim_resources,
+                )?;
+            }
         }
         let (canonical_path, guest_path) = normalize_windows_workspace_path(path, PROVIDER_ID)
             .map_err(|err| {
@@ -1973,7 +2067,7 @@ impl SandboxProvider for NamespaceWindowsProvider {
             },
         )?;
 
-        let session = match existing_session {
+        let session = match existing_session.filter(|s| s.mode.is_some()) {
             Some(s) => s,
             None => {
                 self.ensure_session(
@@ -2080,9 +2174,9 @@ impl SandboxProvider for NamespaceWindowsProvider {
         sandbox_id: &str,
     ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError> {
         let session = self.session(sandbox_id);
-        let mode = session
+        let prelim_mode = session
             .as_ref()
-            .map(|s| s.mode)
+            .and_then(|s| s.mode)
             .unwrap_or(WorkloadMode::Command);
         let mut resources_spec = session
             .as_ref()
@@ -2093,7 +2187,7 @@ impl SandboxProvider for NamespaceWindowsProvider {
                 self.attach_failure_receipt(
                     err,
                     Some(sandbox_id.to_string()),
-                    mode,
+                    prelim_mode,
                     SandboxOperation::Status,
                     &resources_spec,
                 )
@@ -2102,7 +2196,7 @@ impl SandboxProvider for NamespaceWindowsProvider {
 
         let (token, base_url, _) = self.resolve_creds(
             Some(sandbox_id.to_string()),
-            mode,
+            prelim_mode,
             SandboxOperation::Status,
             &resources_spec,
         )?;
@@ -2122,7 +2216,7 @@ impl SandboxProvider for NamespaceWindowsProvider {
                 self.attach_failure_receipt(
                     hg_err,
                     Some(sandbox_id.to_string()),
-                    mode,
+                    prelim_mode,
                     SandboxOperation::Status,
                     &resources_spec,
                 )
@@ -2140,7 +2234,7 @@ impl SandboxProvider for NamespaceWindowsProvider {
             return Err(self.attach_failure_receipt(
                 hg_err,
                 Some(sandbox_id.to_string()),
-                mode,
+                prelim_mode,
                 SandboxOperation::Status,
                 &resources_spec,
             ));
@@ -2155,12 +2249,13 @@ impl SandboxProvider for NamespaceWindowsProvider {
             self.attach_failure_receipt(
                 err,
                 Some(sandbox_id.to_string()),
-                mode,
+                prelim_mode,
                 SandboxOperation::Status,
                 &resources_spec,
             )
         })?;
         resources_spec = extract_resources_from_envelope(&parsed, &resources_spec);
+        let observed_mode = extract_namespace_workload_mode(&parsed);
         let lifecycle = parsed.metadata.as_ref().and_then(|m| m.lifecycle.clone());
         let has_explicit_lifecycle = lifecycle
             .as_deref()
@@ -2175,7 +2270,7 @@ impl SandboxProvider for NamespaceWindowsProvider {
         let is_inactive = matches!(state, SandboxState::Stopped | SandboxState::Failed);
         let should_start_meter = has_explicit_lifecycle && !is_inactive;
 
-        let (active_ms, metered_ms) = {
+        let (resolved_mode, active_ms, metered_ms) = {
             let now = Instant::now();
             let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = guard.get_mut(sandbox_id) {
@@ -2183,7 +2278,12 @@ impl SandboxProvider for NamespaceWindowsProvider {
                 if existing.command_endpoint.is_none() {
                     existing.command_endpoint = recovered_endpoint;
                 }
-                match (existing.active_since, is_inactive) {
+                if existing.mode.is_none() && observed_mode.is_some() {
+                    existing.mode = observed_mode;
+                    existing.guest_env_loaded = observed_mode != Some(WorkloadMode::Command);
+                }
+                let current_mode = existing.mode;
+                let (active, billed) = match (existing.active_since, is_inactive) {
                     (Some(since), false) => {
                         let active = existing
                             .accumulated_active_ms
@@ -2220,29 +2320,31 @@ impl SandboxProvider for NamespaceWindowsProvider {
                         (existing.accumulated_active_ms.max(1), 0)
                     }
                     (None, _) => (existing.accumulated_active_ms.max(1), 0),
-                }
+                };
+                (current_mode, active, billed)
             } else {
                 guard.insert(
                     sandbox_id.to_string(),
                     NamespaceWindowsSession {
-                        mode,
+                        mode: observed_mode,
                         command_endpoint: recovered_endpoint,
                         resources: resources_spec.clone(),
                         guest_env: BTreeMap::new(),
-                        guest_env_loaded: mode != WorkloadMode::Command,
+                        guest_env_loaded: observed_mode != Some(WorkloadMode::Command),
                         accumulated_active_ms: u64::from(is_inactive),
                         active_since: should_start_meter.then_some(now),
                         last_billed_at: should_start_meter.then_some(now),
                         paused_at: is_inactive.then_some(now),
                     },
                 );
-                (1, 0)
+                (observed_mode, 1, 0)
             }
         };
+        let effective_mode = resolved_mode.unwrap_or(WorkloadMode::Command);
         let status_out = SandboxStatus {
             sandbox_id: sandbox_id.to_string(),
             provider_id: PROVIDER_ID.to_string(),
-            mode,
+            mode: effective_mode,
             state,
             exit_code: None,
             active_duration_ms: Some(active_ms),
@@ -2256,7 +2358,7 @@ impl SandboxProvider for NamespaceWindowsProvider {
         };
         let receipt = self.make_receipt(
             Some(sandbox_id.to_string()),
-            mode,
+            effective_mode,
             SandboxOperation::Status,
             false,
             &resources_spec,
@@ -2271,10 +2373,16 @@ impl SandboxProvider for NamespaceWindowsProvider {
         &self,
         sandbox_id: &str,
     ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError> {
-        let resources_spec = self
-            .session(sandbox_id)
-            .map(|s| s.resources)
+        let existing_session = self.session(sandbox_id);
+        let prelim_resources = existing_session
+            .as_ref()
+            .map(|s| s.resources.clone())
             .unwrap_or_else(default_namespace_windows_resources);
+        if let Some(s) = &existing_session {
+            if s.mode.is_some() {
+                self.require_worker_mode(sandbox_id, s.mode, &prelim_resources)?;
+            }
+        }
         require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Drain).map_err(
             |err| {
                 self.attach_failure_receipt(
@@ -2282,10 +2390,25 @@ impl SandboxProvider for NamespaceWindowsProvider {
                     Some(sandbox_id.to_string()),
                     WorkloadMode::Worker,
                     SandboxOperation::Drain,
-                    &resources_spec,
+                    &prelim_resources,
                 )
             },
         )?;
+
+        let session = match existing_session.filter(|s| s.mode.is_some()) {
+            Some(s) => s,
+            None => {
+                self.ensure_session(
+                    sandbox_id,
+                    WorkloadMode::Worker,
+                    DiagnosticStep::Drain,
+                    SandboxOperation::Drain,
+                )
+                .await?
+            }
+        };
+        self.require_worker_mode(sandbox_id, session.mode, &session.resources)?;
+        let resources_spec = session.resources;
 
         let (token, base_url, _) = self.resolve_creds(
             Some(sandbox_id.to_string()),
@@ -2439,10 +2562,8 @@ impl SandboxProvider for NamespaceWindowsProvider {
 
     async fn destroy(&self, sandbox_id: &str) -> Result<OutcomeEnvelope<()>, HourglassError> {
         let session = self.session(sandbox_id);
-        let mode = session
-            .as_ref()
-            .map(|s| s.mode)
-            .unwrap_or(WorkloadMode::Command);
+        let mut resolved_mode = session.as_ref().and_then(|s| s.mode);
+        let mut mode = resolved_mode.unwrap_or(WorkloadMode::Command);
         let mut resources_spec = session
             .as_ref()
             .map(|s| s.resources.clone())
@@ -2592,6 +2713,12 @@ impl SandboxProvider for NamespaceWindowsProvider {
                 })?;
 
             resources_spec = extract_resources_from_envelope(&env, &resources_spec);
+            if resolved_mode.is_none() {
+                if let Some(m) = extract_namespace_workload_mode(&env) {
+                    resolved_mode = Some(m);
+                    mode = m;
+                }
+            }
             let lifecycle = env.metadata.as_ref().and_then(|m| m.lifecycle.as_deref());
             if is_terminal_destroyed_lifecycle(lifecycle) {
                 confirmed_destroyed = true;
@@ -2696,10 +2823,12 @@ mod tests {
                 assert_eq!(v["shape"]["machineArch"], "amd64");
                 assert_eq!(v["shape"]["virtualCpu"], 1);
                 assert_eq!(v["shape"]["memoryMegabytes"], 2_048);
-                assert_eq!(
-                    v["documentedPurpose"],
-                    "hourglass ephemeral Windows sandbox"
-                );
+                let expected_purpose = if v.get("applications").is_some() {
+                    DOCUMENTED_PURPOSE_WORKER
+                } else {
+                    DOCUMENTED_PURPOSE_COMMAND
+                };
+                assert_eq!(v["documentedPurpose"], expected_purpose);
                 assert_eq!(
                     v["networkPolicy"],
                     json!({
@@ -4539,12 +4668,14 @@ mod tests {
                 let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
                 // Command mode with empty entrypoint sends empty `applications` on CreateInstance.
                 assert!(v.get("applications").is_none());
+                assert_eq!(v["documentedPurpose"], DOCUMENTED_PURPOSE_COMMAND);
                 let mut g = self.0.lock().unwrap();
                 *g += 1;
                 ResponseTemplate::new(200).set_body_json(json!({
                     "metadata": {
                         "instanceId": format!("nsc_cold_env_{}", *g),
-                        "status": "READY"
+                        "status": "READY",
+                        "documentedPurpose": DOCUMENTED_PURPOSE_COMMAND
                     }
                 }))
             }
@@ -4561,7 +4692,11 @@ mod tests {
                     "READY"
                 };
                 ResponseTemplate::new(200).set_body_json(json!({
-                    "metadata": { "instanceId": id, "status": st }
+                    "metadata": {
+                        "instanceId": id,
+                        "status": st,
+                        "documentedPurpose": DOCUMENTED_PURPOSE_COMMAND
+                    }
                 }))
             }
         }
@@ -4782,5 +4917,260 @@ mod tests {
             destroyed_ids.lock().unwrap().as_slice(),
             &["nsc_cold_env_2"]
         );
+    }
+
+    #[tokio::test]
+    async fn namespace_windows_recovers_worker_and_command_modes_across_cold_providers_and_fails_closed_when_unlabelled(
+    ) {
+        use crate::types::MeasurementVantage;
+
+        type InstanceRecord = (String, Option<String>);
+        let server = MockServer::start().await;
+        let create_seq = Arc::new(Mutex::new(0usize));
+        let instances: Arc<Mutex<BTreeMap<String, InstanceRecord>>> =
+            Arc::new(Mutex::new(BTreeMap::from([(
+                "nsc_unlabelled_ext".to_string(),
+                ("READY".to_string(), None),
+            )])));
+
+        struct ModeCreateResp {
+            seq: Arc<Mutex<usize>>,
+            instances: Arc<Mutex<BTreeMap<String, InstanceRecord>>>,
+        }
+        impl Respond for ModeCreateResp {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let purpose = v["documentedPurpose"].as_str().map(str::to_string);
+                let mut g = self.seq.lock().unwrap();
+                *g += 1;
+                let id = format!("nsc_mode_rec_{}", *g);
+                self.instances
+                    .lock()
+                    .unwrap()
+                    .insert(id.clone(), ("READY".to_string(), purpose.clone()));
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "metadata": {
+                        "instanceId": id,
+                        "status": "READY",
+                        "documentedPurpose": purpose
+                    }
+                }))
+            }
+        }
+
+        struct ModeDescribeResp(Arc<Mutex<BTreeMap<String, InstanceRecord>>>);
+        impl Respond for ModeDescribeResp {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let id = v["instanceId"].as_str().unwrap_or("");
+                let Some((st, purpose)) = self.0.lock().unwrap().get(id).cloned() else {
+                    return ResponseTemplate::new(404);
+                };
+                let mut meta = json!({
+                    "instanceId": id,
+                    "status": st
+                });
+                if let Some(p) = purpose {
+                    meta["documentedPurpose"] = json!(p);
+                }
+                ResponseTemplate::new(200).set_body_json(json!({ "metadata": meta }))
+            }
+        }
+
+        struct ModeSuspendResp(Arc<Mutex<BTreeMap<String, InstanceRecord>>>);
+        impl Respond for ModeSuspendResp {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let id = v["instanceId"].as_str().unwrap_or("");
+                if let Some(entry) = self.0.lock().unwrap().get_mut(id) {
+                    entry.0 = "SUSPENDED".to_string();
+                }
+                ResponseTemplate::new(200).set_body_json(json!({}))
+            }
+        }
+
+        struct ModeCmdResp;
+        impl Respond for ModeCmdResp {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let cmd_arr = v["command"]["command"].as_array().unwrap();
+                let decoded_ps =
+                    decode_powershell_utf16le_b64(cmd_arr[4].as_str().unwrap()).unwrap();
+                if decoded_ps == PS_READ_GUEST_ENV_SCRIPT {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "exitStatus": { "code": 0 },
+                        "stdout": ""
+                    }))
+                } else {
+                    assert_eq!(decoded_ps, PS_EXEC_BOOTSTRAP_SCRIPT);
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "exitStatus": { "code": 0 },
+                        "stdout": BASE64_STANDARD.encode(b"cmd-ok")
+                    }))
+                }
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path(CREATE_INSTANCE_PATH))
+            .and(bearer_token(TEST_NS_WIN_TOKEN))
+            .respond_with(ModeCreateResp {
+                seq: Arc::clone(&create_seq),
+                instances: Arc::clone(&instances),
+            })
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path(DESCRIBE_INSTANCE_PATH))
+            .and(bearer_token(TEST_NS_WIN_TOKEN))
+            .respond_with(ModeDescribeResp(Arc::clone(&instances)))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path(SUSPEND_INSTANCE_PATH))
+            .and(bearer_token(TEST_NS_WIN_TOKEN))
+            .respond_with(ModeSuspendResp(Arc::clone(&instances)))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path(RUN_COMMAND_PATH))
+            .and(bearer_token(TEST_NS_WIN_TOKEN))
+            .respond_with(ModeCmdResp)
+            .mount(&server)
+            .await;
+
+        // 1. Spawn a Worker on `provider_creator`, then verify cold `status`, `exec`, `write_file`,
+        //    `read_file`, and `drain` on fresh `NamespaceWindowsProvider` instances!
+        let provider_creator = build_test_provider(server.uri());
+        let worker_req = CreateSandboxRequest::worker(
+            "windows-server-2022",
+            vec![
+                "powershell.exe".into(),
+                "-NoProfile".into(),
+                "-Command".into(),
+                "Start-Sleep -Seconds 30".into(),
+            ],
+        );
+        let worker = provider_creator
+            .spawn_worker(&worker_req)
+            .await
+            .expect("spawn worker");
+        let worker_id = worker.data.sandbox_id;
+
+        // Cold `status` recovers `WorkloadMode::Worker` + `MeasurementVantage::OutOfBand`.
+        let cold_status_provider = build_test_provider(server.uri());
+        let worker_status = cold_status_provider
+            .status(&worker_id)
+            .await
+            .expect("cold worker status");
+        assert_eq!(worker_status.data.mode, WorkloadMode::Worker);
+        assert_eq!(worker_status.receipt.mode, WorkloadMode::Worker);
+        assert_eq!(
+            worker_status.receipt.measurement_vantage,
+            MeasurementVantage::OutOfBand
+        );
+
+        // Cold `exec` / `write_file` / `read_file` on a brand-new provider reject Worker sandboxes!
+        let cold_ops_provider = build_test_provider(server.uri());
+        let exec_err = cold_ops_provider
+            .exec(&worker_id, &ExecRequest::new(["whoami"]))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            exec_err.config_error,
+            Some(ConfigErrorKind::UnsupportedWorkloadMode {
+                mode: WorkloadMode::Command,
+                ..
+            })
+        ));
+        let exec_rcpt = exec_err.receipt().expect("worker exec failure receipt");
+        assert_eq!(exec_rcpt.mode, WorkloadMode::Worker);
+        assert_eq!(exec_rcpt.measurement_vantage, MeasurementVantage::OutOfBand);
+
+        let write_err = cold_ops_provider
+            .write_file(
+                &worker_id,
+                &FileWriteRequest {
+                    path: "/workspace/nope.txt".into(),
+                    contents: b"blocked".to_vec(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            write_err.config_error,
+            Some(ConfigErrorKind::UnsupportedWorkloadMode { .. })
+        ));
+
+        let read_err = cold_ops_provider
+            .read_file(&worker_id, "/workspace/nope.txt")
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            read_err.config_error,
+            Some(ConfigErrorKind::UnsupportedWorkloadMode { .. })
+        ));
+
+        let drained = cold_ops_provider
+            .drain(&worker_id)
+            .await
+            .expect("cold worker drain");
+        assert_eq!(drained.data.mode, WorkloadMode::Worker);
+        assert_eq!(drained.data.state, SandboxState::Stopped);
+
+        // 2. Command sandbox rejects `drain` on both warm and cold providers while allowing cold `exec`.
+        let cmd = provider_creator
+            .create(&CreateSandboxRequest::command("windows-server-2022"))
+            .await
+            .expect("create command");
+        let cmd_id = cmd.data.sandbox_id;
+        assert!(matches!(
+            provider_creator
+                .drain(&cmd_id)
+                .await
+                .unwrap_err()
+                .config_error,
+            Some(ConfigErrorKind::UnsupportedWorkloadMode {
+                mode: WorkloadMode::Worker,
+                ..
+            })
+        ));
+
+        let cold_cmd_provider = build_test_provider(server.uri());
+        let cold_drain_err = cold_cmd_provider.drain(&cmd_id).await.unwrap_err();
+        assert!(matches!(
+            cold_drain_err.config_error,
+            Some(ConfigErrorKind::UnsupportedWorkloadMode {
+                mode: WorkloadMode::Worker,
+                ..
+            })
+        ));
+        let cold_exec = cold_cmd_provider
+            .exec(&cmd_id, &ExecRequest::new(["whoami"]))
+            .await
+            .expect("cold command exec");
+        assert_eq!(cold_exec.data.stdout_utf8_lossy(), "cmd-ok");
+
+        // 3. Unlabelled external instance (`documentedPurpose` absent) fails closed on mode-sensitive operations!
+        let cold_ext_provider = build_test_provider(server.uri());
+        assert!(matches!(
+            cold_ext_provider
+                .exec("nsc_unlabelled_ext", &ExecRequest::new(["whoami"]))
+                .await
+                .unwrap_err()
+                .config_error,
+            Some(ConfigErrorKind::UnsupportedWorkloadMode { .. })
+        ));
+        assert!(matches!(
+            cold_ext_provider
+                .drain("nsc_unlabelled_ext")
+                .await
+                .unwrap_err()
+                .config_error,
+            Some(ConfigErrorKind::UnsupportedWorkloadMode { .. })
+        ));
     }
 }
