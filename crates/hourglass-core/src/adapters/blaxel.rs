@@ -42,6 +42,7 @@ struct BlaxelSession {
     runtime_url: String,
     mode: WorkloadMode,
     resources: ResourceSpec,
+    resources_known: bool,
     created_at: Instant,
 }
 
@@ -305,6 +306,7 @@ impl BlaxelProvider {
             runtime_url,
             mode: fallback_mode,
             resources: fallback_resources,
+            resources_known: false,
             created_at: Instant::now(),
         };
 
@@ -599,6 +601,7 @@ impl SandboxProvider for BlaxelProvider {
                     runtime_url,
                     mode: req.mode,
                     resources: req.resources.clone(),
+                    resources_known: true,
                     created_at: Instant::now(),
                 },
             );
@@ -1118,6 +1121,10 @@ impl SandboxProvider for BlaxelProvider {
             .as_ref()
             .map(|s| elapsed_ms(s.created_at))
             .unwrap_or(0);
+        let known_resources = session
+            .as_ref()
+            .filter(|s| s.resources_known)
+            .map(|s| s.resources.clone());
         let status_out = SandboxStatus {
             sandbox_id: parsed.metadata.name,
             provider_id: PROVIDER_ID.to_string(),
@@ -1126,7 +1133,7 @@ impl SandboxProvider for BlaxelProvider {
             exit_code: None,
             active_duration_ms: Some(active_ms),
             failure_code: None,
-            resources: Some(resources_spec.clone()),
+            resources: known_resources,
             peak_memory_mb: None,
         };
         let timings = ReceiptTimings {
@@ -1151,6 +1158,10 @@ impl SandboxProvider for BlaxelProvider {
         sandbox_id: &str,
     ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError> {
         let session = self.session(sandbox_id);
+        let known_resources = session
+            .as_ref()
+            .filter(|s| s.resources_known)
+            .map(|s| s.resources.clone());
         let resources_spec = session
             .as_ref()
             .map(|s| s.resources.clone())
@@ -1237,7 +1248,7 @@ impl SandboxProvider for BlaxelProvider {
             exit_code: None,
             active_duration_ms: None,
             failure_code: None,
-            resources: Some(resources_spec.clone()),
+            resources: known_resources,
             peak_memory_mb: None,
         };
         let timings = ReceiptTimings {

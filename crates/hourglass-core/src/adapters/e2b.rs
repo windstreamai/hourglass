@@ -1397,17 +1397,18 @@ impl SandboxProvider for E2bProvider {
             })?;
 
         let state = map_e2b_sandbox_state(detail.state.as_deref());
-        let resources_spec = match (detail.cpu_count, detail.memory_mb, &session) {
+        let known_status_resources = match (detail.cpu_count, detail.memory_mb, &session) {
             (Some(vcpu), Some(memory_mb), _) if vcpu.is_finite() && vcpu > 0.0 && memory_mb > 0 => {
-                ResourceSpec {
+                Some(ResourceSpec {
                     vcpu,
                     memory_mb,
                     disk_mb: session.as_ref().and_then(|s| s.resources.disk_mb),
-                }
+                })
             }
-            (_, _, Some(s)) => s.resources.clone(),
-            _ => fallback_resources,
+            (_, _, Some(s)) => Some(s.resources.clone()),
+            _ => None,
         };
+        let resources_spec = known_status_resources.clone().unwrap_or(fallback_resources);
 
         let active_duration_ms = detail
             .active_duration_ms
@@ -1436,7 +1437,7 @@ impl SandboxProvider for E2bProvider {
             exit_code: detail.exit_code,
             active_duration_ms: Some(active_duration_ms),
             failure_code,
-            resources: Some(resources_spec.clone()),
+            resources: known_status_resources,
             peak_memory_mb: None,
         };
         let timings = ReceiptTimings {

@@ -61,6 +61,7 @@ struct NamespaceSession {
     mode: WorkloadMode,
     command_endpoint: Option<String>,
     resources: ResourceSpec,
+    observed_resources: Option<ResourceSpec>,
     guest_env: BTreeMap<String, String>,
     created_at: Instant,
 }
@@ -367,7 +368,10 @@ impl NamespaceProvider {
             )
         })?;
 
-        let resources = extract_resources_from_envelope(&parsed, &fallback_resources);
+        let observed_resources = extract_observed_resources_from_envelope(&parsed, None);
+        let resources = observed_resources
+            .clone()
+            .unwrap_or_else(|| extract_resources_from_envelope(&parsed, &fallback_resources));
         let command_endpoint = normalize_endpoint(
             parsed
                 .extended_metadata
@@ -377,6 +381,7 @@ impl NamespaceProvider {
             mode: fallback_mode,
             command_endpoint,
             resources,
+            observed_resources,
             guest_env: BTreeMap::new(),
             created_at: Instant::now(),
         };
@@ -603,39 +608,44 @@ fn provisioned_namespace_resources(requested: &ResourceSpec) -> ResourceSpec {
     }
 }
 
-fn extract_resources_from_envelope(
+fn extract_observed_resources_from_envelope(
     env: &NamespaceInstanceEnvelope,
-    fallback: &ResourceSpec,
-) -> ResourceSpec {
+    known: Option<&ResourceSpec>,
+) -> Option<ResourceSpec> {
     let shape = env
         .metadata
         .as_ref()
         .and_then(|m| m.shape.as_ref())
         .or(env.shape.as_ref());
-    match shape {
-        Some(s) => {
-            let vcpu = s
-                .virtual_cpu
-                .filter(|&v| v > 0)
-                .map(|v| f64::from(v.max(MIN_MACOS_VCPU)))
-                .unwrap_or_else(|| fallback.vcpu.max(f64::from(MIN_MACOS_VCPU)));
-            let memory_mb = s
-                .memory_megabytes
-                .filter(|&m| m > 0)
-                .map(|m| m.max(MIN_MACOS_MEMORY_MB))
-                .unwrap_or_else(|| fallback.memory_mb.max(MIN_MACOS_MEMORY_MB));
-            ResourceSpec {
-                vcpu,
-                memory_mb,
-                disk_mb: fallback.disk_mb,
-            }
-        }
-        None => ResourceSpec {
-            vcpu: fallback.vcpu.max(f64::from(MIN_MACOS_VCPU)),
-            memory_mb: fallback.memory_mb.max(MIN_MACOS_MEMORY_MB),
-            disk_mb: fallback.disk_mb,
-        },
+    let parsed_vcpu = shape
+        .and_then(|s| s.virtual_cpu)
+        .filter(|&v| v > 0)
+        .map(|v| f64::from(v.max(MIN_MACOS_VCPU)));
+    let parsed_mem = shape
+        .and_then(|s| s.memory_megabytes)
+        .filter(|&m| m > 0)
+        .map(|m| m.max(MIN_MACOS_MEMORY_MB));
+    match (parsed_vcpu, parsed_mem, known) {
+        (Some(vcpu), Some(memory_mb), k) => Some(ResourceSpec {
+            vcpu,
+            memory_mb,
+            disk_mb: k.and_then(|s| s.disk_mb),
+        }),
+        (_, _, Some(k)) => Some(ResourceSpec {
+            vcpu: parsed_vcpu.unwrap_or_else(|| k.vcpu.max(f64::from(MIN_MACOS_VCPU))),
+            memory_mb: parsed_mem.unwrap_or_else(|| k.memory_mb.max(MIN_MACOS_MEMORY_MB)),
+            disk_mb: k.disk_mb,
+        }),
+        _ => None,
     }
+}
+
+fn extract_resources_from_envelope(
+    env: &NamespaceInstanceEnvelope,
+    fallback: &ResourceSpec,
+) -> ResourceSpec {
+    extract_observed_resources_from_envelope(env, Some(fallback))
+        .unwrap_or_else(|| fallback.clone())
 }
 
 fn normalize_endpoint(raw: Option<String>) -> Option<String> {
@@ -955,6 +965,7 @@ impl SandboxProvider for NamespaceProvider {
                     mode: req.mode,
                     command_endpoint,
                     resources: effective_resources.clone(),
+                    observed_resources: Some(effective_resources.clone()),
                     guest_env: guest_env_ref.clone(),
                     created_at: Instant::now(),
                 },
@@ -1378,7 +1389,13 @@ impl SandboxProvider for NamespaceProvider {
                 &resources_spec,
             )
         })?;
-        resources_spec = extract_resources_from_envelope(&parsed, &resources_spec);
+        let observed_resources = extract_observed_resources_from_envelope(
+            &parsed,
+            session.as_ref().and_then(|s| s.observed_resources.as_ref()),
+        );
+        resources_spec = observed_resources
+            .clone()
+            .unwrap_or_else(|| extract_resources_from_envelope(&parsed, &resources_spec));
         let lifecycle = parsed.metadata.as_ref().and_then(|m| m.lifecycle.clone());
         let recovered_endpoint = normalize_endpoint(
             parsed
@@ -1394,6 +1411,7 @@ impl SandboxProvider for NamespaceProvider {
                     mode,
                     command_endpoint: recovered_endpoint,
                     resources: resources_spec.clone(),
+                    observed_resources: observed_resources.clone(),
                     guest_env: BTreeMap::new(),
                     created_at: Instant::now(),
                 });
@@ -1410,7 +1428,7 @@ impl SandboxProvider for NamespaceProvider {
             exit_code: None,
             active_duration_ms: Some(active_ms),
             failure_code: None,
-            resources: Some(resources_spec.clone()),
+            resources: observed_resources,
             peak_memory_mb: None,
         };
         let timings = ReceiptTimings {
@@ -1434,8 +1452,9 @@ impl SandboxProvider for NamespaceProvider {
         &self,
         sandbox_id: &str,
     ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError> {
-        let resources_spec = self
-            .session(sandbox_id)
+        let session = self.session(sandbox_id);
+        let known_resources = session.as_ref().and_then(|s| s.observed_resources.clone());
+        let resources_spec = session
             .map(|s| s.resources)
             .unwrap_or_else(default_namespace_resources);
         require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Drain).map_err(
@@ -1506,7 +1525,7 @@ impl SandboxProvider for NamespaceProvider {
             exit_code: None,
             active_duration_ms: None,
             failure_code: None,
-            resources: Some(resources_spec.clone()),
+            resources: known_resources,
             peak_memory_mb: None,
         };
         let timings = ReceiptTimings {

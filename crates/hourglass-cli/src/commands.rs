@@ -702,7 +702,13 @@ impl StatelessCliDockerProvider {
         &self,
         sandbox_id: &str,
         fallback_mode: WorkloadMode,
-    ) -> (String, WorkloadMode, ResourceSpec, u64) {
+    ) -> (
+        String,
+        WorkloadMode,
+        ResourceSpec,
+        Option<ResourceSpec>,
+        u64,
+    ) {
         if let Some(store) = &self.state_store {
             if let Some(rec) = store.get(sandbox_id) {
                 let cid = rec
@@ -711,13 +717,15 @@ impl StatelessCliDockerProvider {
                 let grace = rec
                     .drain_grace_secs
                     .unwrap_or(DEFAULT_DOCKER_DRAIN_GRACE_SECS);
-                return (cid, rec.mode, rec.resources, grace);
+                let known = Some(rec.resources.clone());
+                return (cid, rec.mode, rec.resources, known, grace);
             }
         }
         (
             sandbox_id.to_string(),
             fallback_mode,
             ResourceSpec::default(),
+            None,
             DEFAULT_DOCKER_DRAIN_GRACE_SECS,
         )
     }
@@ -904,7 +912,7 @@ impl SandboxProvider for StatelessCliDockerProvider {
                 Err(_) => {}
             }
 
-            let (container_id, mode, resources, _) =
+            let (container_id, mode, resources, _, _) =
                 self.resolve_stateless_target(sandbox_id, WorkloadMode::Command);
             if mode != WorkloadMode::Command {
                 let err = HourglassError::config(ConfigErrorKind::UnsupportedWorkloadMode {
@@ -1003,7 +1011,7 @@ impl SandboxProvider for StatelessCliDockerProvider {
                 Err(_) => {}
             }
 
-            let (container_id, mode, resources, _) =
+            let (container_id, mode, resources, _, _) =
                 self.resolve_stateless_target(sandbox_id, WorkloadMode::Command);
             if mode != WorkloadMode::Command {
                 let err = HourglassError::config(ConfigErrorKind::UnsupportedWorkloadMode {
@@ -1103,7 +1111,7 @@ impl SandboxProvider for StatelessCliDockerProvider {
                 Err(_) => {}
             }
 
-            let (container_id, mode, resources, _) =
+            let (container_id, mode, resources, _, _) =
                 self.resolve_stateless_target(sandbox_id, WorkloadMode::Command);
             if mode != WorkloadMode::Command {
                 let err = HourglassError::config(ConfigErrorKind::UnsupportedWorkloadMode {
@@ -1206,7 +1214,7 @@ impl SandboxProvider for StatelessCliDockerProvider {
                 Err(_) => {}
             }
 
-            let (container_id, mode, resources, _) =
+            let (container_id, mode, resources, known_resources, _) =
                 self.resolve_stateless_target(sandbox_id, WorkloadMode::Command);
             let docker_host = self.resolve_docker_host(
                 Some(sandbox_id.to_string()),
@@ -1254,7 +1262,7 @@ impl SandboxProvider for StatelessCliDockerProvider {
                         exit_code,
                         active_duration_ms: inspected.active_duration_ms,
                         failure_code,
-                        resources: Some(resources.clone()),
+                        resources: known_resources,
                         peak_memory_mb,
                     };
                     let receipt = self.make_receipt(
@@ -1303,7 +1311,7 @@ impl SandboxProvider for StatelessCliDockerProvider {
                 Err(_) => {}
             }
 
-            let (container_id, mode, resources, drain_grace_secs) =
+            let (container_id, mode, resources, known_resources, drain_grace_secs) =
                 self.resolve_stateless_target(sandbox_id, WorkloadMode::Worker);
             if mode != WorkloadMode::Worker {
                 let err = HourglassError::config(ConfigErrorKind::UnsupportedWorkloadMode {
@@ -1351,7 +1359,7 @@ impl SandboxProvider for StatelessCliDockerProvider {
                         exit_code: None,
                         active_duration_ms: None,
                         failure_code: None,
-                        resources: Some(resources.clone()),
+                        resources: known_resources,
                         peak_memory_mb,
                     };
                     let receipt = self.make_receipt(
@@ -1404,7 +1412,7 @@ impl SandboxProvider for StatelessCliDockerProvider {
                 Err(_) => {}
             }
 
-            let (container_id, mode, resources, _) =
+            let (container_id, mode, resources, _, _) =
                 self.resolve_stateless_target(sandbox_id, WorkloadMode::Command);
             let docker_host = self.resolve_docker_host(
                 Some(sandbox_id.to_string()),

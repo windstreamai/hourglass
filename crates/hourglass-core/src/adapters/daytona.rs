@@ -45,6 +45,7 @@ struct DaytonaSession {
     mode: WorkloadMode,
     toolbox_base_url: Option<String>,
     resources: ResourceSpec,
+    resources_known: bool,
     created_at: Instant,
 }
 
@@ -283,6 +284,7 @@ impl DaytonaProvider {
             mode: fallback_mode,
             toolbox_base_url,
             resources: fallback_resources,
+            resources_known: false,
             created_at: Instant::now(),
         };
 
@@ -537,6 +539,7 @@ impl SandboxProvider for DaytonaProvider {
                     mode: req.mode,
                     toolbox_base_url: session_toolbox,
                     resources: req.resources.clone(),
+                    resources_known: true,
                     created_at: Instant::now(),
                 },
             );
@@ -1038,6 +1041,10 @@ impl SandboxProvider for DaytonaProvider {
             .as_ref()
             .map(|s| elapsed_ms(s.created_at).max(1))
             .unwrap_or(1);
+        let known_resources = session
+            .as_ref()
+            .filter(|s| s.resources_known)
+            .map(|s| s.resources.clone());
         let status_out = SandboxStatus {
             sandbox_id: parsed.id,
             provider_id: PROVIDER_ID.to_string(),
@@ -1046,7 +1053,7 @@ impl SandboxProvider for DaytonaProvider {
             exit_code: None,
             active_duration_ms: Some(active_ms),
             failure_code: None,
-            resources: Some(resources_spec.clone()),
+            resources: known_resources,
             peak_memory_mb: None,
         };
         let timings = ReceiptTimings {
@@ -1070,10 +1077,12 @@ impl SandboxProvider for DaytonaProvider {
         &self,
         sandbox_id: &str,
     ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError> {
-        let resources_spec = self
-            .session(sandbox_id)
-            .map(|s| s.resources)
-            .unwrap_or_default();
+        let session = self.session(sandbox_id);
+        let known_resources = session
+            .as_ref()
+            .filter(|s| s.resources_known)
+            .map(|s| s.resources.clone());
+        let resources_spec = session.map(|s| s.resources).unwrap_or_default();
         require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Drain).map_err(
             |err| {
                 self.attach_failure_receipt(
@@ -1138,7 +1147,7 @@ impl SandboxProvider for DaytonaProvider {
             exit_code: None,
             active_duration_ms: None,
             failure_code: None,
-            resources: Some(resources_spec.clone()),
+            resources: known_resources,
             peak_memory_mb: None,
         };
         let timings = ReceiptTimings {

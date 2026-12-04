@@ -525,32 +525,42 @@ struct SmolMachineInfo {
     resources: Option<SmolMachineResourcesInfo>,
 }
 
-fn extract_smol_resources(info: &SmolMachineInfo, fallback: &ResourceSpec) -> ResourceSpec {
-    let Some(res) = &info.resources else {
-        return fallback.clone();
-    };
-    let vcpu = res
-        .cpus
-        .filter(|&c| c.is_finite() && c > 0.0)
-        .unwrap_or(fallback.vcpu);
-    let memory_mb = res
-        .memory_mb
-        .filter(|&m| m > 0)
-        .unwrap_or(fallback.memory_mb);
-    let disk_mb = res
-        .disk_mb
-        .filter(|&d| d > 0)
-        .or_else(|| {
-            res.disk_gb
-                .filter(|&g| g > 0)
-                .map(|g| g.saturating_mul(1024))
-        })
-        .or(fallback.disk_mb);
-    ResourceSpec {
-        vcpu,
-        memory_mb,
-        disk_mb,
+fn extract_observed_smol_resources(
+    info: &SmolMachineInfo,
+    known: Option<&ResourceSpec>,
+) -> Option<ResourceSpec> {
+    let parsed_cpu = info
+        .resources
+        .as_ref()
+        .and_then(|r| r.cpus)
+        .filter(|&c| c.is_finite() && c > 0.0);
+    let parsed_mem = info
+        .resources
+        .as_ref()
+        .and_then(|r| r.memory_mb)
+        .filter(|&m| m > 0);
+    let parsed_disk = info.resources.as_ref().and_then(|r| {
+        r.disk_mb
+            .filter(|&d| d > 0)
+            .or_else(|| r.disk_gb.filter(|&g| g > 0).map(|g| g.saturating_mul(1024)))
+    });
+    match (parsed_cpu, parsed_mem, known) {
+        (Some(vcpu), Some(memory_mb), k) => Some(ResourceSpec {
+            vcpu,
+            memory_mb,
+            disk_mb: parsed_disk.or_else(|| k.and_then(|s| s.disk_mb)),
+        }),
+        (_, _, Some(k)) => Some(ResourceSpec {
+            vcpu: parsed_cpu.unwrap_or(k.vcpu),
+            memory_mb: parsed_mem.unwrap_or(k.memory_mb),
+            disk_mb: parsed_disk.or(k.disk_mb),
+        }),
+        _ => None,
     }
+}
+
+fn extract_smol_resources(info: &SmolMachineInfo, fallback: &ResourceSpec) -> ResourceSpec {
+    extract_observed_smol_resources(info, Some(fallback)).unwrap_or_else(|| fallback.clone())
 }
 
 fn json_positive_mb(val: &serde_json::Value) -> Option<u64> {
@@ -1535,11 +1545,15 @@ impl SandboxProvider for SmolMachinesProvider {
         })?;
 
         let rpc_ms = elapsed_ms(started).max(1);
-        let resolved_resources = extract_smol_resources(&info, &resources_spec);
-        {
+        let known_resources =
+            extract_observed_smol_resources(&info, session.as_ref().map(|s| &s.resources));
+        let resolved_resources = known_resources
+            .clone()
+            .unwrap_or_else(|| resources_spec.clone());
+        if let Some(ref obs) = known_resources {
             let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = guard.get_mut(sandbox_id) {
-                entry.resources = resolved_resources.clone();
+                entry.resources = obs.clone();
             }
         }
         let active_ms = session
@@ -1577,7 +1591,7 @@ impl SandboxProvider for SmolMachinesProvider {
             exit_code: None,
             active_duration_ms: Some(active_ms),
             failure_code,
-            resources: Some(resolved_resources.clone()),
+            resources: known_resources,
             peak_memory_mb,
         };
         let timings = ReceiptTimings {
@@ -1681,9 +1695,9 @@ impl SandboxProvider for SmolMachinesProvider {
         }
 
         let body = response.bytes().await.unwrap_or_default();
-        let mut resolved_resources = resources_spec;
+        let mut known_resources = session.as_ref().map(|s| s.resources.clone());
         let state = if let Ok(info) = serde_json::from_slice::<SmolMachineInfo>(&body) {
-            resolved_resources = extract_smol_resources(&info, &resolved_resources);
+            known_resources = extract_observed_smol_resources(&info, known_resources.as_ref());
             match info.state.trim().to_ascii_lowercase().as_str() {
                 "stopping" | "pausing" | "paused" => SandboxState::Draining,
                 _ => SandboxState::Stopped,
@@ -1691,6 +1705,7 @@ impl SandboxProvider for SmolMachinesProvider {
         } else {
             SandboxState::Stopped
         };
+        let resolved_resources = known_resources.clone().unwrap_or(resources_spec);
         let peak_memory_mb = session.as_ref().and_then(|s| s.peak_memory_mb);
 
         let drain_ms = elapsed_ms(started).max(1);
@@ -1702,7 +1717,7 @@ impl SandboxProvider for SmolMachinesProvider {
             exit_code: None,
             active_duration_ms: None,
             failure_code: None,
-            resources: Some(resolved_resources.clone()),
+            resources: known_resources,
             peak_memory_mb,
         };
         let timings = ReceiptTimings {

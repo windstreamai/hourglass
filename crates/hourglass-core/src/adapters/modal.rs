@@ -1014,6 +1014,7 @@ impl SandboxProvider for ModalProvider {
             )
         })?;
 
+        let known_resources = tracked.as_ref().map(|t| t.resources.clone());
         let status_out = SandboxStatus {
             sandbox_id: parsed.id.clone(),
             provider_id: PROVIDER_ID.to_string(),
@@ -1022,7 +1023,7 @@ impl SandboxProvider for ModalProvider {
             exit_code: parsed.exit_code,
             active_duration_ms: Some(parsed.active_duration_ms),
             failure_code: None,
-            resources: Some(resources_spec.clone()),
+            resources: known_resources,
             peak_memory_mb: None,
         };
         let timings = ReceiptTimings {
@@ -1046,10 +1047,8 @@ impl SandboxProvider for ModalProvider {
         &self,
         sandbox_id: &str,
     ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError> {
-        let resources_spec = self
-            .tracked(sandbox_id)
-            .map(|t| t.resources)
-            .unwrap_or_default();
+        let known_resources = self.tracked(sandbox_id).map(|t| t.resources);
+        let resources_spec = known_resources.clone().unwrap_or_default();
 
         require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Drain).map_err(
             |err| {
@@ -1129,7 +1128,7 @@ impl SandboxProvider for ModalProvider {
             exit_code: None,
             active_duration_ms: None,
             failure_code: None,
-            resources: Some(resources_spec.clone()),
+            resources: known_resources,
             peak_memory_mb: None,
         };
         let timings = ReceiptTimings {

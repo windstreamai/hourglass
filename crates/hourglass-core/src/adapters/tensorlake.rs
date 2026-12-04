@@ -40,6 +40,7 @@ const DEFAULT_PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(50);
 struct TensorlakeSession {
     proxy_url: String,
     resources: ResourceSpec,
+    resources_known: bool,
     created_at: Instant,
 }
 
@@ -298,6 +299,7 @@ impl TensorlakeProvider {
         let recovered = TensorlakeSession {
             proxy_url,
             resources: fallback_resources,
+            resources_known: false,
             created_at: Instant::now(),
         };
 
@@ -570,6 +572,7 @@ impl SandboxProvider for TensorlakeProvider {
                 TensorlakeSession {
                     proxy_url,
                     resources: req.resources.clone(),
+                    resources_known: true,
                     created_at: Instant::now(),
                 },
             );
@@ -1284,6 +1287,10 @@ impl SandboxProvider for TensorlakeProvider {
             .as_ref()
             .map(|s| elapsed_ms(s.created_at))
             .unwrap_or(0);
+        let known_resources = session
+            .as_ref()
+            .filter(|s| s.resources_known)
+            .map(|s| s.resources.clone());
         let status_out = SandboxStatus {
             sandbox_id: parsed.id,
             provider_id: PROVIDER_ID.to_string(),
@@ -1292,7 +1299,7 @@ impl SandboxProvider for TensorlakeProvider {
             exit_code: None,
             active_duration_ms: Some(active_ms),
             failure_code: None,
-            resources: Some(resources_spec.clone()),
+            resources: known_resources,
             peak_memory_mb: None,
         };
         let timings = ReceiptTimings {
