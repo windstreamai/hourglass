@@ -647,6 +647,14 @@ impl CliSandboxStateStore {
         &self,
         ledger: &LocalLedgerSink,
     ) -> Result<(), HourglassError> {
+        let has_any = {
+            let _guard = self.acquire_store_lock_blocking()?;
+            !self.load_unlocked_checked()?.pending_receipts.is_empty()
+        };
+        if !has_any {
+            return Ok(());
+        }
+        let _delivery_lock = self.acquire_outbox_lock_blocking()?;
         let all_pending = {
             let _guard = self.acquire_store_lock_blocking()?;
             self.load_unlocked_checked()?.pending_receipts
@@ -702,6 +710,41 @@ impl CliSandboxStateStore {
         let digest = sha256_hex(sandbox_id.as_bytes());
         let lock_path = self.locks_dir().join(format!("sbx_{digest}.lock"));
         self.acquire_lock_file(&lock_path).await.map(Some)
+    }
+
+    fn outbox_lock_path(&self) -> PathBuf {
+        let key = self
+            .destination
+            .as_ref()
+            .map(|d| d.ledger.as_bytes())
+            .unwrap_or(b"__default__");
+        let digest = sha256_hex(key);
+        self.locks_dir().join(format!("outbox_{digest}.lock"))
+    }
+
+    async fn lock_outbox_delivery(&self) -> Result<SandboxFileLockGuard, HourglassError> {
+        let lock_path = self.outbox_lock_path();
+        self.acquire_lock_file(&lock_path).await
+    }
+
+    fn acquire_outbox_lock_blocking(&self) -> Result<SandboxFileLockGuard, HourglassError> {
+        let lock_path = self.outbox_lock_path();
+        if let Some(parent) = lock_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+            }
+        }
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+        file.lock()
+            .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+        Ok(SandboxFileLockGuard { _file: file })
     }
 
     fn locks_dir(&self) -> PathBuf {
@@ -2449,9 +2492,8 @@ async fn run_sandbox_with_router_inner(
     let baseline_record = if let Some(store) = state_store {
         if !is_cleanup {
             if let Some((_, real_sink)) = deferred_sink {
-                let prior_pending = store.pending_receipts_checked()?;
-                if !prior_pending.is_empty() {
-                    flush_outbox_slice(Some(store), real_sink, &prior_pending).await?;
+                if !store.pending_receipts_checked()?.is_empty() {
+                    flush_store_outbox(store, real_sink).await?;
                 }
             }
         }
@@ -2588,7 +2630,9 @@ async fn run_sandbox_with_router_inner(
                         &staged,
                     )?;
                     drop(_save_lock);
-                    flush_outbox_slice(Some(store), real_sink, &pending).await?;
+                    if !pending.is_empty() {
+                        flush_store_outbox(store, real_sink).await?;
+                    }
                 } else {
                     store.upsert(record)?;
                 }
@@ -2950,6 +2994,18 @@ async fn flush_outbox_slice(
     }
 }
 
+async fn flush_store_outbox(
+    store: &CliSandboxStateStore,
+    real_sink: &Arc<dyn ReceiptSink>,
+) -> Result<(), HourglassError> {
+    let _delivery_lock = store.lock_outbox_delivery().await?;
+    let pending = store.pending_receipts_checked()?;
+    if pending.is_empty() {
+        return Ok(());
+    }
+    flush_outbox_slice(Some(store), real_sink, &pending).await
+}
+
 async fn flush_deferred_sink(
     state_store: Option<&CliSandboxStateStore>,
     deferred_sink: Option<(&DeferredCliReceiptSink, &Arc<dyn ReceiptSink>)>,
@@ -2958,7 +3014,10 @@ async fn flush_deferred_sink(
         let taken = deferred.take_all();
         if let Some(store) = state_store {
             let pending = store.commit_mutation_and_stage_receipts(StoreMutation::None, &taken)?;
-            return flush_outbox_slice(Some(store), real_sink, &pending).await;
+            if pending.is_empty() {
+                return Ok(());
+            }
+            return flush_store_outbox(store, real_sink).await;
         }
         flush_outbox_slice(None, real_sink, &taken).await?;
     }
@@ -3180,7 +3239,9 @@ async fn reconcile_and_persist_cli_op(
         match store_res {
             Ok(pending) => {
                 if let Some((_, real_sink)) = deferred_sink {
-                    flush_outbox_slice(Some(store), real_sink, &pending).await?;
+                    if !pending.is_empty() {
+                        flush_store_outbox(store, real_sink).await?;
+                    }
                 }
                 return Ok(());
             }
@@ -5309,5 +5370,61 @@ mod tests {
             .unwrap();
         assert_eq!(rcpts_a.len(), 3, "Create + Exec + Destroy all in ledger A");
         assert!(store_a.pending_receipts_checked().unwrap().is_empty());
+
+        // 5. Concurrent outbox flushes against a SQLite+JSONL sink serialize under `outbox_<dest>.lock`
+        //    so each pending receipt ID is appended to JSONL exactly once (zero duplicate billing)!
+        struct SlowDualSink(Arc<LocalLedgerSink>);
+        impl ReceiptSink for SlowDualSink {
+            fn emit<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                receipt: &'life1 Receipt,
+            ) -> BoxFut<'async_trait, Result<(), HourglassError>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                let inner = Arc::clone(&self.0);
+                let cloned = receipt.clone();
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    inner.record_receipt(&cloned)
+                })
+            }
+        }
+
+        let jsonl_path = tmp.path().join("mirror.jsonl");
+        let dual_db_path = tmp.path().join("dual.db");
+        let dual_ledger =
+            Arc::new(LocalLedgerSink::open_with_jsonl(&dual_db_path, Some(&jsonl_path)).unwrap());
+        let dual_sink: Arc<dyn ReceiptSink> = Arc::new(SlowDualSink(Arc::clone(&dual_ledger)));
+        let store_dual_1 =
+            CliSandboxStateStore::from_ledger_and_jsonl_path(&dual_db_path, Some(&jsonl_path))
+                .unwrap();
+        let store_dual_2 = store_dual_1.clone();
+        store_dual_1
+            .commit_mutation_and_stage_receipts(StoreMutation::None, &rcpts_a[..2])
+            .expect("stage 2 pending receipts for dual SQLite+JSONL sink");
+
+        let (f1, f2) = tokio::join!(
+            flush_store_outbox(&store_dual_1, &dual_sink),
+            flush_store_outbox(&store_dual_2, &dual_sink),
+        );
+        f1.expect("concurrent outbox flush #1");
+        f2.expect("concurrent outbox flush #2");
+        assert!(store_dual_1.pending_receipts_checked().unwrap().is_empty());
+
+        let jsonl_lines: Vec<_> = fs::read_to_string(&jsonl_path)
+            .expect("read mirror.jsonl")
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            jsonl_lines.len(),
+            2,
+            "concurrent outbox flushes must never duplicate JSONL receipts, got {} lines",
+            jsonl_lines.len()
+        );
     }
 }

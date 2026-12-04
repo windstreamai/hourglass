@@ -186,7 +186,9 @@ impl SeededDaytonaRuntime {
         } else {
             GpuRuntimeStateSnapshot {
                 created_at_epoch_us: None,
-                settled_runtime_us: self.accumulated_active_us,
+                settled_runtime_us: self
+                    .accumulated_active_us
+                    .saturating_sub(self.unbilled_carry_us),
                 ttl_secs: None,
                 active: false,
                 destroyed: false,
@@ -340,19 +342,6 @@ impl DaytonaSession {
             .iter()
             .map(|(_, u)| *u)
             .fold(0u64, u64::saturating_add);
-        if self.active_since.is_none() && pending_us > 0 {
-            let cur_us = unix_now_us();
-            let total_us = self.accumulated_active_us.max(pending_us);
-            return GpuRuntimeStateSnapshot {
-                created_at_epoch_us: Some(cur_us.saturating_sub(total_us)),
-                settled_runtime_us: total_us.saturating_sub(pending_us),
-                ttl_secs: None,
-                active: true,
-                destroyed: false,
-                generation: self.generation,
-                cpu_memory_confirmed: confirmed,
-            };
-        }
         SeededDaytonaRuntime {
             accumulated_active_us: self.accumulated_active_us,
             unbilled_carry_us: self.unbilled_carry_us.saturating_add(pending_us),
@@ -655,6 +644,42 @@ impl DaytonaProvider {
         (settled_spec, current_us, prior_segments)
     }
 
+    fn drain_pending_prior_settlements(
+        &self,
+        sandbox_id: &str,
+        fallback_resources: &ResourceSpec,
+    ) -> (ResourceSpec, Vec<(ResourceSpec, u64)>) {
+        let (settled_spec, prior_segments) = {
+            let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+            if self
+                .destroyed_sessions
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(sandbox_id)
+            {
+                return (fallback_resources.clone(), Vec::new());
+            }
+            let Some(session) = guard.get_mut(sandbox_id) else {
+                return (fallback_resources.clone(), Vec::new());
+            };
+            (
+                session.resources.clone(),
+                std::mem::take(&mut session.pending_prior_settlements),
+            )
+        };
+        if !prior_segments.is_empty() {
+            if let Some(entry) = self
+                .seeded_fallbacks
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(sandbox_id)
+            {
+                entry.1 = settled_spec.clone();
+            }
+        }
+        (settled_spec, prior_segments)
+    }
+
     fn pause_session_on_drain(
         &self,
         sandbox_id: &str,
@@ -866,9 +891,17 @@ impl DaytonaProvider {
         api_key: &str,
         api_base: &str,
     ) -> Result<DaytonaSession, HourglassError> {
-        if let Some(existing) = self.session(sandbox_id) {
-            return Ok(existing);
-        }
+        let pre_get_generation = {
+            let sessions = self.sessions.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = sessions.get(sandbox_id).cloned() {
+                return Ok(existing);
+            }
+            self.seeded_runtime_states
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(sandbox_id)
+                .map(|rt| rt.generation)
+        };
 
         let recovery_started = Instant::now();
         let seeded = self
@@ -989,6 +1022,12 @@ impl DaytonaProvider {
             }
         }
         if let Some(existing) = guard.get_mut(sandbox_id) {
+            if pre_get_generation != Some(existing.generation) {
+                if existing.toolbox_base_url.is_none() {
+                    existing.toolbox_base_url = toolbox_base_url;
+                }
+                return Ok(existing.clone());
+            }
             let prior_resources = existing.resources.clone();
             let had_prior_cpu_mem = existing.observed_resources.is_some();
             let fb_gpu = existing.resources.gpu.clone();
@@ -1825,7 +1864,9 @@ impl SandboxProvider for DaytonaProvider {
                 let exec_us = duration_us_between(started, Instant::now()).max(1);
                 let exec_ms = elapsed_ms(started).max(1);
                 let (settled_spec, metered_us, prior_segments) = if err.is_connect() {
-                    (resources_spec.clone(), 0, Vec::new())
+                    let (spec, segs) =
+                        self.drain_pending_prior_settlements(sandbox_id, &resources_spec);
+                    (spec, 0, segs)
                 } else {
                     self.record_active_operation_us(
                         sandbox_id,
@@ -1891,13 +1932,20 @@ impl SandboxProvider for DaytonaProvider {
                 );
                 return Err(hg_err.with_receipt(rcpt));
             }
-            return Err(self.attach_failure_receipt(
-                hg_err,
+            let (settled_spec, prior_segments) =
+                self.drain_pending_prior_settlements(sandbox_id, &resources_spec);
+            let rcpt = self.make_combined_receipt_us(
                 Some(sandbox_id.to_string()),
                 WorkloadMode::Command,
                 SandboxOperation::Exec,
-                &resources_spec,
-            ));
+                false,
+                &settled_spec,
+                0,
+                prior_segments,
+                ReceiptTimings::default(),
+                hg_err.to_receipt_outcome(),
+            );
+            return Err(hg_err.with_receipt(rcpt));
         }
 
         let parsed: DaytonaProcessExecResponse = response.json().await.map_err(|_| {
@@ -2052,7 +2100,9 @@ impl SandboxProvider for DaytonaProvider {
                 let file_io_us = duration_us_between(started, Instant::now()).max(1);
                 let file_io_ms = elapsed_ms(started).max(1);
                 let (settled_spec, metered_us, prior_segments) = if err.is_connect() {
-                    (resources_spec.clone(), 0, Vec::new())
+                    let (spec, segs) =
+                        self.drain_pending_prior_settlements(sandbox_id, &resources_spec);
+                    (spec, 0, segs)
                 } else {
                     self.record_active_operation_us(
                         sandbox_id,
@@ -2122,13 +2172,20 @@ impl SandboxProvider for DaytonaProvider {
                 );
                 return Err(hg_err.with_receipt(rcpt));
             }
-            return Err(self.attach_failure_receipt(
-                hg_err,
+            let (settled_spec, prior_segments) =
+                self.drain_pending_prior_settlements(sandbox_id, &resources_spec);
+            let rcpt = self.make_combined_receipt_us(
                 Some(sandbox_id.to_string()),
                 WorkloadMode::Command,
                 SandboxOperation::WriteFile,
-                &resources_spec,
-            ));
+                false,
+                &settled_spec,
+                0,
+                prior_segments,
+                ReceiptTimings::default(),
+                hg_err.to_receipt_outcome(),
+            );
+            return Err(hg_err.with_receipt(rcpt));
         }
         let _ = response.bytes().await;
         let file_io_us = duration_us_between(started, Instant::now()).max(1);
@@ -2238,7 +2295,9 @@ impl SandboxProvider for DaytonaProvider {
                 let file_io_us = duration_us_between(started, Instant::now()).max(1);
                 let file_io_ms = elapsed_ms(started).max(1);
                 let (settled_spec, metered_us, prior_segments) = if err.is_connect() {
-                    (resources_spec.clone(), 0, Vec::new())
+                    let (spec, segs) =
+                        self.drain_pending_prior_settlements(sandbox_id, &resources_spec);
+                    (spec, 0, segs)
                 } else {
                     self.record_active_operation_us(
                         sandbox_id,
@@ -2308,13 +2367,20 @@ impl SandboxProvider for DaytonaProvider {
                 );
                 return Err(hg_err.with_receipt(rcpt));
             }
-            return Err(self.attach_failure_receipt(
-                hg_err,
+            let (settled_spec, prior_segments) =
+                self.drain_pending_prior_settlements(sandbox_id, &resources_spec);
+            let rcpt = self.make_combined_receipt_us(
                 Some(sandbox_id.to_string()),
                 WorkloadMode::Command,
                 SandboxOperation::ReadFile,
-                &resources_spec,
-            ));
+                false,
+                &settled_spec,
+                0,
+                prior_segments,
+                ReceiptTimings::default(),
+                hg_err.to_receipt_outcome(),
+            );
+            return Err(hg_err.with_receipt(rcpt));
         }
 
         let contents = response
@@ -2387,7 +2453,21 @@ impl SandboxProvider for DaytonaProvider {
         &self,
         sandbox_id: &str,
     ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError> {
-        let session = self.session(sandbox_id);
+        let (session, pre_get_generation) = {
+            let sessions = self.sessions.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(s) = sessions.get(sandbox_id).cloned() {
+                let gen = s.generation;
+                (Some(s), Some(gen))
+            } else {
+                let gen = self
+                    .seeded_runtime_states
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(sandbox_id)
+                    .map(|rt| rt.generation);
+                (None, gen)
+            }
+        };
         let seeded = self
             .seeded_fallbacks
             .read()
@@ -2502,6 +2582,7 @@ impl SandboxProvider for DaytonaProvider {
             active_ms,
             metered_us,
             prior_segments,
+            update_fallback,
         ) = {
             let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
             let already_destroyed = self
@@ -2528,100 +2609,128 @@ impl SandboxProvider for DaytonaProvider {
                 if let Some(ref explicit) = parsed_partial.gpu {
                     metered.gpu = explicit.clone();
                 }
-                (obs, metered.clone(), metered, 0, 0, Vec::new())
+                (obs, metered.clone(), metered, 0, 0, Vec::new(), false)
             } else if let Some(existing) = guard.get_mut(sandbox_id) {
-                let prior_segments = std::mem::take(&mut existing.pending_prior_settlements);
-                let prior_resources = existing.resources.clone();
-                let had_prior_cpu_mem = existing.observed_resources.is_some();
-                let had_active_interval = existing.active_since.is_some();
-                let fb_gpu = existing.resources.gpu.clone();
-                existing.partial_resources.merge_from(parsed_partial);
-                if let Some(obs) = existing.partial_resources.resolve(fb_gpu.as_ref()) {
-                    existing.observed_resources = Some(obs.clone());
-                    existing.resources = obs;
-                } else if let Some(ref explicit) = existing.partial_resources.gpu {
-                    existing.resources.gpu = explicit.clone();
-                }
-                if existing.toolbox_base_url.is_none() {
-                    existing.toolbox_base_url = recovered_toolbox;
-                }
-                let (active_ms, delta_us) = match (existing.active_since, is_inactive) {
-                    (Some(since), false) => {
-                        let active_us = existing
+                if pre_get_generation != Some(existing.generation) {
+                    // A concurrent lifecycle transition (`drain`, stop observation, or `exec`
+                    // resume) changed `existing.generation` while this `GET` was in flight;
+                    // reject stale lifecycle/resource mutations so a stopped cursor never reopens.
+                    if existing.toolbox_base_url.is_none() {
+                        existing.toolbox_base_url = recovered_toolbox;
+                    }
+                    let active_ms = match existing.active_since {
+                        Some(since) => ((existing
                             .accumulated_active_us
                             .saturating_add(duration_us_between(since, now))
-                            .max(1_000);
-                        let carry = std::mem::take(&mut existing.unbilled_carry_us);
-                        let billed = carry.saturating_add(
-                            existing
-                                .last_billed_at
-                                .map(|t| duration_us_between(t, now))
-                                .unwrap_or(0),
-                        );
-                        if existing.last_billed_at.is_none_or(|t| now > t) {
-                            existing.last_billed_at = Some(now);
-                        }
-                        ((active_us / 1_000).max(1), billed)
-                    }
-                    (Some(since), true) => {
-                        // Sandbox transitioned from active to Stopped/Failed since the last check:
-                        // meter the final active interval once, then close the active cursor so
-                        // subsequent terminal polls emit 0.
-                        let closed_active_us = existing
-                            .accumulated_active_us
-                            .saturating_add(duration_us_between(since, now))
-                            .max(1_000);
-                        let carry = std::mem::take(&mut existing.unbilled_carry_us);
-                        let billed = carry.saturating_add(
-                            existing
-                                .last_billed_at
-                                .take()
-                                .map(|t| duration_us_between(t, now))
-                                .unwrap_or(0),
-                        );
-                        existing.accumulated_active_us = closed_active_us;
-                        existing.active_since = None;
-                        existing.paused_at = Some(now);
-                        existing.generation = existing.generation.saturating_add(1);
-                        ((closed_active_us / 1_000).max(1), billed)
-                    }
-                    (None, false) => {
-                        existing.paused_at = None;
-                        existing.unbilled_carry_us = 0;
-                        existing.active_since = Some(now);
-                        existing.last_billed_at = Some(now);
-                        existing.generation = existing.generation.saturating_add(1);
-                        ((existing.accumulated_active_us / 1_000).max(1), 0)
-                    }
-                    (None, true) => {
-                        existing.unbilled_carry_us = 0;
-                        ((existing.accumulated_active_us / 1_000).max(1), 0)
-                    }
-                };
-                // Settle the elapsed active interval `[last_billed_at, now]` against the prior
-                // confirmed allocation before newly observed resizes take effect for subsequent
-                // intervals; if CPU/memory were previously unobserved, adopt the first-observed
-                // CPU/memory tier immediately while still settling any prior GPU allocation.
-                let settled_resources = if had_active_interval && delta_us > 0 {
-                    if had_prior_cpu_mem {
-                        prior_resources
-                    } else {
-                        ResourceSpec {
-                            gpu: prior_resources.gpu,
-                            ..existing.resources.clone()
-                        }
-                    }
+                            .max(1_000))
+                            / 1_000)
+                            .max(1),
+                        None => (existing.accumulated_active_us / 1_000).max(1),
+                    };
+                    (
+                        existing.observed_resources.clone(),
+                        existing.resources.clone(),
+                        existing.resources.clone(),
+                        active_ms,
+                        0,
+                        Vec::new(),
+                        false,
+                    )
                 } else {
-                    existing.resources.clone()
-                };
-                (
-                    existing.observed_resources.clone(),
-                    existing.resources.clone(),
-                    settled_resources,
-                    active_ms,
-                    delta_us,
-                    prior_segments,
-                )
+                    let prior_segments = std::mem::take(&mut existing.pending_prior_settlements);
+                    let prior_resources = existing.resources.clone();
+                    let had_prior_cpu_mem = existing.observed_resources.is_some();
+                    let had_active_interval = existing.active_since.is_some();
+                    let fb_gpu = existing.resources.gpu.clone();
+                    existing.partial_resources.merge_from(parsed_partial);
+                    if let Some(obs) = existing.partial_resources.resolve(fb_gpu.as_ref()) {
+                        existing.observed_resources = Some(obs.clone());
+                        existing.resources = obs;
+                    } else if let Some(ref explicit) = existing.partial_resources.gpu {
+                        existing.resources.gpu = explicit.clone();
+                    }
+                    if existing.toolbox_base_url.is_none() {
+                        existing.toolbox_base_url = recovered_toolbox;
+                    }
+                    let (active_ms, delta_us) = match (existing.active_since, is_inactive) {
+                        (Some(since), false) => {
+                            let active_us = existing
+                                .accumulated_active_us
+                                .saturating_add(duration_us_between(since, now))
+                                .max(1_000);
+                            let carry = std::mem::take(&mut existing.unbilled_carry_us);
+                            let billed = carry.saturating_add(
+                                existing
+                                    .last_billed_at
+                                    .map(|t| duration_us_between(t, now))
+                                    .unwrap_or(0),
+                            );
+                            if existing.last_billed_at.is_none_or(|t| now > t) {
+                                existing.last_billed_at = Some(now);
+                            }
+                            ((active_us / 1_000).max(1), billed)
+                        }
+                        (Some(since), true) => {
+                            // Sandbox transitioned from active to Stopped/Failed since the last check:
+                            // meter the final active interval once, then close the active cursor so
+                            // subsequent terminal polls emit 0.
+                            let closed_active_us = existing
+                                .accumulated_active_us
+                                .saturating_add(duration_us_between(since, now))
+                                .max(1_000);
+                            let carry = std::mem::take(&mut existing.unbilled_carry_us);
+                            let billed = carry.saturating_add(
+                                existing
+                                    .last_billed_at
+                                    .take()
+                                    .map(|t| duration_us_between(t, now))
+                                    .unwrap_or(0),
+                            );
+                            existing.accumulated_active_us = closed_active_us;
+                            existing.active_since = None;
+                            existing.paused_at = Some(now);
+                            existing.generation = existing.generation.saturating_add(1);
+                            ((closed_active_us / 1_000).max(1), billed)
+                        }
+                        (None, false) => {
+                            existing.paused_at = None;
+                            existing.unbilled_carry_us = 0;
+                            existing.active_since = Some(now);
+                            existing.last_billed_at = Some(now);
+                            existing.generation = existing.generation.saturating_add(1);
+                            ((existing.accumulated_active_us / 1_000).max(1), 0)
+                        }
+                        (None, true) => {
+                            existing.unbilled_carry_us = 0;
+                            ((existing.accumulated_active_us / 1_000).max(1), 0)
+                        }
+                    };
+                    // Settle the elapsed active interval `[last_billed_at, now]` against the prior
+                    // confirmed allocation before newly observed resizes take effect for subsequent
+                    // intervals; if CPU/memory were previously unobserved, adopt the first-observed
+                    // CPU/memory tier immediately while still settling any prior GPU allocation.
+                    let settled_resources = if had_active_interval && delta_us > 0 {
+                        if had_prior_cpu_mem {
+                            prior_resources
+                        } else {
+                            ResourceSpec {
+                                gpu: prior_resources.gpu,
+                                ..existing.resources.clone()
+                            }
+                        }
+                    } else {
+                        existing.resources.clone()
+                    };
+                    (
+                        existing.observed_resources.clone(),
+                        existing.resources.clone(),
+                        settled_resources,
+                        active_ms,
+                        delta_us,
+                        prior_segments,
+                        true,
+                    )
+                }
             } else {
                 let obs = parsed_partial.resolve(fallback_gpu);
                 let mut metered = obs.clone().unwrap_or_else(|| resources_spec.clone());
@@ -2645,16 +2754,18 @@ impl SandboxProvider for DaytonaProvider {
                         generation: 0,
                     },
                 );
-                (obs, metered.clone(), metered, 1, 0, Vec::new())
+                (obs, metered.clone(), metered, 1, 0, Vec::new(), true)
             }
         };
-        if let Some(entry) = self
-            .seeded_fallbacks
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_mut(sandbox_id)
-        {
-            entry.1 = current_resources;
+        if update_fallback {
+            if let Some(entry) = self
+                .seeded_fallbacks
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(sandbox_id)
+            {
+                entry.1 = current_resources;
+            }
         }
         let status_out = SandboxStatus {
             sandbox_id: parsed.id,
@@ -4738,5 +4849,180 @@ mod tests {
             "expected ~1.0 vcpu-seconds (2 vCPU * 0.5s), got {}",
             st.receipt.resources.vcpu_seconds
         );
+    }
+
+    #[tokio::test]
+    async fn stale_status_response_and_stopped_recovery_4xx_never_reopen_paused_billing_cursor() {
+        let server = MockServer::start().await;
+        let get_entered = Arc::new(tokio::sync::Notify::new());
+        let get_entered_hook = Arc::clone(&get_entered);
+
+        // Part 1: In-process `status` observes `"started"` (delayed 120ms) while concurrent `drain`
+        // stops the Worker sandbox; completing `status` must NOT reopen the paused cursor!
+        Mock::given(method("POST"))
+            .and(path("/api/sandbox"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "id": "dtn_stale_status_01",
+                "state": "started",
+                "cpu": 4.0,
+                "memory": 16.0,
+                "gpu": 2,
+                "gpuType": ["H100"]
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/sandbox/dtn_stale_status_01"))
+            .respond_with(move |_req: &wiremock::Request| {
+                get_entered_hook.notify_waiters();
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(120))
+                    .set_body_json(json!({
+                        "id": "dtn_stale_status_01",
+                        "state": "started",
+                        "cpu": 4.0,
+                        "memory": 16.0,
+                        "gpu": 2,
+                        "gpuType": ["H100"]
+                    }))
+            })
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/sandbox/dtn_stale_status_01"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/sandbox/dtn_stale_status_01/stop"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/api/sandbox/dtn_stale_status_01"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(&server)
+            .await;
+
+        let provider = Arc::new(daytona_for(&server.uri()));
+        let mut worker_req = CreateSandboxRequest::worker(
+            "nvidia/cuda:12.6.0-base-ubuntu24.04",
+            vec!["sleep".to_string(), "300".to_string()],
+        );
+        worker_req.resources = ResourceSpec::new(4.0, 16_384).with_gpu(GpuSpec::new("H100", 2));
+        provider
+            .spawn_worker(&worker_req)
+            .await
+            .expect("spawn worker");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        let notified = get_entered.notified();
+        let p_status = Arc::clone(&provider);
+        let status_fut = tokio::spawn(async move { p_status.status("dtn_stale_status_01").await });
+        notified.await;
+
+        provider
+            .drain("dtn_stale_status_01")
+            .await
+            .expect("drain worker while status GET is in flight");
+        let st_env = status_fut.await.unwrap().expect("stale status finishes");
+        assert_eq!(st_env.receipt.resources.gpu_seconds, Some(0.0));
+        assert_eq!(st_env.receipt.resources.vcpu_seconds, 0.0);
+        assert!(
+            !provider
+                .current_gpu_runtime_state("dtn_stale_status_01")
+                .unwrap()
+                .active,
+            "stale in-flight Running status must not reopen drained Daytona cursor"
+        );
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let del_env = provider
+            .destroy("dtn_stale_status_01")
+            .await
+            .expect("destroy drained worker");
+        assert_eq!(del_env.receipt.resources.gpu_seconds, Some(0.0));
+        assert_eq!(del_env.receipt.resources.vcpu_seconds, 0.0);
+
+        // Part 2: Stateless recovery observes `Stopped` (queuing 300ms of prior runtime) followed by
+        // toolbox HTTP 400; prior usage MUST settle into the failure receipt and exported snapshot
+        // MUST persist `active: false` so subsequent invocations do not bill stopped wall-clock time!
+        Mock::given(method("GET"))
+            .and(path("/api/sandbox/dtn_stopped_4xx_01"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "dtn_stopped_4xx_01",
+                "state": "stopped",
+                "cpu": 4.0,
+                "memory": 16.0,
+                "gpu": 2,
+                "gpuType": ["H100"]
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/sandbox/dtn_stopped_4xx_01"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/toolbox/dtn_stopped_4xx_01/process/execute"))
+            .respond_with(ResponseTemplate::new(400).set_body_string("sandbox is stopped"))
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/api/sandbox/dtn_stopped_4xx_01"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(&server)
+            .await;
+
+        let spec = ResourceSpec::new(4.0, 16_384).with_gpu(GpuSpec::new("H100", 2));
+        let p_cold = daytona_for(&server.uri());
+        p_cold.seed_known_sandbox("dtn_stopped_4xx_01", WorkloadMode::Command, &spec);
+        p_cold.seed_gpu_runtime_state(
+            "dtn_stopped_4xx_01",
+            GpuRuntimeStateSnapshot {
+                created_at_epoch_us: Some(unix_now_us().saturating_sub(300_000)),
+                settled_runtime_us: 0,
+                ttl_secs: None,
+                active: true,
+                destroyed: false,
+                generation: 0,
+                cpu_memory_confirmed: true,
+            },
+        );
+
+        let err = p_cold
+            .exec(
+                "dtn_stopped_4xx_01",
+                &ExecRequest::new(vec!["echo".to_string(), "hi".to_string()]),
+            )
+            .await
+            .expect_err("toolbox 400 on stopped sandbox");
+        let fail_rcpt = err.receipt().expect("attached failure receipt");
+        assert!(
+            fail_rcpt.resources.gpu_seconds.unwrap() >= 0.55,
+            "300ms of 2x H100 prior active usage must settle on 4xx failure receipt, got {:?}",
+            fail_rcpt.resources.gpu_seconds
+        );
+
+        let exported_snap = p_cold
+            .current_gpu_runtime_state("dtn_stopped_4xx_01")
+            .expect("exported snapshot");
+        assert!(
+            !exported_snap.active,
+            "stopped Daytona sandbox must never export active=true after 4xx failure"
+        );
+
+        // Sleep 80ms and reattach in a brand-new DaytonaProvider: `destroy` must bill 0.0!
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let p_next = daytona_for(&server.uri());
+        p_next.seed_known_sandbox("dtn_stopped_4xx_01", WorkloadMode::Command, &spec);
+        p_next.seed_gpu_runtime_state("dtn_stopped_4xx_01", exported_snap);
+        let next_del = p_next.destroy("dtn_stopped_4xx_01").await.unwrap();
+        assert_eq!(next_del.receipt.resources.gpu_seconds, Some(0.0));
+        assert_eq!(next_del.receipt.resources.vcpu_seconds, 0.0);
     }
 }
