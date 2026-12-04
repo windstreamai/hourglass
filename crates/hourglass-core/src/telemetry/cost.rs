@@ -267,10 +267,10 @@ pub fn estimate_receipt_cost_with_floor(
     let zero_timings = ReceiptTimings::default();
     let effective_timings = if (receipt.operation == SandboxOperation::Status
         || (card.billing_model == BillingModel::Uptime
-            && matches!(
+            && (matches!(
                 receipt.operation,
                 SandboxOperation::Destroy | SandboxOperation::Drain
-            )))
+            ) || receipt.resources.gpu_seconds == Some(0.0))))
         && receipt.resources.vcpu_seconds == 0.0
         && receipt.resources.memory_gb_seconds == 0.0
     {

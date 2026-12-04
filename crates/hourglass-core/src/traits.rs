@@ -15,8 +15,9 @@ use crate::types::{
 };
 
 /// Serializable non-secret allocated-GPU runtime cursor snapshot persisted across stateless CLI
-/// invocations (`create` -> `status`/`exec`/`destroy`) so inter-command GPU allocation runtime is
-/// settled once and bounded by `ttl_secs`.
+/// invocations (`create` -> `status`/`exec`/`drain`/`destroy`) so inter-command GPU allocation
+/// runtime is settled once across both `ActiveCpu` (`modal`, `tensorlake`) and `Uptime` (`daytona`)
+/// providers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GpuRuntimeStateSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -29,6 +30,8 @@ pub struct GpuRuntimeStateSnapshot {
     pub active: bool,
     #[serde(default)]
     pub destroyed: bool,
+    #[serde(default)]
+    pub generation: u64,
 }
 
 const fn default_gpu_runtime_active() -> bool {
@@ -120,8 +123,8 @@ pub trait SandboxProvider: Send + Sync {
         None
     }
 
-    /// Hydrates a persisted [`GpuRuntimeStateSnapshot`] onto an `ActiveCpu` GPU adapter (`modal`,
-    /// `tensorlake`) across stateless CLI invocations.
+    /// Hydrates a persisted [`GpuRuntimeStateSnapshot`] onto a GPU-capable adapter (`modal`,
+    /// `tensorlake`, `daytona`) across stateless CLI invocations.
     fn seed_gpu_runtime_state(&self, _sandbox_id: &str, _state: GpuRuntimeStateSnapshot) {}
 
     /// Exports the current [`GpuRuntimeStateSnapshot`] for `sandbox_id` so stateless CLI callers

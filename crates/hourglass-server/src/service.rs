@@ -238,11 +238,17 @@ pub trait StreamingExecBackend: Send + Sync {
         req: &'a ExecRequest,
     ) -> BoxFuture<'a, Result<ExecEventStream, HourglassError>>;
 
+    /// Optional allocated-GPU runtime generation token captured before starting `exec_stream`.
+    fn current_gpu_generation(&self, _sandbox_id: &str) -> Option<u64> {
+        None
+    }
+
     /// Atomically settles incremental allocated-GPU seconds for `sandbox_id` upon stream
     /// completion, error, or client disconnect.
     fn settle_allocated_gpu_seconds(
         &self,
         _sandbox_id: &str,
+        _expected_generation: Option<u64>,
         spec: &ResourceSpec,
         fallback_exec_ms: u64,
     ) -> Option<f64> {
@@ -272,13 +278,23 @@ impl StreamingExecBackend for ModalProvider {
         Box::pin(async move { ModalProvider::exec_stream(self, sandbox_id, req).await })
     }
 
+    fn current_gpu_generation(&self, sandbox_id: &str) -> Option<u64> {
+        ModalProvider::current_gpu_generation(self, sandbox_id)
+    }
+
     fn settle_allocated_gpu_seconds(
         &self,
         sandbox_id: &str,
+        expected_generation: Option<u64>,
         spec: &ResourceSpec,
         fallback_exec_ms: u64,
     ) -> Option<f64> {
-        self.settle_stream_gpu_seconds(sandbox_id, spec, fallback_exec_ms)
+        self.settle_stream_gpu_seconds_for_generation(
+            sandbox_id,
+            expected_generation,
+            spec,
+            fallback_exec_ms,
+        )
     }
 }
 
@@ -627,6 +643,7 @@ impl GatewayService {
 
         if let Some(streaming_backend) = self.streaming_backends.get(&provider_id).cloned() {
             let tracked_spec = self.router.sandbox_resources(id).unwrap_or_default();
+            let stream_gpu_generation = streaming_backend.current_gpu_generation(id);
             let started = Instant::now();
             let event_stream = match streaming_backend.exec_stream(id, &req).await {
                 Ok(stream) => stream,
@@ -651,6 +668,7 @@ impl GatewayService {
                             err,
                             id,
                             &provider_id,
+                            stream_gpu_generation,
                             &tracked_spec,
                             pre_header_exec_ms,
                         )
@@ -714,6 +732,7 @@ impl GatewayService {
                             let gpu_seconds_override = streaming_backend
                                 .settle_allocated_gpu_seconds(
                                     &sandbox_id_owned,
+                                    stream_gpu_generation,
                                     &tracked_spec,
                                     exec_ms,
                                 );
@@ -745,6 +764,7 @@ impl GatewayService {
                     let exec_ms = started.elapsed().as_millis() as u64;
                     let gpu_seconds_override = streaming_backend.settle_allocated_gpu_seconds(
                         &sandbox_id_owned,
+                        stream_gpu_generation,
                         &tracked_spec,
                         exec_ms,
                     );
@@ -929,11 +949,13 @@ impl GatewayService {
         err.with_receipt(receipt)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn emit_stream_failure_receipt(
         &self,
         err: HourglassError,
         sandbox_id: &str,
         provider_id: &str,
+        expected_generation: Option<u64>,
         spec: &ResourceSpec,
         elapsed_exec_ms: u64,
     ) -> HourglassError {
@@ -944,10 +966,14 @@ impl GatewayService {
             Some(ex) if ex.timings.exec_ms.is_some() || elapsed_exec_ms == 0 => {
                 ex.resources.gpu_seconds
             }
-            _ if elapsed_exec_ms > 0 => self
-                .streaming_backends
-                .get(provider_id)
-                .and_then(|b| b.settle_allocated_gpu_seconds(sandbox_id, spec, elapsed_exec_ms)),
+            _ if elapsed_exec_ms > 0 => self.streaming_backends.get(provider_id).and_then(|b| {
+                b.settle_allocated_gpu_seconds(
+                    sandbox_id,
+                    expected_generation,
+                    spec,
+                    elapsed_exec_ms,
+                )
+            }),
             _ => None,
         };
         let receipt = enrich_gateway_stream_error_receipt(

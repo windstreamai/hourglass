@@ -145,8 +145,15 @@ impl ModalProvider {
         req: &ExecRequest,
     ) -> Result<ModalExecEventStream, HourglassError> {
         let resources_spec = self.ensure_command_resources(sandbox_id)?;
+        let op_generation = self.current_gpu_generation(sandbox_id);
         let (response, _started) = self
-            .send_modal_exec_request(sandbox_id, req, &resources_spec, "text/event-stream")
+            .send_modal_exec_request(
+                sandbox_id,
+                req,
+                &resources_spec,
+                op_generation,
+                "text/event-stream",
+            )
             .await?;
 
         let state = ModalSseState {
@@ -226,6 +233,7 @@ impl ModalProvider {
         sandbox_id: &str,
         req: &ExecRequest,
         resources_spec: &ResourceSpec,
+        op_generation: Option<u64>,
         accept: &'static str,
     ) -> Result<(reqwest::Response, std::time::Instant), HourglassError> {
         require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Exec).map_err(|err| {
@@ -309,7 +317,13 @@ impl ModalProvider {
                     resources_spec,
                 );
             }
-            self.attach_metered_exec_failure_receipt(hg_err, sandbox_id, resources_spec, elapsed_ms)
+            self.attach_metered_exec_failure_receipt(
+                hg_err,
+                sandbox_id,
+                resources_spec,
+                op_generation,
+                elapsed_ms,
+            )
         })?;
 
         if !response.status().is_success() {
@@ -327,6 +341,7 @@ impl ModalProvider {
                     hg_err,
                     sandbox_id,
                     resources_spec,
+                    op_generation,
                     elapsed_ms,
                 ));
             }
@@ -347,9 +362,10 @@ impl ModalProvider {
         err: HourglassError,
         sandbox_id: &str,
         resources_spec: &ResourceSpec,
+        op_generation: Option<u64>,
         elapsed_ms: u64,
     ) -> HourglassError {
-        let gpu_us = self.settle_gpu_operation_us(sandbox_id, elapsed_ms);
+        let gpu_us = self.settle_gpu_operation_us(sandbox_id, op_generation, elapsed_ms);
         let rcpt = self.make_receipt_with_gpu_us(
             Some(sandbox_id.to_string()),
             WorkloadMode::Command,
@@ -446,6 +462,23 @@ impl ModalProvider {
         }
     }
 
+    /// Returns the current allocated-GPU runtime generation for `sandbox_id`, if tracked.
+    pub fn current_gpu_generation(&self, sandbox_id: &str) -> Option<u64> {
+        if let Some(entry) = self
+            .sandboxes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(sandbox_id)
+        {
+            return Some(entry.gpu_cursor.generation());
+        }
+        self.closed_gpu_cursors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(sandbox_id)
+            .map(|c| c.generation())
+    }
+
     /// Atomically settles incremental allocated-GPU seconds for an SSE `exec_stream` lifecycle.
     pub fn settle_stream_gpu_seconds(
         &self,
@@ -453,12 +486,29 @@ impl ModalProvider {
         spec: &ResourceSpec,
         reported_exec_ms: u64,
     ) -> Option<f64> {
+        self.settle_stream_gpu_seconds_for_generation(sandbox_id, None, spec, reported_exec_ms)
+    }
+
+    /// Generation-bound variant of [`Self::settle_stream_gpu_seconds`].
+    pub fn settle_stream_gpu_seconds_for_generation(
+        &self,
+        sandbox_id: &str,
+        expected_generation: Option<u64>,
+        spec: &ResourceSpec,
+        reported_exec_ms: u64,
+    ) -> Option<f64> {
         let gpu = spec.gpu.as_ref().filter(|g| g.is_valid())?;
-        let gpu_us = self.settle_gpu_operation_us(sandbox_id, reported_exec_ms);
+        let gpu_us =
+            self.settle_gpu_operation_us(sandbox_id, expected_generation, reported_exec_ms);
         Some((gpu.count as f64) * ((gpu_us as f64) / 1_000_000.0))
     }
 
-    fn settle_gpu_operation_us(&self, sandbox_id: &str, reported_op_ms: u64) -> u64 {
+    fn settle_gpu_operation_us(
+        &self,
+        sandbox_id: &str,
+        expected_generation: Option<u64>,
+        reported_op_ms: u64,
+    ) -> u64 {
         let now = Instant::now();
         if let Some(entry) = self
             .sandboxes
@@ -466,9 +516,12 @@ impl ModalProvider {
             .unwrap_or_else(|e| e.into_inner())
             .get_mut(sandbox_id)
         {
-            return entry
-                .gpu_cursor
-                .settle_delta_us(reported_op_ms, None, false, now);
+            return entry.gpu_cursor.settle_operation_us(
+                expected_generation,
+                reported_op_ms,
+                false,
+                now,
+            );
         }
         if let Some(closed) = self
             .closed_gpu_cursors
@@ -476,7 +529,7 @@ impl ModalProvider {
             .unwrap_or_else(|e| e.into_inner())
             .get_mut(sandbox_id)
         {
-            return closed.settle_delta_us(reported_op_ms, None, false, now);
+            return closed.settle_operation_us(expected_generation, reported_op_ms, false, now);
         }
         reported_op_ms.saturating_mul(1_000)
     }
@@ -496,14 +549,18 @@ impl ModalProvider {
             .unwrap_or_else(|e| e.into_inner())
             .get_mut(sandbox_id)
         {
-            return entry
-                .gpu_cursor
-                .settle_delta_us(0, stop_ms, is_terminal, now);
+            return entry.gpu_cursor.settle_status_us(state, stop_ms, now);
         }
         0
     }
 
-    fn settle_gpu_drain_us(&self, sandbox_id: &str, state: SandboxState, drain_ms: u64) -> u64 {
+    fn settle_gpu_drain_us(
+        &self,
+        sandbox_id: &str,
+        expected_generation: Option<u64>,
+        state: SandboxState,
+        drain_ms: u64,
+    ) -> u64 {
         let now = Instant::now();
         let is_terminal = matches!(state, SandboxState::Stopped | SandboxState::Failed);
         if let Some(entry) = self
@@ -512,9 +569,12 @@ impl ModalProvider {
             .unwrap_or_else(|e| e.into_inner())
             .get_mut(sandbox_id)
         {
-            return entry
-                .gpu_cursor
-                .settle_delta_us(drain_ms, None, is_terminal, now);
+            return entry.gpu_cursor.settle_operation_us(
+                expected_generation,
+                drain_ms,
+                is_terminal,
+                now,
+            );
         }
         if let Some(closed) = self
             .closed_gpu_cursors
@@ -522,7 +582,7 @@ impl ModalProvider {
             .unwrap_or_else(|e| e.into_inner())
             .get_mut(sandbox_id)
         {
-            return closed.settle_delta_us(drain_ms, None, is_terminal, now);
+            return closed.settle_operation_us(expected_generation, drain_ms, is_terminal, now);
         }
         drain_ms.saturating_mul(1_000)
     }
@@ -897,8 +957,15 @@ impl SandboxProvider for ModalProvider {
         req: &ExecRequest,
     ) -> Result<OutcomeEnvelope<ExecOutput>, HourglassError> {
         let resources_spec = self.ensure_command_resources(sandbox_id)?;
+        let op_generation = self.current_gpu_generation(sandbox_id);
         let (response, started) = self
-            .send_modal_exec_request(sandbox_id, req, &resources_spec, "application/json")
+            .send_modal_exec_request(
+                sandbox_id,
+                req,
+                &resources_spec,
+                op_generation,
+                "application/json",
+            )
             .await?;
 
         let parsed: ModalBridgeExecResponse = response.json().await.map_err(|_| {
@@ -908,7 +975,13 @@ impl SandboxProvider for ModalProvider {
                 FailureCode::Provider5xx,
                 DiagnosticStep::Exec,
             );
-            self.attach_metered_exec_failure_receipt(err, sandbox_id, &resources_spec, elapsed_ms)
+            self.attach_metered_exec_failure_receipt(
+                err,
+                sandbox_id,
+                &resources_spec,
+                op_generation,
+                elapsed_ms,
+            )
         })?;
 
         let stdout = BASE64_STANDARD
@@ -924,6 +997,7 @@ impl SandboxProvider for ModalProvider {
                     err,
                     sandbox_id,
                     &resources_spec,
+                    op_generation,
                     elapsed_ms,
                 )
             })?;
@@ -940,11 +1014,12 @@ impl SandboxProvider for ModalProvider {
                     err,
                     sandbox_id,
                     &resources_spec,
+                    op_generation,
                     elapsed_ms,
                 )
             })?;
 
-        let gpu_us = self.settle_gpu_operation_us(sandbox_id, parsed.exec_ms);
+        let gpu_us = self.settle_gpu_operation_us(sandbox_id, op_generation, parsed.exec_ms);
         let output = ExecOutput {
             exit_code: parsed.exit_code,
             stdout,
@@ -1004,6 +1079,7 @@ impl SandboxProvider for ModalProvider {
 
         let encoded_rel = encode_rel_path_segments(&rel_path);
         let url = format!("{base_url}/v1/sandbox/{sandbox_id}/file/{encoded_rel}");
+        let op_generation = self.current_gpu_generation(sandbox_id);
         let response = self
             .client
             .put(&url)
@@ -1056,7 +1132,7 @@ impl SandboxProvider for ModalProvider {
             )
         })?;
 
-        let gpu_us = self.settle_gpu_operation_us(sandbox_id, parsed.file_io_ms);
+        let gpu_us = self.settle_gpu_operation_us(sandbox_id, op_generation, parsed.file_io_ms);
         let timings = ReceiptTimings {
             file_io_ms: Some(parsed.file_io_ms),
             ..ReceiptTimings::default()
@@ -1111,6 +1187,7 @@ impl SandboxProvider for ModalProvider {
 
         let encoded_rel = encode_rel_path_segments(&rel_path);
         let url = format!("{base_url}/v1/sandbox/{sandbox_id}/file/{encoded_rel}");
+        let op_generation = self.current_gpu_generation(sandbox_id);
         let response = self
             .client
             .get(&url)
@@ -1168,7 +1245,7 @@ impl SandboxProvider for ModalProvider {
             .to_vec();
 
         let io_ms = file_io_ms.unwrap_or(0);
-        let gpu_us = self.settle_gpu_operation_us(sandbox_id, io_ms);
+        let gpu_us = self.settle_gpu_operation_us(sandbox_id, op_generation, io_ms);
         let timings = ReceiptTimings {
             file_io_ms,
             ..ReceiptTimings::default()
@@ -1336,6 +1413,7 @@ impl SandboxProvider for ModalProvider {
         )?;
 
         let url = format!("{base_url}/v1/sandbox/{sandbox_id}/drain");
+        let op_generation = self.current_gpu_generation(sandbox_id);
         let response = self
             .client
             .post(&url)
@@ -1397,7 +1475,8 @@ impl SandboxProvider for ModalProvider {
             resources: known_resources,
             peak_memory_mb: None,
         };
-        let gpu_us = self.settle_gpu_drain_us(sandbox_id, parsed.status, parsed.drain_ms);
+        let gpu_us =
+            self.settle_gpu_drain_us(sandbox_id, op_generation, parsed.status, parsed.drain_ms);
         let timings = ReceiptTimings {
             drain_ms: Some(parsed.drain_ms),
             ..ReceiptTimings::default()
@@ -2364,6 +2443,7 @@ mod tests {
                 ttl_secs: Some(300),
                 active: true,
                 destroyed: false,
+                generation: 0,
             },
         );
         let p_late_exec = stop_provider.clone();

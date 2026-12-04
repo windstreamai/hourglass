@@ -349,14 +349,27 @@ impl TensorlakeProvider {
         Ok(entry.proxy_url.clone())
     }
 
-    fn settle_gpu_operation_us(&self, sandbox_id: &str, reported_op_ms: u64) -> u64 {
+    fn current_gpu_generation(&self, sandbox_id: &str) -> Option<u64> {
+        self.gpu_cursors
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(sandbox_id)
+            .map(|c| c.generation())
+    }
+
+    fn settle_gpu_operation_us(
+        &self,
+        sandbox_id: &str,
+        expected_generation: Option<u64>,
+        reported_op_ms: u64,
+    ) -> u64 {
         let now = Instant::now();
         self.gpu_cursors
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .entry(sandbox_id.to_string())
             .or_insert_with(GpuRuntimeCursor::seeded)
-            .settle_delta_us(reported_op_ms, None, false, now)
+            .settle_operation_us(expected_generation, reported_op_ms, false, now)
     }
 
     fn settle_gpu_status_us(
@@ -370,7 +383,7 @@ impl TensorlakeProvider {
         let stop_ms = is_terminal.then_some(active_duration_ms).flatten();
         let mut guard = self.gpu_cursors.write().unwrap_or_else(|e| e.into_inner());
         if let Some(cursor) = guard.get_mut(sandbox_id) {
-            cursor.settle_delta_us(0, stop_ms, is_terminal, now)
+            cursor.settle_status_us(state, stop_ms, now)
         } else {
             guard.insert(
                 sandbox_id.to_string(),
@@ -922,6 +935,7 @@ impl SandboxProvider for TensorlakeProvider {
             .map(Duration::from_millis)
             .unwrap_or(self.default_exec_timeout);
 
+        let op_generation = self.current_gpu_generation(sandbox_id);
         let started = Instant::now();
 
         let exec_fut = async {
@@ -1158,7 +1172,10 @@ impl SandboxProvider for TensorlakeProvider {
                     ..ReceiptTimings::default()
                 };
                 let (metered_ms, gpu_us) = if hg_err.failure_code() == FailureCode::ExecTimeout {
-                    (exec_ms, self.settle_gpu_operation_us(sandbox_id, exec_ms))
+                    (
+                        exec_ms,
+                        self.settle_gpu_operation_us(sandbox_id, op_generation, exec_ms),
+                    )
                 } else {
                     (0, 0)
                 };
@@ -1177,7 +1194,7 @@ impl SandboxProvider for TensorlakeProvider {
             }
             Err(_deadline_elapsed) => {
                 let exec_ms = elapsed_ms(started).max(1);
-                let gpu_us = self.settle_gpu_operation_us(sandbox_id, exec_ms);
+                let gpu_us = self.settle_gpu_operation_us(sandbox_id, op_generation, exec_ms);
                 let err = HourglassError::provider(
                     PROVIDER_ID,
                     FailureCode::ExecTimeout,
@@ -1203,7 +1220,7 @@ impl SandboxProvider for TensorlakeProvider {
         };
 
         let exec_ms = elapsed_ms(started).max(1);
-        let gpu_us = self.settle_gpu_operation_us(sandbox_id, exec_ms);
+        let gpu_us = self.settle_gpu_operation_us(sandbox_id, op_generation, exec_ms);
         let timings = ReceiptTimings {
             exec_ms: Some(exec_ms),
             ..ReceiptTimings::default()
@@ -1277,6 +1294,7 @@ impl SandboxProvider for TensorlakeProvider {
 
         let encoded = percent_encode_component(&canonical_path);
         let url = format!("{proxy_url}/api/v1/files?path={encoded}");
+        let op_generation = self.current_gpu_generation(sandbox_id);
         let started = Instant::now();
         let response = self
             .http
@@ -1316,7 +1334,7 @@ impl SandboxProvider for TensorlakeProvider {
         }
         let _ = response.bytes().await;
         let file_io_ms = elapsed_ms(started).max(1);
-        let gpu_us = self.settle_gpu_operation_us(sandbox_id, file_io_ms);
+        let gpu_us = self.settle_gpu_operation_us(sandbox_id, op_generation, file_io_ms);
         let timings = ReceiptTimings {
             file_io_ms: Some(file_io_ms),
             ..ReceiptTimings::default()
@@ -1383,6 +1401,7 @@ impl SandboxProvider for TensorlakeProvider {
 
         let encoded = percent_encode_component(&canonical_path);
         let url = format!("{proxy_url}/api/v1/files?path={encoded}");
+        let op_generation = self.current_gpu_generation(sandbox_id);
         let started = Instant::now();
         let response = self
             .http
@@ -1434,7 +1453,7 @@ impl SandboxProvider for TensorlakeProvider {
             })?
             .to_vec();
         let file_io_ms = elapsed_ms(started).max(1);
-        let gpu_us = self.settle_gpu_operation_us(sandbox_id, file_io_ms);
+        let gpu_us = self.settle_gpu_operation_us(sandbox_id, op_generation, file_io_ms);
         let timings = ReceiptTimings {
             file_io_ms: Some(file_io_ms),
             ..ReceiptTimings::default()

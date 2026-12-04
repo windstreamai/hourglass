@@ -1126,7 +1126,12 @@ pub struct ReceiptResources {
 impl ReceiptResources {
     /// Computes resource-seconds from a [`ResourceSpec`] and active duration in milliseconds.
     pub fn from_spec_and_duration_ms(spec: &ResourceSpec, duration_ms: u64) -> Self {
-        let secs = (duration_ms as f64) / 1000.0;
+        Self::from_spec_and_duration_us(spec, duration_ms.saturating_mul(1_000))
+    }
+
+    /// Computes resource-seconds from a [`ResourceSpec`] and active duration in microseconds.
+    pub fn from_spec_and_duration_us(spec: &ResourceSpec, duration_us: u64) -> Self {
+        let secs = (duration_us as f64) / 1_000_000.0;
         let memory_gb = (spec.memory_mb as f64) / 1024.0;
         let disk_gb_seconds = spec.disk_mb.map(|mb| ((mb as f64) / 1024.0) * secs);
         let (gpu_model, gpu_count, gpu_seconds) = match &spec.gpu {

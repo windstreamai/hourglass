@@ -2908,7 +2908,9 @@ mod tests {
             .await
             .expect("CLI create dtn_cli_resize");
 
-        // 1) Partial `status` (`gpu: 0`, omitted CPU/RAM): status receipt & persisted record have `gpu: None`!
+        // 1) Partial `status` (`gpu: 0`, omitted CPU/RAM): settles the preceding `[create, status]`
+        //    2x H100 interval once, clears `data.resources` and `cli_sandboxes.json` `gpu: None`,
+        //    and subsequent `status` + `exec` emit `gpu_model: None`.
         let Some(Commands::Sandbox(dtn_status_args)) = Cli::try_parse_from([
             "hourglass",
             "sandbox",
@@ -2929,14 +2931,26 @@ mod tests {
         let st_partial_env: OutcomeEnvelope<hourglass_core::SandboxStatus> =
             serde_json::from_str(&st_partial_out).unwrap();
         assert_eq!(st_partial_env.data.resources, None);
-        assert_eq!(st_partial_env.receipt.resources.gpu_model, None);
-        assert_eq!(st_partial_env.receipt.resources.gpu_count, None);
-        assert_eq!(st_partial_env.receipt.resources.gpu_seconds, None);
+        assert_eq!(
+            st_partial_env.receipt.resources.gpu_model.as_deref(),
+            Some("H100")
+        );
+        assert!(st_partial_env.receipt.resources.gpu_seconds.unwrap() > 0.0);
         assert_eq!(
             state_store.get("dtn_cli_resize").unwrap().resources.gpu,
             None,
             "cli_sandboxes.json must persist authoritative zero-GPU observation"
         );
+
+        let st_after_zero_out =
+            run_sandbox_with_router(&dtn_status_args, &build_dyn_router(), Some(&state_store))
+                .await
+                .expect("second zero-GPU status");
+        let st_after_zero_env: OutcomeEnvelope<hourglass_core::SandboxStatus> =
+            serde_json::from_str(&st_after_zero_out).unwrap();
+        assert_eq!(st_after_zero_env.receipt.resources.gpu_model, None);
+        assert_eq!(st_after_zero_env.receipt.resources.gpu_count, None);
+        assert_eq!(st_after_zero_env.receipt.resources.gpu_seconds, None);
 
         // 2) Next stateless `exec` does NOT resurrect H100 GPU charges!
         let Some(Commands::Sandbox(dtn_resize_exec_args)) = Cli::try_parse_from([
