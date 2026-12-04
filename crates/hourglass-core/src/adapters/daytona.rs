@@ -40,11 +40,42 @@ pub const PROVIDER_ID: &str = "daytona";
 const DEFAULT_TEARDOWN_POLL_ATTEMPTS: usize = 50;
 const DEFAULT_TEARDOWN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
+#[derive(Debug, Default, Clone, Copy)]
+struct PartialDaytonaResources {
+    vcpu: Option<f64>,
+    memory_mb: Option<u64>,
+    disk_mb: Option<u64>,
+}
+
+impl PartialDaytonaResources {
+    fn merge_from(&mut self, newer: Self) {
+        if newer.vcpu.is_some() {
+            self.vcpu = newer.vcpu;
+        }
+        if newer.memory_mb.is_some() {
+            self.memory_mb = newer.memory_mb;
+        }
+        if newer.disk_mb.is_some() {
+            self.disk_mb = newer.disk_mb;
+        }
+    }
+
+    fn resolve(&self) -> Option<ResourceSpec> {
+        Some(ResourceSpec {
+            vcpu: self.vcpu?,
+            memory_mb: self.memory_mb?,
+            disk_mb: self.disk_mb,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 struct DaytonaSession {
     mode: WorkloadMode,
     toolbox_base_url: Option<String>,
     resources: ResourceSpec,
+    partial_resources: PartialDaytonaResources,
+    observed_resources: Option<ResourceSpec>,
     created_at: Instant,
 }
 
@@ -149,7 +180,13 @@ impl DaytonaProvider {
             .credentials
             .resolve(PROVIDER_ID, &RequestAuthContext::default())
             .map_err(|err| {
-                self.attach_failure_receipt(err, sandbox_id.clone(), mode, operation, resources_spec)
+                self.attach_failure_receipt(
+                    err,
+                    sandbox_id.clone(),
+                    mode,
+                    operation,
+                    resources_spec,
+                )
             })?;
 
         match creds {
@@ -272,19 +309,41 @@ impl DaytonaProvider {
             .as_deref()
             .map(|u| u.trim().trim_end_matches('/').to_string())
             .filter(|u| !u.is_empty());
+        let parsed_partial = parse_partial_daytona_resources(
+            parsed.cpu,
+            parsed.memory_mb,
+            parsed.memory,
+            parsed.disk_mb,
+            parsed.disk,
+        );
+        let observed_resources = parsed_partial.resolve();
+        let metered_resources = observed_resources
+            .clone()
+            .unwrap_or_else(|| fallback_resources.clone());
 
         let recovered = DaytonaSession {
             mode: fallback_mode,
-            toolbox_base_url,
-            resources: fallback_resources,
+            toolbox_base_url: toolbox_base_url.clone(),
+            resources: metered_resources,
+            partial_resources: parsed_partial,
+            observed_resources,
             created_at: Instant::now(),
         };
 
         let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
-        let entry = guard
-            .entry(sandbox_id.to_string())
-            .or_insert_with(|| recovered.clone());
-        Ok(entry.clone())
+        if let Some(existing) = guard.get_mut(sandbox_id) {
+            existing.partial_resources.merge_from(parsed_partial);
+            if let Some(obs) = existing.partial_resources.resolve() {
+                existing.observed_resources = Some(obs.clone());
+                existing.resources = obs;
+            }
+            if existing.toolbox_base_url.is_none() {
+                existing.toolbox_base_url = toolbox_base_url;
+            }
+            return Ok(existing.clone());
+        }
+        guard.insert(sandbox_id.to_string(), recovered.clone());
+        Ok(recovered)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -360,8 +419,18 @@ struct DaytonaCreateResponse {
     id: String,
     #[serde(default)]
     state: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "toolbox_proxy_url")]
     toolbox_proxy_url: Option<String>,
+    #[serde(default, alias = "vcpu")]
+    cpu: Option<f64>,
+    #[serde(default, alias = "memoryGiB", alias = "memory_gib")]
+    memory: Option<f64>,
+    #[serde(default, alias = "memory_mb")]
+    memory_mb: Option<u64>,
+    #[serde(default, alias = "diskGiB", alias = "disk_gib")]
+    disk: Option<f64>,
+    #[serde(default, alias = "disk_mb")]
+    disk_mb: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -394,6 +463,43 @@ struct DaytonaGetResponse {
     state: Option<String>,
     #[serde(default, alias = "toolbox_proxy_url")]
     toolbox_proxy_url: Option<String>,
+    #[serde(default, alias = "vcpu")]
+    cpu: Option<f64>,
+    #[serde(default, alias = "memoryGiB", alias = "memory_gib")]
+    memory: Option<f64>,
+    #[serde(default, alias = "memory_mb")]
+    memory_mb: Option<u64>,
+    #[serde(default, alias = "diskGiB", alias = "disk_gib")]
+    disk: Option<f64>,
+    #[serde(default, alias = "disk_mb")]
+    disk_mb: Option<u64>,
+}
+
+fn parse_partial_daytona_resources(
+    cpu: Option<f64>,
+    memory_mb: Option<u64>,
+    memory_gib: Option<f64>,
+    disk_mb: Option<u64>,
+    disk_gib: Option<f64>,
+) -> PartialDaytonaResources {
+    let parsed_cpu = cpu.filter(|&c| c.is_finite() && c > 0.0);
+    let parsed_mem_mb = memory_mb.filter(|&m| m > 0).or_else(|| {
+        memory_gib
+            .filter(|&g| g.is_finite() && g > 0.0)
+            .map(|g| (g * 1024.0).round() as u64)
+            .filter(|&m| m > 0)
+    });
+    let parsed_disk_mb = disk_mb.filter(|&d| d > 0).or_else(|| {
+        disk_gib
+            .filter(|&g| g.is_finite() && g > 0.0)
+            .map(|g| (g * 1024.0).round() as u64)
+            .filter(|&d| d > 0)
+    });
+    PartialDaytonaResources {
+        vcpu: parsed_cpu,
+        memory_mb: parsed_mem_mb,
+        disk_mb: parsed_disk_mb,
+    }
 }
 
 fn map_daytona_state(raw: Option<&str>) -> SandboxState {
@@ -457,7 +563,7 @@ impl SandboxProvider for DaytonaProvider {
             image: resolved_image,
             env: req.env.expose_for_guest_injection(),
             network_block_all,
-            auto_stop_interval: (req.ttl_secs / 60).max(1),
+            auto_stop_interval: req.ttl_secs.div_ceil(60).max(1),
             target: target.as_deref(),
             entrypoint: (req.mode == WorkloadMode::Worker && !req.entrypoint.is_empty())
                 .then_some(req.entrypoint.as_slice()),
@@ -481,7 +587,8 @@ impl SandboxProvider for DaytonaProvider {
         if !response.status().is_success() {
             let code = response.status().as_u16();
             let _ = response.bytes().await;
-            let hg_err = map_upstream_http_status(PROVIDER_ID, code, None, DiagnosticStep::Provision);
+            let hg_err =
+                map_upstream_http_status(PROVIDER_ID, code, None, DiagnosticStep::Provision);
             return Err(self.attach_failure_receipt(
                 hg_err,
                 None,
@@ -520,6 +627,17 @@ impl SandboxProvider for DaytonaProvider {
             .map(|u| u.trim().trim_end_matches('/').to_string())
             .filter(|u| !u.is_empty());
 
+        let created_partial = parse_partial_daytona_resources(
+            created.cpu,
+            created.memory_mb,
+            created.memory,
+            created.disk_mb,
+            created.disk,
+        );
+        let observed_resources = created_partial.resolve();
+        let metered_resources = observed_resources
+            .clone()
+            .unwrap_or_else(|| req.resources.clone());
         let provision_ms = elapsed_ms(started).max(1);
         self.sessions
             .write()
@@ -529,7 +647,9 @@ impl SandboxProvider for DaytonaProvider {
                 DaytonaSession {
                     mode: req.mode,
                     toolbox_base_url: session_toolbox,
-                    resources: req.resources.clone(),
+                    resources: metered_resources.clone(),
+                    partial_resources: created_partial,
+                    observed_resources,
                     created_at: Instant::now(),
                 },
             );
@@ -550,7 +670,7 @@ impl SandboxProvider for DaytonaProvider {
             req.mode,
             operation,
             true,
-            &req.resources,
+            &metered_resources,
             provision_ms,
             timings,
             ReceiptOutcome::success(),
@@ -622,13 +742,10 @@ impl SandboxProvider for DaytonaProvider {
             command: argv_to_posix_command(&req.argv, None),
             cwd: req.cwd.as_deref(),
             env: req.env.expose_for_guest_injection(),
-            timeout: req.timeout_ms.map(|ms| (ms / 1000).max(1)),
+            timeout: req.timeout_ms.map(|ms| ms.div_ceil(1000).max(1)),
         };
 
-        let effective_toolbox = session
-            .toolbox_base_url
-            .as_deref()
-            .unwrap_or(&toolbox_base);
+        let effective_toolbox = session.toolbox_base_url.as_deref().unwrap_or(&toolbox_base);
         let url = format!("{effective_toolbox}/{sandbox_id}/process/execute");
         let started = Instant::now();
         let response = self
@@ -652,12 +769,8 @@ impl SandboxProvider for DaytonaProvider {
         if !response.status().is_success() {
             let code = response.status().as_u16();
             let _ = response.bytes().await;
-            let hg_err = map_upstream_http_status(
-                PROVIDER_ID,
-                code,
-                Some(sandbox_id),
-                DiagnosticStep::Exec,
-            );
+            let hg_err =
+                map_upstream_http_status(PROVIDER_ID, code, Some(sandbox_id), DiagnosticStep::Exec);
             return Err(self.attach_failure_receipt(
                 hg_err,
                 Some(sandbox_id.to_string()),
@@ -758,10 +871,7 @@ impl SandboxProvider for DaytonaProvider {
             }
         };
 
-        let effective_toolbox = session
-            .toolbox_base_url
-            .as_deref()
-            .unwrap_or(&toolbox_base);
+        let effective_toolbox = session.toolbox_base_url.as_deref().unwrap_or(&toolbox_base);
         let encoded_path = percent_encode_component(&canonical_path);
         let url = format!("{effective_toolbox}/{sandbox_id}/files/upload?path={encoded_path}");
         let boundary = format!("hourglass_daytona_{}", Uuid::new_v4().simple());
@@ -779,8 +889,7 @@ impl SandboxProvider for DaytonaProvider {
             .send()
             .await
             .map_err(|err| {
-                let hg_err =
-                    map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::FileIo);
+                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::FileIo);
                 self.attach_failure_receipt(
                     hg_err,
                     Some(sandbox_id.to_string()),
@@ -879,10 +988,7 @@ impl SandboxProvider for DaytonaProvider {
             }
         };
 
-        let effective_toolbox = session
-            .toolbox_base_url
-            .as_deref()
-            .unwrap_or(&toolbox_base);
+        let effective_toolbox = session.toolbox_base_url.as_deref().unwrap_or(&toolbox_base);
         let encoded_path = percent_encode_component(&canonical_path);
         let url = format!("{effective_toolbox}/{sandbox_id}/files/download?path={encoded_path}");
         let started = Instant::now();
@@ -893,8 +999,7 @@ impl SandboxProvider for DaytonaProvider {
             .send()
             .await
             .map_err(|err| {
-                let hg_err =
-                    map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::FileIo);
+                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::FileIo);
                 self.attach_failure_receipt(
                     hg_err,
                     Some(sandbox_id.to_string()),
@@ -926,8 +1031,7 @@ impl SandboxProvider for DaytonaProvider {
             .bytes()
             .await
             .map_err(|err| {
-                let hg_err =
-                    map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::FileIo);
+                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::FileIo);
                 self.attach_failure_receipt(
                     hg_err,
                     Some(sandbox_id.to_string()),
@@ -1001,8 +1105,7 @@ impl SandboxProvider for DaytonaProvider {
             .send()
             .await
             .map_err(|err| {
-                let hg_err =
-                    map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Status);
+                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Status);
                 self.attach_failure_receipt(
                     hg_err,
                     Some(sandbox_id.to_string()),
@@ -1044,6 +1147,50 @@ impl SandboxProvider for DaytonaProvider {
                 &resources_spec,
             )
         })?;
+        let parsed_partial = parse_partial_daytona_resources(
+            parsed.cpu,
+            parsed.memory_mb,
+            parsed.memory,
+            parsed.disk_mb,
+            parsed.disk,
+        );
+        let recovered_toolbox = parsed
+            .toolbox_proxy_url
+            .as_deref()
+            .map(|u| u.trim().trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty());
+        let (known_resources, metered_resources) = {
+            let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = guard.get_mut(sandbox_id) {
+                existing.partial_resources.merge_from(parsed_partial);
+                if let Some(obs) = existing.partial_resources.resolve() {
+                    existing.observed_resources = Some(obs.clone());
+                    existing.resources = obs;
+                }
+                if existing.toolbox_base_url.is_none() {
+                    existing.toolbox_base_url = recovered_toolbox;
+                }
+                (
+                    existing.observed_resources.clone(),
+                    existing.resources.clone(),
+                )
+            } else {
+                let obs = parsed_partial.resolve();
+                let metered = obs.clone().unwrap_or_else(|| resources_spec.clone());
+                guard.insert(
+                    sandbox_id.to_string(),
+                    DaytonaSession {
+                        mode,
+                        toolbox_base_url: recovered_toolbox,
+                        resources: metered.clone(),
+                        partial_resources: parsed_partial,
+                        observed_resources: obs.clone(),
+                        created_at: Instant::now(),
+                    },
+                );
+                (obs, metered)
+            }
+        };
         let active_ms = session
             .as_ref()
             .map(|s| elapsed_ms(s.created_at).max(1))
@@ -1056,6 +1203,8 @@ impl SandboxProvider for DaytonaProvider {
             exit_code: None,
             active_duration_ms: Some(active_ms),
             failure_code: None,
+            resources: known_resources,
+            peak_memory_mb: None,
         };
         let timings = ReceiptTimings {
             active_duration_ms: Some(active_ms),
@@ -1066,7 +1215,7 @@ impl SandboxProvider for DaytonaProvider {
             mode,
             SandboxOperation::Status,
             false,
-            &resources_spec,
+            &metered_resources,
             active_ms,
             timings,
             ReceiptOutcome::success(),
@@ -1078,19 +1227,20 @@ impl SandboxProvider for DaytonaProvider {
         &self,
         sandbox_id: &str,
     ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError> {
-        let resources_spec = self
-            .session(sandbox_id)
-            .map(|s| s.resources)
-            .unwrap_or_default();
-        require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Drain).map_err(|err| {
-            self.attach_failure_receipt(
-                err,
-                Some(sandbox_id.to_string()),
-                WorkloadMode::Worker,
-                SandboxOperation::Drain,
-                &resources_spec,
-            )
-        })?;
+        let session = self.session(sandbox_id);
+        let known_resources = session.as_ref().and_then(|s| s.observed_resources.clone());
+        let resources_spec = session.map(|s| s.resources).unwrap_or_default();
+        require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Drain).map_err(
+            |err| {
+                self.attach_failure_receipt(
+                    err,
+                    Some(sandbox_id.to_string()),
+                    WorkloadMode::Worker,
+                    SandboxOperation::Drain,
+                    &resources_spec,
+                )
+            },
+        )?;
 
         let (api_key, api_base, _, _) = self.resolve_creds(
             Some(sandbox_id.to_string()),
@@ -1107,8 +1257,7 @@ impl SandboxProvider for DaytonaProvider {
             .send()
             .await
             .map_err(|err| {
-                let hg_err =
-                    map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Drain);
+                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Drain);
                 self.attach_failure_receipt(
                     hg_err,
                     Some(sandbox_id.to_string()),
@@ -1145,6 +1294,8 @@ impl SandboxProvider for DaytonaProvider {
             exit_code: None,
             active_duration_ms: None,
             failure_code: None,
+            resources: known_resources,
+            peak_memory_mb: None,
         };
         let timings = ReceiptTimings {
             drain_ms: Some(drain_ms),
@@ -1402,8 +1553,8 @@ mod tests {
     use super::*;
     use crate::config::HourglassConfig;
     use crate::conformance::{
-        DEFAULT_CANARY_SECRET, assert_error_no_canary_leak, assert_no_canary_leak,
-        run_command_conformance, run_worker_conformance,
+        assert_error_no_canary_leak, assert_no_canary_leak, run_command_conformance,
+        run_worker_conformance, DEFAULT_CANARY_SECRET,
     };
     use crate::traits::EnvConfigCredentialSource;
     use serde_json::json;
@@ -1418,11 +1569,10 @@ mod tests {
         cfg.providers.daytona.enabled = true;
         cfg.providers.daytona.api_base_url = Some(format!("{uri}/api"));
         cfg.providers.daytona.toolbox_base_url = Some(format!("{uri}/toolbox"));
-        let env_map = BTreeMap::from([(
-            "DAYTONA_API_KEY".to_string(),
-            TEST_DAYTONA_KEY.to_string(),
-        )]);
-        let creds = Arc::new(EnvConfigCredentialSource::with_env_map(cfg.clone(), env_map).unwrap());
+        let env_map =
+            BTreeMap::from([("DAYTONA_API_KEY".to_string(), TEST_DAYTONA_KEY.to_string())]);
+        let creds =
+            Arc::new(EnvConfigCredentialSource::with_env_map(cfg.clone(), env_map).unwrap());
         DaytonaProvider::with_config(creds, cfg.providers.daytona, PricingCatalog::builtin().ok())
             .with_teardown_poll_policy(3, Duration::from_millis(5))
     }
@@ -1690,7 +1840,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn daytona_destroy_preserves_session_on_poll_exhaustion_and_5xx_and_honors_explicit_image() {
+    async fn daytona_destroy_preserves_session_on_poll_exhaustion_and_5xx_and_honors_explicit_image(
+    ) {
         let server = MockServer::start().await;
         let seen_images: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
         let files: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::new()));
@@ -1971,17 +2122,22 @@ mod tests {
         cfg.providers.daytona.enabled = true;
         cfg.providers.daytona.api_base_url = Some(format!("{}/api", control_server.uri()));
         cfg.providers.daytona.toolbox_base_url = Some("http://127.0.0.1:9/unreachable".to_string());
-        let env_map = BTreeMap::from([(
-            "DAYTONA_API_KEY".to_string(),
-            TEST_DAYTONA_KEY.to_string(),
-        )]);
-        let creds = Arc::new(EnvConfigCredentialSource::with_env_map(cfg.clone(), env_map).unwrap());
-        let fresh_provider =
-            DaytonaProvider::with_config(creds, cfg.providers.daytona, PricingCatalog::builtin().ok());
+        let env_map =
+            BTreeMap::from([("DAYTONA_API_KEY".to_string(), TEST_DAYTONA_KEY.to_string())]);
+        let creds =
+            Arc::new(EnvConfigCredentialSource::with_env_map(cfg.clone(), env_map).unwrap());
+        let fresh_provider = DaytonaProvider::with_config(
+            creds,
+            cfg.providers.daytona,
+            PricingCatalog::builtin().ok(),
+        );
         assert_eq!(fresh_provider.active_session_count(), 0);
 
         let exec_out = fresh_provider
-            .exec("dtn_stateless_01", &ExecRequest::new(["/bin/sh", "-c", "echo ok"]))
+            .exec(
+                "dtn_stateless_01",
+                &ExecRequest::new(["/bin/sh", "-c", "echo ok"]),
+            )
             .await
             .expect("exec recovers toolboxProxyUrl from control-plane GET");
         assert_eq!(exec_out.data.stdout_utf8_lossy(), "recovered-toolbox-ok");
@@ -2003,5 +2159,74 @@ mod tests {
             .expect("read_file uses recovered cached toolboxProxyUrl");
         assert_eq!(read_out.data.contents, b"\x00\xffok");
         assert_eq!(describe_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn daytona_warm_session_does_not_publish_unrequested_allocation_until_observed_upstream()
+    {
+        let server = MockServer::start().await;
+        let get_body: Arc<std::sync::Mutex<serde_json::Value>> =
+            Arc::new(std::sync::Mutex::new(json!({
+                "id": "dtn_warm_unobs",
+                "state": "started"
+            })));
+
+        struct DynamicGet(Arc<std::sync::Mutex<serde_json::Value>>);
+        impl Respond for DynamicGet {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                ResponseTemplate::new(200).set_body_json(self.0.lock().unwrap().clone())
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path("/api/sandbox"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "id": "dtn_warm_unobs",
+                "state": "started"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/sandbox/dtn_warm_unobs"))
+            .respond_with(DynamicGet(Arc::clone(&get_body)))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/sandbox/dtn_warm_unobs/stop"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+
+        let provider = daytona_for(&server.uri());
+        let mut req =
+            CreateSandboxRequest::worker("alpine:3.20", vec!["/bin/sleep".into(), "30".into()]);
+        req.resources = ResourceSpec::new(17.0, 12_345);
+        provider.spawn_worker(&req).await.expect("spawn worker");
+
+        // 1. Outbound create sent no CPU/memory and upstream omitted hardware -> `resources: None`.
+        let st_unobs = provider
+            .status("dtn_warm_unobs")
+            .await
+            .expect("warm status without observed resources");
+        assert_eq!(st_unobs.data.resources, None);
+
+        let dr_unobs = provider
+            .drain("dtn_warm_unobs")
+            .await
+            .expect("warm drain without observed resources");
+        assert_eq!(dr_unobs.data.resources, None);
+
+        // 2. Once upstream `GET /sandbox/{id}` reports hardware, `status` exposes observed allocation.
+        *get_body.lock().unwrap() = json!({
+            "id": "dtn_warm_unobs",
+            "state": "started",
+            "cpu": 4.0,
+            "memory": 8.0
+        });
+        let st_obs = provider
+            .status("dtn_warm_unobs")
+            .await
+            .expect("warm status with observed resources");
+        assert_eq!(st_obs.data.resources, Some(ResourceSpec::new(4.0, 8_192)));
     }
 }

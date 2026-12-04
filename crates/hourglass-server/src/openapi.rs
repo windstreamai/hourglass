@@ -769,7 +769,9 @@ fn build_openapi_core_schemas() -> Value {
                         "state": { "$ref": "#/components/schemas/SandboxState" },
                         "exit_code": { "type": "integer" },
                         "active_duration_ms": { "type": "integer" },
-                        "failure_code": { "$ref": "#/components/schemas/FailureCode" }
+                        "failure_code": { "$ref": "#/components/schemas/FailureCode" },
+                        "resources": { "$ref": "#/components/schemas/ResourceSpec" },
+                        "peak_memory_mb": { "type": "integer", "minimum": 0 }
                     }
                 },
                 "ExecHttpRequest": {
@@ -894,7 +896,8 @@ fn build_openapi_receipt_and_envelope_schemas() -> Value {
                         "memory_mb": { "type": "integer" },
                         "vcpu_seconds": { "type": "number" },
                         "memory_gb_seconds": { "type": "number" },
-                        "disk_gb_seconds": { "type": "number" }
+                        "disk_gb_seconds": { "type": "number" },
+                        "peak_memory_mb": { "type": "integer", "minimum": 0 }
                     }
                 },
                 "ReceiptCost": {
@@ -1021,6 +1024,7 @@ fn build_openapi_receipt_and_envelope_schemas() -> Value {
                         "teardown_ms": { "$ref": "#/components/schemas/LatencyStats" },
                         "total_vcpu_seconds": { "type": "number" },
                         "total_memory_gb_seconds": { "type": "number" },
+                        "max_peak_memory_mb": { "type": "integer", "minimum": 0 },
                         "total_catalog_estimated_cost_usd": { "type": "number" },
                         "total_provider_reported_cost_usd": { "type": ["number", "null"] },
                         "reported_cost_receipt_count": { "type": "integer", "minimum": 0 },

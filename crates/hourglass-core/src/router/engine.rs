@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, RwLock};
 
-use crate::config::{DEFAULT_PRICING_CATALOG_VERSION, PricingCatalog};
+use crate::config::{PricingCatalog, DEFAULT_PRICING_CATALOG_VERSION};
 use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError};
 use crate::router::filter_eligible_providers;
 use crate::router::strategies::strategy_from_spec;
@@ -15,7 +15,7 @@ use crate::types::{
     BillingModel, CapabilityDescriptor, CreateSandboxRequest, ExecOutput, ExecRequest,
     FileReadResponse, FileWriteRequest, OutcomeEnvelope, Receipt, ReceiptCost, ReceiptOutcome,
     ReceiptResources, ReceiptTimings, ResourceSpec, RoutingStrategySpec, SandboxHandle,
-    SandboxOperation, SandboxStatus, WorkloadMode,
+    SandboxOperation, SandboxState, SandboxStatus, WorkloadMode,
 };
 
 const ROUTER_GATE_PROVIDER_ID: &str = "router";
@@ -104,9 +104,7 @@ impl SandboxRouterBuilder {
 
     /// Finalizes and builds the [`SandboxRouter`].
     pub fn build(self) -> SandboxRouter {
-        let sink = self
-            .sink
-            .unwrap_or_else(|| Arc::new(NoopReceiptSink));
+        let sink = self.sink.unwrap_or_else(|| Arc::new(NoopReceiptSink));
         let catalog = if let Some(explicit) = self.pricing_catalog {
             Some(explicit)
         } else if self.use_builtin_catalog {
@@ -829,12 +827,12 @@ impl SandboxRouter {
 
         match provider.status(sandbox_id).await {
             Ok(mut envelope) => {
-                let mode = envelope.data.mode;
-                envelope.receipt = self.prepare_success_receipt(
+                envelope.receipt = self.prepare_status_receipt(
                     envelope.receipt,
+                    &envelope.data,
                     Some(sandbox_id),
                     provider.provider_id(),
-                    mode,
+                    DiagnosticStep::Status,
                 );
                 self.sink.emit(&envelope.receipt).await?;
                 Ok(envelope)
@@ -876,12 +874,12 @@ impl SandboxRouter {
 
         match provider.drain(sandbox_id).await {
             Ok(mut envelope) => {
-                let mode = envelope.data.mode;
-                envelope.receipt = self.prepare_success_receipt(
+                envelope.receipt = self.prepare_status_receipt(
                     envelope.receipt,
+                    &envelope.data,
                     Some(sandbox_id),
                     provider.provider_id(),
-                    mode,
+                    DiagnosticStep::Drain,
                 );
                 self.sink.emit(&envelope.receipt).await?;
                 Ok(envelope)
@@ -982,7 +980,10 @@ impl SandboxRouter {
             .remove(sandbox_id);
     }
 
-    fn lookup_active_sandbox(&self, sandbox_id: &str) -> Result<ActiveSandboxEntry, HourglassError> {
+    fn lookup_active_sandbox(
+        &self,
+        sandbox_id: &str,
+    ) -> Result<ActiveSandboxEntry, HourglassError> {
         if let Some(entry) = self
             .sandbox_metadata
             .read()
@@ -1031,7 +1032,10 @@ impl SandboxRouter {
             })
     }
 
-    fn require_provider(&self, provider_id: &str) -> Result<Arc<dyn SandboxProvider>, HourglassError> {
+    fn require_provider(
+        &self,
+        provider_id: &str,
+    ) -> Result<Arc<dyn SandboxProvider>, HourglassError> {
         self.providers_by_id
             .get(provider_id)
             .cloned()
@@ -1097,6 +1101,31 @@ impl SandboxRouter {
         receipt
     }
 
+    fn prepare_status_receipt(
+        &self,
+        receipt: Receipt,
+        status: &SandboxStatus,
+        sandbox_id_fallback: Option<&str>,
+        canonical_provider_id: &str,
+        default_step: DiagnosticStep,
+    ) -> Receipt {
+        let prior_step = receipt.outcome.diagnostic_step;
+        let prior_code = receipt.outcome.failure_code;
+        let mut prepared = self.prepare_success_receipt(
+            receipt,
+            sandbox_id_fallback,
+            canonical_provider_id,
+            status.mode,
+        );
+        if status.state == SandboxState::Failed {
+            if let Some(code) = status.failure_code.or(prior_code) {
+                prepared.outcome =
+                    ReceiptOutcome::failure(code, prior_step.unwrap_or(default_step));
+            }
+        }
+        prepared
+    }
+
     fn prepare_failure_receipt(
         &self,
         err: &HourglassError,
@@ -1145,6 +1174,7 @@ impl SandboxRouter {
             vcpu_seconds: 0.0,
             memory_gb_seconds: 0.0,
             disk_gb_seconds: None,
+            peak_memory_mb: None,
         };
 
         Receipt::new(

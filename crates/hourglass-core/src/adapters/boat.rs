@@ -14,8 +14,8 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 use crate::adapters::common::{
@@ -44,7 +44,18 @@ const DEFAULT_TEARDOWN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 struct BoatSession {
     mode: WorkloadMode,
     resources: ResourceSpec,
+    observed_resources: Option<ResourceSpec>,
     created_at: Instant,
+}
+
+fn known_boat_tier_resources(machine_type: &str) -> Option<ResourceSpec> {
+    match machine_type.trim().to_ascii_lowercase().as_str() {
+        "small" => Some(ResourceSpec::new(2.0, 4_096)),
+        "default" => Some(ResourceSpec::new(4.0, 8_192)),
+        "large" => Some(ResourceSpec::new(8.0, 16_384)),
+        "xlarge" => Some(ResourceSpec::new(16.0, 32_768)),
+        _ => None,
+    }
 }
 
 /// Boat.dev [`SandboxProvider`] implementation (`Linux`, `MicroVm`, `Uptime`).
@@ -168,7 +179,13 @@ impl BoatProvider {
             .credentials
             .resolve(PROVIDER_ID, &RequestAuthContext::default())
             .map_err(|err| {
-                self.attach_failure_receipt(err, sandbox_id.clone(), mode, operation, resources_spec)
+                self.attach_failure_receipt(
+                    err,
+                    sandbox_id.clone(),
+                    mode,
+                    operation,
+                    resources_spec,
+                )
             })?;
 
         match creds {
@@ -470,7 +487,8 @@ impl SandboxProvider for BoatProvider {
         if !response.status().is_success() {
             let code = response.status().as_u16();
             let _ = response.bytes().await;
-            let hg_err = map_upstream_http_status(PROVIDER_ID, code, None, DiagnosticStep::Provision);
+            let hg_err =
+                map_upstream_http_status(PROVIDER_ID, code, None, DiagnosticStep::Provision);
             return Err(self.attach_failure_receipt(
                 hg_err,
                 None,
@@ -505,7 +523,10 @@ impl SandboxProvider for BoatProvider {
         }
 
         // Live Boat returns `"state": "provisioned"` initially and transitions to `"ready"` within ~200ms.
-        if matches!(map_boat_state(created_state.as_deref()), SandboxState::Pending) {
+        if matches!(
+            map_boat_state(created_state.as_deref()),
+            SandboxState::Pending
+        ) {
             let get_url = format!("{api_base}/sandboxes/{created_id}");
             for _ in 0..50 {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -521,6 +542,10 @@ impl SandboxProvider for BoatProvider {
             }
         }
 
+        let selected_tier = known_boat_tier_resources(&payload.machine_type);
+        let metered_resources = selected_tier
+            .clone()
+            .unwrap_or_else(|| req.resources.clone());
         let provision_ms = elapsed_ms(started).max(1);
         self.sessions
             .write()
@@ -529,7 +554,8 @@ impl SandboxProvider for BoatProvider {
                 created_id.clone(),
                 BoatSession {
                     mode: req.mode,
-                    resources: req.resources.clone(),
+                    resources: metered_resources.clone(),
+                    observed_resources: selected_tier,
                     created_at: Instant::now(),
                 },
             );
@@ -550,7 +576,7 @@ impl SandboxProvider for BoatProvider {
             req.mode,
             operation,
             true,
-            &req.resources,
+            &metered_resources,
             provision_ms,
             timings,
             ReceiptOutcome::success(),
@@ -848,8 +874,7 @@ impl SandboxProvider for BoatProvider {
             .send()
             .await
             .map_err(|err| {
-                let hg_err =
-                    map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Status);
+                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Status);
                 self.attach_failure_receipt(
                     hg_err,
                     Some(sandbox_id.to_string()),
@@ -896,6 +921,7 @@ impl SandboxProvider for BoatProvider {
             .as_ref()
             .map(|s| elapsed_ms(s.created_at).max(1))
             .unwrap_or(1);
+        let known_resources = session.as_ref().and_then(|s| s.observed_resources.clone());
         let status_out = SandboxStatus {
             sandbox_id: parsed_id,
             provider_id: PROVIDER_ID.to_string(),
@@ -904,6 +930,8 @@ impl SandboxProvider for BoatProvider {
             exit_code: None,
             active_duration_ms: Some(active_ms),
             failure_code: None,
+            resources: known_resources,
+            peak_memory_mb: None,
         };
         let timings = ReceiptTimings {
             active_duration_ms: Some(active_ms),
@@ -926,19 +954,20 @@ impl SandboxProvider for BoatProvider {
         &self,
         sandbox_id: &str,
     ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError> {
-        let resources_spec = self
-            .session(sandbox_id)
-            .map(|s| s.resources)
-            .unwrap_or_default();
-        require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Drain).map_err(|err| {
-            self.attach_failure_receipt(
-                err,
-                Some(sandbox_id.to_string()),
-                WorkloadMode::Worker,
-                SandboxOperation::Drain,
-                &resources_spec,
-            )
-        })?;
+        let session = self.session(sandbox_id);
+        let known_resources = session.as_ref().and_then(|s| s.observed_resources.clone());
+        let resources_spec = session.map(|s| s.resources).unwrap_or_default();
+        require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Drain).map_err(
+            |err| {
+                self.attach_failure_receipt(
+                    err,
+                    Some(sandbox_id.to_string()),
+                    WorkloadMode::Worker,
+                    SandboxOperation::Drain,
+                    &resources_spec,
+                )
+            },
+        )?;
 
         let (api_key, api_base) = self.resolve_creds(
             Some(sandbox_id.to_string()),
@@ -955,8 +984,7 @@ impl SandboxProvider for BoatProvider {
             .send()
             .await
             .map_err(|err| {
-                let hg_err =
-                    map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Drain);
+                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Drain);
                 self.attach_failure_receipt(
                     hg_err,
                     Some(sandbox_id.to_string()),
@@ -993,6 +1021,8 @@ impl SandboxProvider for BoatProvider {
             exit_code: None,
             active_duration_ms: None,
             failure_code: None,
+            resources: known_resources,
+            peak_memory_mb: None,
         };
         let timings = ReceiptTimings {
             drain_ms: Some(drain_ms),
@@ -1222,8 +1252,8 @@ mod tests {
     use super::*;
     use crate::config::HourglassConfig;
     use crate::conformance::{
-        DEFAULT_CANARY_SECRET, assert_error_no_canary_leak, assert_no_canary_leak,
-        run_command_conformance, run_worker_conformance,
+        assert_error_no_canary_leak, assert_no_canary_leak, run_command_conformance,
+        run_worker_conformance, DEFAULT_CANARY_SECRET,
     };
     use crate::traits::EnvConfigCredentialSource;
     use serde_json::json;
@@ -1239,7 +1269,8 @@ mod tests {
         cfg.providers.boat.enabled = true;
         cfg.providers.boat.api_base_url = Some(format!("{uri}/api/v1"));
         let env_map = BTreeMap::from([("BOAT_API_KEY".to_string(), TEST_BOAT_KEY.to_string())]);
-        let creds = Arc::new(EnvConfigCredentialSource::with_env_map(cfg.clone(), env_map).unwrap());
+        let creds =
+            Arc::new(EnvConfigCredentialSource::with_env_map(cfg.clone(), env_map).unwrap());
         BoatProvider::with_config(creds, cfg.providers.boat, PricingCatalog::builtin().ok())
             .with_teardown_poll_policy(3, Duration::from_millis(5))
     }
@@ -1494,5 +1525,194 @@ mod tests {
             .expect("retry after 404 confirmation must succeed");
         assert!(destroyed.receipt.outcome.ok);
         assert!(provider.session("boat_stuck_01").is_none());
+    }
+
+    #[tokio::test]
+    async fn cold_session_status_and_drain_leave_unobserved_resources_none_while_warm_preserves_allocation(
+    ) {
+        use crate::adapters::daytona::DaytonaProvider;
+        use crate::adapters::e2b::E2bProvider;
+        use crate::adapters::namespace::NamespaceProvider;
+        use crate::adapters::smolmachines::SmolMachinesProvider;
+        use crate::types::ResourceSpec;
+
+        let server = MockServer::start().await;
+
+        // Boat mocks: non-default 4 vCPU / 16 GiB allocation at create time, omitted in status/stop JSON.
+        Mock::given(method("POST"))
+            .and(path("/api/v1/sandboxes"))
+            .and(bearer_token(TEST_BOAT_KEY))
+            .respond_with(
+                ResponseTemplate::new(201)
+                    .set_body_json(json!({ "id": "boat_alloc_4x16", "status": "running" })),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/sandboxes/boat_alloc_4x16"))
+            .and(bearer_token(TEST_BOAT_KEY))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({ "id": "boat_alloc_4x16", "status": "running" })),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/sandboxes/boat_alloc_4x16/stop"))
+            .and(bearer_token(TEST_BOAT_KEY))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(&server)
+            .await;
+
+        let warm_boat = boat_for(&server.uri());
+        let mut req =
+            CreateSandboxRequest::worker("ubuntu:24.04", vec!["sleep".into(), "30".into()]);
+        req.egress = EgressPolicy::Full;
+        req.resources = ResourceSpec::new(4.0, 16_384);
+        warm_boat.spawn_worker(&req).await.expect("warm boat spawn");
+
+        let warm_st = warm_boat
+            .status("boat_alloc_4x16")
+            .await
+            .expect("warm boat status");
+        assert_eq!(warm_st.data.resources, Some(ResourceSpec::new(8.0, 16_384)));
+
+        // Cold Boat provider has no in-memory session and upstream omits hardware -> `None` (never fabricated 1 vCPU / 512 MiB!).
+        let cold_boat = boat_for(&server.uri());
+        let cold_st = cold_boat
+            .status("boat_alloc_4x16")
+            .await
+            .expect("cold boat status");
+        assert_eq!(cold_st.data.resources, None);
+        let cold_dr = cold_boat
+            .drain("boat_alloc_4x16")
+            .await
+            .expect("cold boat drain");
+        assert_eq!(cold_dr.data.resources, None);
+
+        // Cold Daytona, SmolMachines, Namespace, and E2B status when upstream omits allocation -> `None`;
+        // when upstream reports allocation (SmolMachines `resources` / E2B `cpuCount`+`memoryMB`) -> `Some(...)`.
+        Mock::given(method("GET"))
+            .and(path("/api/sandbox/dtn_cold_01"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({ "id": "dtn_cold_01", "state": "started" })),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/machines/smol_cold_unobs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "smol_cold_unobs",
+                "state": "running",
+                "ready": true
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/machines/smol_cold_obs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "smol_cold_obs",
+                "state": "running",
+                "ready": true,
+                "resources": { "cpus": 4.0, "memoryMb": 8192 }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(
+                "/namespace.cloud.compute.v1beta.ComputeService/DescribeInstance",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "metadata": { "instanceId": "nsc_mac_cold_unobs", "status": "READY" }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/sandboxes/e2b_cold_unobs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "sandboxID": "e2b_cold_unobs",
+                "state": "running"
+            })))
+            .mount(&server)
+            .await;
+
+        let mut cfg = HourglassConfig::default();
+        cfg.providers.daytona.enabled = true;
+        cfg.providers.daytona.api_base_url = Some(format!("{}/api", server.uri()));
+        cfg.providers.daytona.toolbox_base_url = Some(format!("{}/toolbox", server.uri()));
+        cfg.providers.smolmachines.enabled = true;
+        cfg.providers.smolmachines.api_base_url = Some(server.uri());
+        cfg.providers.namespace.enabled = true;
+        cfg.providers.namespace.api_base_url = Some(server.uri());
+        cfg.providers.e2b.enabled = true;
+        cfg.providers.e2b.api_base_url = Some(server.uri());
+        let env_map = BTreeMap::from([
+            ("DAYTONA_API_KEY".to_string(), "dtn_k".to_string()),
+            ("SMOL_API_KEY".to_string(), "smol_k".to_string()),
+            ("NAMESPACE_API_TOKEN".to_string(), "nsc_k".to_string()),
+            ("E2B_API_KEY".to_string(), "e2b_k".to_string()),
+        ]);
+        let creds =
+            Arc::new(EnvConfigCredentialSource::with_env_map(cfg.clone(), env_map).unwrap());
+
+        let cold_daytona =
+            DaytonaProvider::with_config(Arc::clone(&creds) as _, cfg.providers.daytona, None);
+        assert_eq!(
+            cold_daytona
+                .status("dtn_cold_01")
+                .await
+                .unwrap()
+                .data
+                .resources,
+            None
+        );
+
+        let cold_smol = SmolMachinesProvider::with_config(
+            Arc::clone(&creds) as _,
+            cfg.providers.smolmachines,
+            None,
+        );
+        assert_eq!(
+            cold_smol
+                .status("smol_cold_unobs")
+                .await
+                .unwrap()
+                .data
+                .resources,
+            None
+        );
+        assert_eq!(
+            cold_smol
+                .status("smol_cold_obs")
+                .await
+                .unwrap()
+                .data
+                .resources,
+            Some(ResourceSpec::new(4.0, 8_192))
+        );
+
+        let cold_ns =
+            NamespaceProvider::with_config(Arc::clone(&creds) as _, cfg.providers.namespace, None);
+        assert_eq!(
+            cold_ns
+                .status("nsc_mac_cold_unobs")
+                .await
+                .unwrap()
+                .data
+                .resources,
+            None
+        );
+
+        let cold_e2b = E2bProvider::with_config(creds as _, cfg.providers.e2b, None);
+        assert_eq!(
+            cold_e2b
+                .status("e2b_cold_unobs")
+                .await
+                .unwrap()
+                .data
+                .resources,
+            None
+        );
     }
 }

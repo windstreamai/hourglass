@@ -216,9 +216,42 @@ pub(crate) fn build_provider_receipt(
     timings: ReceiptTimings,
     outcome: ReceiptOutcome,
 ) -> Receipt {
+    build_provider_receipt_with_peak_memory(
+        provider_id,
+        fallback_billing,
+        catalog,
+        sandbox_id,
+        mode,
+        operation,
+        cold_start,
+        resources_spec,
+        metered_duration_ms,
+        None,
+        timings,
+        outcome,
+    )
+}
+
+/// Variant of [`build_provider_receipt`] attaching an optional observed `peak_memory_mb` high-water mark.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_provider_receipt_with_peak_memory(
+    provider_id: &str,
+    fallback_billing: BillingModel,
+    catalog: Option<&PricingCatalog>,
+    sandbox_id: Option<String>,
+    mode: WorkloadMode,
+    operation: SandboxOperation,
+    cold_start: bool,
+    resources_spec: &ResourceSpec,
+    metered_duration_ms: u64,
+    peak_memory_mb: Option<u64>,
+    timings: ReceiptTimings,
+    outcome: ReceiptOutcome,
+) -> Receipt {
     let safe_id = sandbox_id.filter(|id| is_valid_sandbox_id(id));
     let resources =
-        ReceiptResources::from_spec_and_duration_ms(resources_spec, metered_duration_ms);
+        ReceiptResources::from_spec_and_duration_ms(resources_spec, metered_duration_ms)
+            .with_peak_memory_mb(peak_memory_mb);
     let cost = catalog
         .and_then(|cat| cat.build_receipt_cost(provider_id, &resources, None).ok())
         .unwrap_or_else(|| ReceiptCost {
