@@ -71,6 +71,6 @@ mod tests {
 
     #[test]
     fn server_version_is_non_empty() {
-        assert_eq!(server_version(), "0.2.0");
+        assert_eq!(server_version(), "0.3.0");
     }
 }
