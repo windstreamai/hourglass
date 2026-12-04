@@ -223,6 +223,7 @@ macro_rules! ps_win32_handle_io_preamble {
     () => {
         "\
 $ErrorActionPreference = 'Stop'\n\
+$ProgressPreference = 'SilentlyContinue'\n\
 $M = [System.Runtime.InteropServices.Marshal]\n\
 $an = New-Object System.Reflection.AssemblyName('HgIo')\n\
 $ab = if ($null -ne [System.AppDomain]::CurrentDomain.GetType().GetMethod('DefineDynamicAssembly', [Type[]]@([System.Reflection.AssemblyName], [System.Reflection.Emit.AssemblyBuilderAccess]))) {\n\
@@ -240,7 +241,7 @@ Add-K 'CreateFileW' ([IntPtr]) @([IntPtr], [uint32], [uint32], [IntPtr], [uint32
 Add-K 'GetFileInformationByHandleEx' ([int]) @([IntPtr], [int], [IntPtr], [uint32])\n\
 Add-K 'GetFinalPathNameByHandleW' ([uint32]) @([IntPtr], [IntPtr], [uint32], [uint32])\n\
 Add-K 'SetFileInformationByHandle' ([int]) @([IntPtr], [int], [IntPtr], [uint32])\n\
-$K = if ($null -ne $tb.GetType().GetMethod('CreateType', [Type[]]::Empty)) { $tb.CreateType() } else { $tb.CreateTypeInfo().AsType() }\n\
+$K = $tb.CreateType()\n\
 function Ensure-Dir([string]$s) {\n\
     $u = $M::StringToHGlobalUni($s)\n\
     try { [void]$K::CreateDirectoryW($u, [IntPtr]::Zero) } finally { $M::FreeHGlobal($u) }\n\
@@ -465,6 +466,7 @@ exit 0"
 /// writing secrets to the host filesystem.
 pub(crate) const PS_WRITE_GUEST_ENV_SCRIPT: &str = "\
 $ErrorActionPreference = 'Stop'\n\
+$ProgressPreference = 'SilentlyContinue'\n\
 $b64 = [Environment]::GetEnvironmentVariable('HG_IO_B64')\n\
 $mode = [Environment]::GetEnvironmentVariable('HG_IO_MODE')\n\
 [Environment]::SetEnvironmentVariable('HG_IO_B64', $null)\n\
@@ -491,6 +493,7 @@ exit 0";
 /// create-time `Command`-mode guest environment variables across separate invocations.
 pub(crate) const PS_READ_GUEST_ENV_SCRIPT: &str = "\
 $ErrorActionPreference = 'Stop'\n\
+$ProgressPreference = 'SilentlyContinue'\n\
 $lad = [Environment]::GetFolderPath('LocalApplicationData')\n\
 if ([string]::IsNullOrEmpty($lad)) { $lad = 'C:\\ProgramData' }\n\
 $file = Join-Path (Join-Path $lad 'Hourglass') 'guest_env.json'\n\
@@ -506,6 +509,7 @@ exit 0";
 /// helper environment variables from the process environment block.
 pub(crate) const PS_EXEC_BOOTSTRAP_SCRIPT: &str = "\
 $ErrorActionPreference = 'Stop'\n\
+$ProgressPreference = 'SilentlyContinue'\n\
 [void][System.IO.Directory]::CreateDirectory('C:\\workspace')\n\
 $cwd = [Environment]::GetEnvironmentVariable('HG_EXEC_CWD')\n\
 $exe = [Environment]::GetEnvironmentVariable('HG_EXEC_EXE')\n\
@@ -1207,6 +1211,90 @@ pub(crate) fn build_provider_receipt_with_peak_memory(
         cost,
         outcome,
     )
+}
+
+/// Maps a client-side wall-clock deadline expiration to a scrubbed [`HourglassError`].
+pub(crate) fn map_client_deadline_exceeded(
+    provider_id: &str,
+    step: DiagnosticStep,
+) -> HourglassError {
+    let code = match step {
+        DiagnosticStep::Exec => FailureCode::ExecTimeout,
+        DiagnosticStep::FileIo => FailureCode::FileIoError,
+        DiagnosticStep::Drain => FailureCode::DrainDeadlineExceeded,
+        _ => FailureCode::ProvisionTimeout,
+    };
+    HourglassError::provider(provider_id, code, step)
+}
+
+/// Sends a `reqwest::RequestBuilder` under a strict wall-clock deadline and returns both the
+/// [`reqwest::Response`] and the shared `tokio::time::Instant` deadline for subsequent body reads.
+pub(crate) async fn send_with_client_deadline(
+    provider_id: &str,
+    req: reqwest::RequestBuilder,
+    deadline: std::time::Duration,
+    step: DiagnosticStep,
+) -> Result<(reqwest::Response, tokio::time::Instant), HourglassError> {
+    let effective = deadline.max(std::time::Duration::from_millis(1));
+    let deadline_at = tokio::time::Instant::now() + effective;
+    match tokio::time::timeout_at(deadline_at, req.timeout(effective).send()).await {
+        Ok(Ok(resp)) => Ok((resp, deadline_at)),
+        Ok(Err(err)) => Err(map_reqwest_transport_error(provider_id, &err, step)),
+        Err(_) => Err(map_client_deadline_exceeded(provider_id, step)),
+    }
+}
+
+/// Decodes a JSON response body within a shared wall-clock `deadline_at`, mapping stalled streams
+/// to [`map_client_deadline_exceeded`] and malformed payloads to `FailureCode::Provider5xx`.
+pub(crate) async fn json_with_client_deadline<T: serde::de::DeserializeOwned>(
+    provider_id: &str,
+    resp: reqwest::Response,
+    deadline_at: tokio::time::Instant,
+    step: DiagnosticStep,
+) -> Result<T, HourglassError> {
+    match tokio::time::timeout_at(deadline_at, resp.json::<T>()).await {
+        Ok(Ok(parsed)) => Ok(parsed),
+        Ok(Err(err)) if err.is_timeout() => Err(map_client_deadline_exceeded(provider_id, step)),
+        Ok(Err(_)) => Err(HourglassError::provider(
+            provider_id,
+            FailureCode::Provider5xx,
+            step,
+        )),
+        Err(_) => Err(map_client_deadline_exceeded(provider_id, step)),
+    }
+}
+
+/// Reads a response body within a shared wall-clock `deadline_at`, failing with
+/// [`map_client_deadline_exceeded`] if the body stream stalls past the deadline.
+pub(crate) async fn bytes_with_client_deadline(
+    provider_id: &str,
+    resp: reqwest::Response,
+    deadline_at: tokio::time::Instant,
+    step: DiagnosticStep,
+) -> Result<bytes::Bytes, HourglassError> {
+    match tokio::time::timeout_at(deadline_at, resp.bytes()).await {
+        Ok(Ok(b)) => Ok(b),
+        Ok(Err(err)) if err.is_timeout() => Err(map_client_deadline_exceeded(provider_id, step)),
+        Ok(Err(_)) => Err(HourglassError::provider(
+            provider_id,
+            FailureCode::Provider5xx,
+            step,
+        )),
+        Err(_) => Err(map_client_deadline_exceeded(provider_id, step)),
+    }
+}
+
+/// Best-effort drains a response body up to `deadline_at` (e.g. on non-2xx error responses)
+/// without blocking past the caller's deadline.
+pub(crate) async fn drain_bytes_until(
+    resp: reqwest::Response,
+    deadline_at: tokio::time::Instant,
+) -> bytes::Bytes {
+    tokio::time::timeout_at(deadline_at, resp.bytes())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default()
 }
 
 /// Maps a `reqwest::Error` to a scrubbed [`HourglassError`] without formatting URLs, headers, or payloads.

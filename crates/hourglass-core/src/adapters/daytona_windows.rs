@@ -21,9 +21,10 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::adapters::common::{
-    build_provider_receipt, elapsed_ms, encode_powershell_utf16le_b64, is_valid_sandbox_id,
-    map_reqwest_transport_error, map_upstream_http_status, normalize_windows_workspace_path,
-    populate_windows_exec_env, require_valid_sandbox_id, sanitize_windows_guest_env,
+    build_provider_receipt, bytes_with_client_deadline, drain_bytes_until, elapsed_ms,
+    encode_powershell_utf16le_b64, is_valid_sandbox_id, json_with_client_deadline,
+    map_upstream_http_status, normalize_windows_workspace_path, populate_windows_exec_env,
+    require_valid_sandbox_id, sanitize_windows_guest_env, send_with_client_deadline,
     validate_exec_argv, WindowsStdinSource, PS_DELETE_FILE_SCRIPT, PS_EXEC_BOOTSTRAP_SCRIPT,
     PS_READ_FILE_SCRIPT, PS_WRITE_FILE_SCRIPT, WINDOWS_MAX_INLINE_PAYLOAD_BYTES,
     WINDOWS_WORKSPACE_ROOT,
@@ -86,6 +87,11 @@ const DEFAULT_PROVISION_POLL_ATTEMPTS: usize = 120;
 const DEFAULT_PROVISION_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const DEFAULT_TEARDOWN_POLL_ATTEMPTS: usize = 50;
 const DEFAULT_TEARDOWN_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const DEFAULT_CONTROL_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_PROVISION_DEADLINE: Duration = Duration::from_secs(180);
+const DEFAULT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_EXEC_TIMEOUT: Duration = Duration::from_secs(300);
+const DEFAULT_EXEC_TRANSPORT_OVERHEAD: Duration = Duration::from_secs(10);
 const HOURGLASS_MODE_LABEL_KEY: &str = "hourglass.mode";
 
 #[derive(Debug, Clone)]
@@ -167,6 +173,11 @@ pub struct DaytonaWindowsProvider {
     provision_poll_interval: Duration,
     teardown_poll_attempts: usize,
     teardown_poll_interval: Duration,
+    control_http_timeout: Duration,
+    provision_deadline: Duration,
+    cleanup_timeout: Duration,
+    default_exec_timeout: Duration,
+    exec_transport_overhead: Duration,
     sessions: RwLock<HashMap<String, DaytonaWindowsSession>>,
 }
 
@@ -216,18 +227,54 @@ impl DaytonaWindowsProvider {
         config: DaytonaWindowsProviderConfig,
         pricing_catalog: Option<PricingCatalog>,
     ) -> Self {
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             capabilities: Self::default_capabilities(),
             credentials,
-            http: reqwest::Client::new(),
+            http,
             config,
             pricing_catalog,
             provision_poll_attempts: DEFAULT_PROVISION_POLL_ATTEMPTS,
             provision_poll_interval: DEFAULT_PROVISION_POLL_INTERVAL,
             teardown_poll_attempts: DEFAULT_TEARDOWN_POLL_ATTEMPTS,
             teardown_poll_interval: DEFAULT_TEARDOWN_POLL_INTERVAL,
+            control_http_timeout: DEFAULT_CONTROL_HTTP_TIMEOUT,
+            provision_deadline: DEFAULT_PROVISION_DEADLINE,
+            cleanup_timeout: DEFAULT_CLEANUP_TIMEOUT,
+            default_exec_timeout: DEFAULT_EXEC_TIMEOUT,
+            exec_transport_overhead: DEFAULT_EXEC_TRANSPORT_OVERHEAD,
             sessions: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Overrides the client-side wall-clock HTTP deadlines for control-plane calls,
+    /// provisioning convergence, best-effort cleanup, default command execution, and transport overhead.
+    pub fn with_http_timeouts(
+        mut self,
+        control_http_timeout: Duration,
+        provision_deadline: Duration,
+        cleanup_timeout: Duration,
+        default_exec_timeout: Duration,
+        exec_transport_overhead: Duration,
+    ) -> Self {
+        self.control_http_timeout = control_http_timeout.max(Duration::from_millis(1));
+        self.provision_deadline = provision_deadline.max(Duration::from_millis(1));
+        self.cleanup_timeout = cleanup_timeout.max(Duration::from_millis(1));
+        self.default_exec_timeout = default_exec_timeout.max(Duration::from_millis(1));
+        self.exec_transport_overhead = exec_transport_overhead;
+        self
+    }
+
+    fn exec_transport_deadline(&self, requested_timeout_ms: Option<u64>) -> Duration {
+        let base = match requested_timeout_ms {
+            Some(ms) => Duration::from_millis(ms.max(1)),
+            None => self.default_exec_timeout,
+        };
+        base.saturating_add(self.exec_transport_overhead)
+            .max(Duration::from_millis(1))
     }
 
     /// Overrides the [`PricingCatalog`] used to compute `catalog_estimated_cost_usd`.
@@ -711,26 +758,26 @@ impl DaytonaWindowsProvider {
 
         let fallback_resources = default_daytona_windows_resources();
         let url = format!("{api_base}/sandbox/{sandbox_id}");
-        let response = self
-            .http
-            .get(&url)
-            .bearer_auth(api_key)
-            .send()
-            .await
-            .map_err(|err| {
-                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, step);
-                self.attach_failure_receipt(
-                    hg_err,
-                    Some(sandbox_id.to_string()),
-                    fallback_mode,
-                    operation,
-                    &fallback_resources,
-                )
-            })?;
+        let (response, deadline_at) = send_with_client_deadline(
+            PROVIDER_ID,
+            self.http.get(&url).bearer_auth(api_key),
+            self.control_http_timeout,
+            step,
+        )
+        .await
+        .map_err(|hg_err| {
+            self.attach_failure_receipt(
+                hg_err,
+                Some(sandbox_id.to_string()),
+                fallback_mode,
+                operation,
+                &fallback_resources,
+            )
+        })?;
 
         if !response.status().is_success() {
             let code = response.status().as_u16();
-            let _ = response.bytes().await;
+            let _ = drain_bytes_until(response, deadline_at).await;
             let hg_err = map_upstream_http_status(PROVIDER_ID, code, Some(sandbox_id), step);
             return Err(self.attach_failure_receipt(
                 hg_err,
@@ -741,16 +788,18 @@ impl DaytonaWindowsProvider {
             ));
         }
 
-        let parsed: DaytonaGetResponse = response.json().await.map_err(|_| {
-            let err = HourglassError::provider(PROVIDER_ID, FailureCode::Provider5xx, step);
-            self.attach_failure_receipt(
-                err,
-                Some(sandbox_id.to_string()),
-                fallback_mode,
-                operation,
-                &fallback_resources,
-            )
-        })?;
+        let parsed: DaytonaGetResponse =
+            json_with_client_deadline(PROVIDER_ID, response, deadline_at, step)
+                .await
+                .map_err(|err| {
+                    self.attach_failure_receipt(
+                        err,
+                        Some(sandbox_id.to_string()),
+                        fallback_mode,
+                        operation,
+                        &fallback_resources,
+                    )
+                })?;
 
         let toolbox_base_url = parsed
             .toolbox_proxy_url
@@ -830,28 +879,31 @@ impl DaytonaWindowsProvider {
             timeout: Some(timeout_secs.max(1)),
         };
         let url = format!("{effective_toolbox}/{sandbox_id}/process/execute");
+        let io_deadline = Duration::from_secs(timeout_secs.max(1))
+            .min(self.control_http_timeout)
+            .saturating_add(self.exec_transport_overhead)
+            .max(Duration::from_millis(1));
         let started = Instant::now();
-        let response = self
-            .http
-            .post(&url)
-            .bearer_auth(api_key)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|err| {
-                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, step);
-                self.attach_failure_receipt(
-                    hg_err,
-                    Some(sandbox_id.to_string()),
-                    WorkloadMode::Command,
-                    operation,
-                    metered_spec,
-                )
-            })?;
+        let (response, deadline_at) = send_with_client_deadline(
+            PROVIDER_ID,
+            self.http.post(&url).bearer_auth(api_key).json(&payload),
+            io_deadline,
+            step,
+        )
+        .await
+        .map_err(|hg_err| {
+            self.attach_failure_receipt(
+                hg_err,
+                Some(sandbox_id.to_string()),
+                WorkloadMode::Command,
+                operation,
+                metered_spec,
+            )
+        })?;
 
         if !response.status().is_success() {
             let code = response.status().as_u16();
-            let _ = response.bytes().await;
+            let _ = drain_bytes_until(response, deadline_at).await;
             let hg_err = map_upstream_http_status(PROVIDER_ID, code, Some(sandbox_id), step);
             return Err(self.attach_failure_receipt(
                 hg_err,
@@ -862,16 +914,18 @@ impl DaytonaWindowsProvider {
             ));
         }
 
-        let parsed: DaytonaProcessExecResponse = response.json().await.map_err(|_| {
-            let err = HourglassError::provider(PROVIDER_ID, FailureCode::Provider5xx, step);
-            self.attach_failure_receipt(
-                err,
-                Some(sandbox_id.to_string()),
-                WorkloadMode::Command,
-                operation,
-                metered_spec,
-            )
-        })?;
+        let parsed: DaytonaProcessExecResponse =
+            json_with_client_deadline(PROVIDER_ID, response, deadline_at, step)
+                .await
+                .map_err(|err| {
+                    self.attach_failure_receipt(
+                        err,
+                        Some(sandbox_id.to_string()),
+                        WorkloadMode::Command,
+                        operation,
+                        metered_spec,
+                    )
+                })?;
         Ok((parsed, elapsed_ms(started).max(1)))
     }
 
@@ -955,54 +1009,83 @@ impl DaytonaWindowsProvider {
             timeout: Some(5),
         };
         let url = format!("{effective_toolbox}/{sandbox_id}/process/execute");
-        if let Ok(resp) = self
-            .http
-            .post(&url)
-            .bearer_auth(api_key)
-            .timeout(Duration::from_secs(5))
-            .json(&payload)
-            .send()
+        let cleanup_cap = self.cleanup_timeout;
+        let _ = tokio::time::timeout(cleanup_cap, async {
+            if let Ok((resp, dl)) = send_with_client_deadline(
+                PROVIDER_ID,
+                self.http.post(&url).bearer_auth(api_key).json(&payload),
+                cleanup_cap,
+                DiagnosticStep::Exec,
+            )
             .await
-        {
-            let _ = resp.bytes().await;
-        }
+            {
+                let _ = drain_bytes_until(resp, dl).await;
+            }
+        })
+        .await;
     }
 
     async fn best_effort_cleanup_sandbox(&self, api_base: &str, api_key: &str, sandbox_id: &str) {
         let url = format!("{api_base}/sandbox/{sandbox_id}");
-        let Ok(resp) = self.http.delete(&url).bearer_auth(api_key).send().await else {
-            return;
-        };
-        let status = resp.status();
-        let _ = resp.bytes().await;
-        if status == reqwest::StatusCode::NOT_FOUND || !status.is_success() {
-            return;
-        }
+        let cleanup_cap = self.cleanup_timeout;
+        let _ = tokio::time::timeout(cleanup_cap, async {
+            let Ok((resp, dl)) = send_with_client_deadline(
+                PROVIDER_ID,
+                self.http.delete(&url).bearer_auth(api_key),
+                cleanup_cap,
+                DiagnosticStep::Teardown,
+            )
+            .await
+            else {
+                return;
+            };
+            let status = resp.status();
+            let _ = drain_bytes_until(resp, dl).await;
+            if status == reqwest::StatusCode::NOT_FOUND || !status.is_success() {
+                return;
+            }
 
-        for attempt in 0..self.teardown_poll_attempts {
-            let Ok(check) = self.http.get(&url).bearer_auth(api_key).send().await else {
-                break;
-            };
-            if check.status() == reqwest::StatusCode::NOT_FOUND || !check.status().is_success() {
-                let _ = check.bytes().await;
-                break;
+            for attempt in 0..self.teardown_poll_attempts {
+                let Ok((check, poll_dl)) = send_with_client_deadline(
+                    PROVIDER_ID,
+                    self.http.get(&url).bearer_auth(api_key),
+                    cleanup_cap,
+                    DiagnosticStep::Teardown,
+                )
+                .await
+                else {
+                    break;
+                };
+                if check.status() == reqwest::StatusCode::NOT_FOUND || !check.status().is_success()
+                {
+                    let _ = drain_bytes_until(check, poll_dl).await;
+                    break;
+                }
+                let Ok(info) = json_with_client_deadline::<DaytonaGetResponse>(
+                    PROVIDER_ID,
+                    check,
+                    poll_dl,
+                    DiagnosticStep::Teardown,
+                )
+                .await
+                else {
+                    break;
+                };
+                if matches!(
+                    info.state
+                        .as_deref()
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .as_deref(),
+                    Some("destroyed" | "deleted")
+                ) {
+                    break;
+                }
+                if attempt + 1 < self.teardown_poll_attempts {
+                    tokio::time::sleep(self.teardown_poll_interval).await;
+                }
             }
-            let Ok(info) = check.json::<DaytonaGetResponse>().await else {
-                break;
-            };
-            if matches!(
-                info.state
-                    .as_deref()
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .as_deref(),
-                Some("destroyed" | "deleted")
-            ) {
-                break;
-            }
-            if attempt + 1 < self.teardown_poll_attempts {
-                tokio::time::sleep(self.teardown_poll_interval).await;
-            }
-        }
+        })
+        .await;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1496,28 +1579,21 @@ impl SandboxProvider for DaytonaWindowsProvider {
 
         let url = format!("{api_base}/sandbox");
         let started = Instant::now();
-        let response = self
-            .http
-            .post(&url)
-            .bearer_auth(&api_key)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|err| {
-                let hg_err =
-                    map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Provision);
-                self.attach_failure_receipt(
-                    hg_err,
-                    None,
-                    req.mode,
-                    operation,
-                    &pre_provision_metered,
-                )
-            })?;
+        let provision_deadline_at = tokio::time::Instant::now() + self.provision_deadline;
+        let (response, create_dl) = send_with_client_deadline(
+            PROVIDER_ID,
+            self.http.post(&url).bearer_auth(&api_key).json(&payload),
+            self.control_http_timeout.min(self.provision_deadline),
+            DiagnosticStep::Provision,
+        )
+        .await
+        .map_err(|hg_err| {
+            self.attach_failure_receipt(hg_err, None, req.mode, operation, &pre_provision_metered)
+        })?;
 
         if !response.status().is_success() {
             let code = response.status().as_u16();
-            let _ = response.bytes().await;
+            let _ = drain_bytes_until(response, create_dl).await;
             let hg_err =
                 map_upstream_http_status(PROVIDER_ID, code, None, DiagnosticStep::Provision);
             return Err(self.attach_failure_receipt(
@@ -1529,14 +1605,18 @@ impl SandboxProvider for DaytonaWindowsProvider {
             ));
         }
 
-        let created: DaytonaCreateResponse = response.json().await.map_err(|_| {
-            let err = HourglassError::provider(
-                PROVIDER_ID,
-                FailureCode::Provider5xx,
-                DiagnosticStep::Provision,
-            );
-            self.attach_failure_receipt(err, None, req.mode, operation, &pre_provision_metered)
-        })?;
+        let created: DaytonaCreateResponse =
+            json_with_client_deadline(PROVIDER_ID, response, create_dl, DiagnosticStep::Provision)
+                .await
+                .map_err(|err| {
+                    self.attach_failure_receipt(
+                        err,
+                        None,
+                        req.mode,
+                        operation,
+                        &pre_provision_metered,
+                    )
+                })?;
         if !is_valid_sandbox_id(&created.id) {
             let err = HourglassError::provider(
                 PROVIDER_ID,
@@ -1626,18 +1706,34 @@ impl SandboxProvider for DaytonaWindowsProvider {
             let mut became_running = false;
             for attempt in 0..self.provision_poll_attempts {
                 if attempt > 0 {
-                    tokio::time::sleep(self.provision_poll_interval).await;
+                    let now_tok = tokio::time::Instant::now();
+                    if now_tok >= provision_deadline_at {
+                        break;
+                    }
+                    let sleep_for = self
+                        .provision_poll_interval
+                        .min(provision_deadline_at.saturating_duration_since(now_tok));
+                    tokio::time::sleep(sleep_for).await;
                 }
-                let check = match self.http.get(&get_url).bearer_auth(&api_key).send().await {
-                    Ok(resp) => resp,
-                    Err(err) => {
+                let now_tok = tokio::time::Instant::now();
+                if now_tok >= provision_deadline_at {
+                    break;
+                }
+                let poll_budget = self
+                    .control_http_timeout
+                    .min(provision_deadline_at.saturating_duration_since(now_tok));
+                let (check, poll_dl) = match send_with_client_deadline(
+                    PROVIDER_ID,
+                    self.http.get(&get_url).bearer_auth(&api_key),
+                    poll_budget,
+                    DiagnosticStep::Provision,
+                )
+                .await
+                {
+                    Ok(pair) => pair,
+                    Err(hg_err) => {
                         self.best_effort_cleanup_sandbox(&api_base, &api_key, &created.id)
                             .await;
-                        let hg_err = map_reqwest_transport_error(
-                            PROVIDER_ID,
-                            &err,
-                            DiagnosticStep::Provision,
-                        );
                         return Err(self.attach_failure_receipt(
                             hg_err,
                             Some(created.id),
@@ -1650,7 +1746,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
 
                 if !check.status().is_success() {
                     let code = check.status().as_u16();
-                    let _ = check.bytes().await;
+                    let _ = drain_bytes_until(check, poll_dl).await;
                     self.best_effort_cleanup_sandbox(&api_base, &api_key, &created.id)
                         .await;
                     let hg_err = map_upstream_http_status(
@@ -1668,16 +1764,18 @@ impl SandboxProvider for DaytonaWindowsProvider {
                     ));
                 }
 
-                let info: DaytonaGetResponse = match check.json().await {
+                let info: DaytonaGetResponse = match json_with_client_deadline(
+                    PROVIDER_ID,
+                    check,
+                    poll_dl,
+                    DiagnosticStep::Provision,
+                )
+                .await
+                {
                     Ok(parsed) => parsed,
-                    Err(_) => {
+                    Err(err) => {
                         self.best_effort_cleanup_sandbox(&api_base, &api_key, &created.id)
                             .await;
-                        let err = HourglassError::provider(
-                            PROVIDER_ID,
-                            FailureCode::Provider5xx,
-                            DiagnosticStep::Provision,
-                        );
                         return Err(self.attach_failure_receipt(
                             err,
                             Some(created.id),
@@ -1949,16 +2047,17 @@ impl SandboxProvider for DaytonaWindowsProvider {
         };
 
         let url = format!("{effective_toolbox}/{sandbox_id}/process/execute");
-        let response = match self
-            .http
-            .post(&url)
-            .bearer_auth(&api_key)
-            .json(&payload)
-            .send()
-            .await
+        let exec_deadline = self.exec_transport_deadline(req.timeout_ms);
+        let (response, exec_dl) = match send_with_client_deadline(
+            PROVIDER_ID,
+            self.http.post(&url).bearer_auth(&api_key).json(&payload),
+            exec_deadline,
+            DiagnosticStep::Exec,
+        )
+        .await
         {
-            Ok(resp) => resp,
-            Err(err) => {
+            Ok(pair) => pair,
+            Err(hg_err) => {
                 if let Some(ref temp_path) = staged_stdin_path {
                     self.best_effort_delete_guest_file(
                         effective_toolbox,
@@ -1968,7 +2067,6 @@ impl SandboxProvider for DaytonaWindowsProvider {
                     )
                     .await;
                 }
-                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Exec);
                 return Err(self.attach_failure_receipt(
                     hg_err,
                     Some(sandbox_id.to_string()),
@@ -1981,7 +2079,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
 
         if !response.status().is_success() {
             let code = response.status().as_u16();
-            let _ = response.bytes().await;
+            let _ = drain_bytes_until(response, exec_dl).await;
             if let Some(ref temp_path) = staged_stdin_path {
                 self.best_effort_delete_guest_file(
                     effective_toolbox,
@@ -2002,32 +2100,30 @@ impl SandboxProvider for DaytonaWindowsProvider {
             ));
         }
 
-        let parsed: DaytonaProcessExecResponse = match response.json().await {
-            Ok(p) => p,
-            Err(_) => {
-                if let Some(ref temp_path) = staged_stdin_path {
-                    self.best_effort_delete_guest_file(
-                        effective_toolbox,
-                        sandbox_id,
-                        &api_key,
-                        temp_path,
-                    )
-                    .await;
+        let parsed: DaytonaProcessExecResponse =
+            match json_with_client_deadline(PROVIDER_ID, response, exec_dl, DiagnosticStep::Exec)
+                .await
+            {
+                Ok(p) => p,
+                Err(err) => {
+                    if let Some(ref temp_path) = staged_stdin_path {
+                        self.best_effort_delete_guest_file(
+                            effective_toolbox,
+                            sandbox_id,
+                            &api_key,
+                            temp_path,
+                        )
+                        .await;
+                    }
+                    return Err(self.attach_failure_receipt(
+                        err,
+                        Some(sandbox_id.to_string()),
+                        WorkloadMode::Command,
+                        SandboxOperation::Exec,
+                        &metered_spec,
+                    ));
                 }
-                let err = HourglassError::provider(
-                    PROVIDER_ID,
-                    FailureCode::Provider5xx,
-                    DiagnosticStep::Exec,
-                );
-                return Err(self.attach_failure_receipt(
-                    err,
-                    Some(sandbox_id.to_string()),
-                    WorkloadMode::Command,
-                    SandboxOperation::Exec,
-                    &metered_spec,
-                ));
-            }
-        };
+            };
         let exec_ms = elapsed_ms(started).max(1);
         let (compute_ms, disk_ms) =
             self.record_active_operation_ms(sandbox_id, started, exec_ms, had_session);
@@ -2341,26 +2437,26 @@ impl SandboxProvider for DaytonaWindowsProvider {
             &prelim_metered,
         )?;
         let url = format!("{api_base}/sandbox/{sandbox_id}");
-        let response = self
-            .http
-            .get(&url)
-            .bearer_auth(&api_key)
-            .send()
-            .await
-            .map_err(|err| {
-                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Status);
-                self.attach_failure_receipt(
-                    hg_err,
-                    Some(sandbox_id.to_string()),
-                    prelim_mode,
-                    SandboxOperation::Status,
-                    &prelim_metered,
-                )
-            })?;
+        let (response, status_dl) = send_with_client_deadline(
+            PROVIDER_ID,
+            self.http.get(&url).bearer_auth(&api_key),
+            self.control_http_timeout,
+            DiagnosticStep::Status,
+        )
+        .await
+        .map_err(|hg_err| {
+            self.attach_failure_receipt(
+                hg_err,
+                Some(sandbox_id.to_string()),
+                prelim_mode,
+                SandboxOperation::Status,
+                &prelim_metered,
+            )
+        })?;
 
         if !response.status().is_success() {
             let code = response.status().as_u16();
-            let _ = response.bytes().await;
+            let _ = drain_bytes_until(response, status_dl).await;
             let hg_err = map_upstream_http_status(
                 PROVIDER_ID,
                 code,
@@ -2376,20 +2472,18 @@ impl SandboxProvider for DaytonaWindowsProvider {
             ));
         }
 
-        let parsed: DaytonaGetResponse = response.json().await.map_err(|_| {
-            let err = HourglassError::provider(
-                PROVIDER_ID,
-                FailureCode::Provider5xx,
-                DiagnosticStep::Status,
-            );
-            self.attach_failure_receipt(
-                err,
-                Some(sandbox_id.to_string()),
-                prelim_mode,
-                SandboxOperation::Status,
-                &prelim_metered,
-            )
-        })?;
+        let parsed: DaytonaGetResponse =
+            json_with_client_deadline(PROVIDER_ID, response, status_dl, DiagnosticStep::Status)
+                .await
+                .map_err(|err| {
+                    self.attach_failure_receipt(
+                        err,
+                        Some(sandbox_id.to_string()),
+                        prelim_mode,
+                        SandboxOperation::Status,
+                        &prelim_metered,
+                    )
+                })?;
         let observed_mode = extract_daytona_workload_mode(parsed.labels.as_ref());
         let parsed_partial = parse_partial_daytona_resources(
             parsed.cpu,
@@ -2615,26 +2709,26 @@ impl SandboxProvider for DaytonaWindowsProvider {
         let observed = session.as_ref().and_then(|s| s.observed_resources.clone());
         let url = format!("{api_base}/sandbox/{sandbox_id}/stop");
         let started = Instant::now();
-        let response = self
-            .http
-            .post(&url)
-            .bearer_auth(&api_key)
-            .send()
-            .await
-            .map_err(|err| {
-                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Drain);
-                self.attach_failure_receipt(
-                    hg_err,
-                    Some(sandbox_id.to_string()),
-                    WorkloadMode::Worker,
-                    SandboxOperation::Drain,
-                    &metered_spec,
-                )
-            })?;
+        let (response, stop_dl) = send_with_client_deadline(
+            PROVIDER_ID,
+            self.http.post(&url).bearer_auth(&api_key),
+            self.control_http_timeout,
+            DiagnosticStep::Drain,
+        )
+        .await
+        .map_err(|hg_err| {
+            self.attach_failure_receipt(
+                hg_err,
+                Some(sandbox_id.to_string()),
+                WorkloadMode::Worker,
+                SandboxOperation::Drain,
+                &metered_spec,
+            )
+        })?;
 
         if !response.status().is_success() {
             let code = response.status().as_u16();
-            let _ = response.bytes().await;
+            let _ = drain_bytes_until(response, stop_dl).await;
             let hg_err = map_upstream_http_status(
                 PROVIDER_ID,
                 code,
@@ -2649,7 +2743,18 @@ impl SandboxProvider for DaytonaWindowsProvider {
                 &metered_spec,
             ));
         }
-        let stop_bytes = response.bytes().await.unwrap_or_default();
+        let stop_bytes =
+            bytes_with_client_deadline(PROVIDER_ID, response, stop_dl, DiagnosticStep::Drain)
+                .await
+                .map_err(|hg_err| {
+                    self.attach_failure_receipt(
+                        hg_err,
+                        Some(sandbox_id.to_string()),
+                        WorkloadMode::Worker,
+                        SandboxOperation::Drain,
+                        &metered_spec,
+                    )
+                })?;
         let mut known_tier = session.as_ref().and_then(|s| s.known_tier.clone());
         let mut partial_acc = session
             .as_ref()
@@ -2707,19 +2812,38 @@ impl SandboxProvider for DaytonaWindowsProvider {
             let get_url = format!("{api_base}/sandbox/{sandbox_id}");
             let poll_cap = self.teardown_poll_attempts.clamp(1, 5);
             for attempt in 0..poll_cap {
-                let Ok(check) = self.http.get(&get_url).bearer_auth(&api_key).send().await else {
+                let now_tok = tokio::time::Instant::now();
+                if now_tok >= stop_dl {
+                    break;
+                }
+                let rem = stop_dl.saturating_duration_since(now_tok);
+                let Ok((check, poll_dl)) = send_with_client_deadline(
+                    PROVIDER_ID,
+                    self.http.get(&get_url).bearer_auth(&api_key),
+                    rem,
+                    DiagnosticStep::Drain,
+                )
+                .await
+                else {
                     break;
                 };
                 if check.status() == reqwest::StatusCode::NOT_FOUND {
-                    let _ = check.bytes().await;
+                    let _ = drain_bytes_until(check, poll_dl).await;
                     confirmed_inactive = Some(SandboxState::Stopped);
                     break;
                 }
                 if !check.status().is_success() {
-                    let _ = check.bytes().await;
+                    let _ = drain_bytes_until(check, poll_dl).await;
                     break;
                 }
-                let Ok(info) = check.json::<DaytonaGetResponse>().await else {
+                let Ok(info) = json_with_client_deadline::<DaytonaGetResponse>(
+                    PROVIDER_ID,
+                    check,
+                    poll_dl,
+                    DiagnosticStep::Drain,
+                )
+                .await
+                else {
                     break;
                 };
                 partial_acc.merge_from(parse_partial_daytona_resources(
@@ -2764,7 +2888,15 @@ impl SandboxProvider for DaytonaWindowsProvider {
                     }
                 }
                 if attempt + 1 < poll_cap {
-                    tokio::time::sleep(self.teardown_poll_interval).await;
+                    let now_sleep = tokio::time::Instant::now();
+                    if now_sleep >= stop_dl {
+                        break;
+                    }
+                    tokio::time::sleep(
+                        self.teardown_poll_interval
+                            .min(stop_dl.saturating_duration_since(now_sleep)),
+                    )
+                    .await;
                 }
             }
         }
@@ -2869,16 +3001,24 @@ impl SandboxProvider for DaytonaWindowsProvider {
         // before sending DELETE so immediate 404 teardown polls still preserve Worker/OutOfBand
         // mode, allocated snapshot/VM resources, and stopped compute vs retained-disk billing.
         if session.as_ref().is_none_or(|s| s.mode.is_none()) {
-            if let Ok(pre_resp) = self
-                .http
-                .get(&url)
-                .bearer_auth(&api_key)
-                .timeout(Duration::from_secs(5))
-                .send()
-                .await
+            let probe_cap = self.cleanup_timeout.min(Duration::from_secs(5));
+            if let Ok((pre_resp, pre_dl)) = send_with_client_deadline(
+                PROVIDER_ID,
+                self.http.get(&url).bearer_auth(&api_key),
+                probe_cap,
+                DiagnosticStep::Teardown,
+            )
+            .await
             {
                 if pre_resp.status().is_success() {
-                    if let Ok(info) = pre_resp.json::<DaytonaGetResponse>().await {
+                    if let Ok(info) = json_with_client_deadline::<DaytonaGetResponse>(
+                        PROVIDER_ID,
+                        pre_resp,
+                        pre_dl,
+                        DiagnosticStep::Teardown,
+                    )
+                    .await
+                    {
                         cold_pre_delete_observed_at = Some(Instant::now());
                         if resolved_mode.is_none() {
                             if let Some(m) = extract_daytona_workload_mode(info.labels.as_ref()) {
@@ -2918,32 +3058,32 @@ impl SandboxProvider for DaytonaWindowsProvider {
                         }
                     }
                 } else {
-                    let _ = pre_resp.bytes().await;
+                    let _ = drain_bytes_until(pre_resp, pre_dl).await;
                 }
             }
         }
 
         let started = Instant::now();
-        let response = self
-            .http
-            .delete(&url)
-            .bearer_auth(&api_key)
-            .send()
-            .await
-            .map_err(|err| {
-                let hg_err =
-                    map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Teardown);
-                self.attach_failure_receipt(
-                    hg_err,
-                    Some(sandbox_id.to_string()),
-                    mode,
-                    SandboxOperation::Destroy,
-                    &resources_spec,
-                )
-            })?;
+        let teardown_deadline_at = tokio::time::Instant::now() + self.provision_deadline;
+        let (response, del_dl) = send_with_client_deadline(
+            PROVIDER_ID,
+            self.http.delete(&url).bearer_auth(&api_key),
+            self.control_http_timeout.min(self.provision_deadline),
+            DiagnosticStep::Teardown,
+        )
+        .await
+        .map_err(|hg_err| {
+            self.attach_failure_receipt(
+                hg_err,
+                Some(sandbox_id.to_string()),
+                mode,
+                SandboxOperation::Destroy,
+                &resources_spec,
+            )
+        })?;
 
         if response.status() == reqwest::StatusCode::NOT_FOUND && session.is_some() {
-            let _ = response.bytes().await;
+            let _ = drain_bytes_until(response, del_dl).await;
             let teardown_ms = elapsed_ms(started).max(1);
             let (compute_ms, disk_ms) =
                 self.finish_session_teardown_ms(sandbox_id, teardown_ms, true);
@@ -2967,7 +3107,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
 
         if !response.status().is_success() {
             let code = response.status().as_u16();
-            let _ = response.bytes().await;
+            let _ = drain_bytes_until(response, del_dl).await;
             let hg_err = map_upstream_http_status(
                 PROVIDER_ID,
                 code,
@@ -2982,36 +3122,42 @@ impl SandboxProvider for DaytonaWindowsProvider {
                 &resources_spec,
             ));
         }
-        let _ = response.bytes().await;
+        let _ = drain_bytes_until(response, del_dl).await;
 
         let mut confirmed = false;
         for attempt in 0..self.teardown_poll_attempts {
-            let check = self
-                .http
-                .get(&url)
-                .bearer_auth(&api_key)
-                .send()
-                .await
-                .map_err(|err| {
-                    let hg_err =
-                        map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Teardown);
-                    self.attach_failure_receipt(
-                        hg_err,
-                        Some(sandbox_id.to_string()),
-                        mode,
-                        SandboxOperation::Destroy,
-                        &resources_spec,
-                    )
-                })?;
+            let now_tok = tokio::time::Instant::now();
+            if now_tok >= teardown_deadline_at {
+                break;
+            }
+            let poll_budget = self
+                .control_http_timeout
+                .min(teardown_deadline_at.saturating_duration_since(now_tok));
+            let (check, poll_dl) = send_with_client_deadline(
+                PROVIDER_ID,
+                self.http.get(&url).bearer_auth(&api_key),
+                poll_budget,
+                DiagnosticStep::Teardown,
+            )
+            .await
+            .map_err(|hg_err| {
+                self.attach_failure_receipt(
+                    hg_err,
+                    Some(sandbox_id.to_string()),
+                    mode,
+                    SandboxOperation::Destroy,
+                    &resources_spec,
+                )
+            })?;
 
             if check.status() == reqwest::StatusCode::NOT_FOUND {
-                let _ = check.bytes().await;
+                let _ = drain_bytes_until(check, poll_dl).await;
                 confirmed = true;
                 break;
             }
             if !check.status().is_success() {
                 let code = check.status().as_u16();
-                let _ = check.bytes().await;
+                let _ = drain_bytes_until(check, poll_dl).await;
                 let hg_err = map_upstream_http_status(
                     PROVIDER_ID,
                     code,
@@ -3027,20 +3173,18 @@ impl SandboxProvider for DaytonaWindowsProvider {
                 ));
             }
 
-            let info: DaytonaGetResponse = check.json().await.map_err(|_| {
-                let err = HourglassError::provider(
-                    PROVIDER_ID,
-                    FailureCode::Provider5xx,
-                    DiagnosticStep::Teardown,
-                );
-                self.attach_failure_receipt(
-                    err,
-                    Some(sandbox_id.to_string()),
-                    mode,
-                    SandboxOperation::Destroy,
-                    &resources_spec,
-                )
-            })?;
+            let info: DaytonaGetResponse =
+                json_with_client_deadline(PROVIDER_ID, check, poll_dl, DiagnosticStep::Teardown)
+                    .await
+                    .map_err(|err| {
+                        self.attach_failure_receipt(
+                            err,
+                            Some(sandbox_id.to_string()),
+                            mode,
+                            SandboxOperation::Destroy,
+                            &resources_spec,
+                        )
+                    })?;
 
             if resolved_mode.is_none() {
                 if let Some(m) = extract_daytona_workload_mode(info.labels.as_ref()) {
@@ -3080,7 +3224,15 @@ impl SandboxProvider for DaytonaWindowsProvider {
             }
 
             if attempt + 1 < self.teardown_poll_attempts {
-                tokio::time::sleep(self.teardown_poll_interval).await;
+                let now_sleep = tokio::time::Instant::now();
+                if now_sleep >= teardown_deadline_at {
+                    break;
+                }
+                tokio::time::sleep(
+                    self.teardown_poll_interval
+                        .min(teardown_deadline_at.saturating_duration_since(now_sleep)),
+                )
+                .await;
             }
         }
 
@@ -6547,5 +6699,190 @@ mod tests {
                 Some(DiagnosticStep::FileIo)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn daytona_windows_enforces_client_deadlines_on_stalled_provision_polls_bodies_and_cleanup(
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stall server");
+        let addr = listener.local_addr().unwrap();
+        let base_uri = format!("http://{addr}");
+        let cleanup_delete_seen = Arc::new(AtomicUsize::new(0));
+        let cleanup_seen_bg = Arc::clone(&cleanup_delete_seen);
+
+        let srv_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let cleanup_counter = Arc::clone(&cleanup_seen_bg);
+                let uri_for_body = format!("http://{addr}");
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let mut read_total = 0usize;
+                    while read_total < buf.len() {
+                        match stream.read(&mut buf[read_total..]).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                read_total += n;
+                                if let Some(hdr_end) =
+                                    buf[..read_total].windows(4).position(|w| w == b"\r\n\r\n")
+                                {
+                                    let hdr_str =
+                                        String::from_utf8_lossy(&buf[..hdr_end]).into_owned();
+                                    let content_len = hdr_str
+                                        .lines()
+                                        .find_map(|l| {
+                                            let (k, v) = l.split_once(':')?;
+                                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                                v.trim().parse::<usize>().ok()
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                        .unwrap_or(0);
+                                    let body_start = hdr_end + 4;
+                                    while read_total < body_start + content_len {
+                                        match stream.read(&mut buf[read_total..]).await {
+                                            Ok(0) | Err(_) => break,
+                                            Ok(m) => read_total += m,
+                                        }
+                                    }
+                                    let first_line = hdr_str.lines().next().unwrap_or("");
+                                    let req_body =
+                                        String::from_utf8_lossy(&buf[body_start..read_total]);
+                                    if first_line.starts_with("POST /api/sandbox ") {
+                                        let is_ready = req_body.contains("windows-medium");
+                                        let json_str = serde_json::json!({
+                                            "id": if is_ready { "dtn_ready_exec" } else { "dtn_stall_01" },
+                                            "state": if is_ready { "started" } else { "creating" },
+                                            "snapshot": if is_ready { "windows-medium" } else { "windows-small" },
+                                            "toolboxProxyUrl": format!("{uri_for_body}/toolbox")
+                                        })
+                                        .to_string();
+                                        let resp = format!(
+                                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                            json_str.len(),
+                                            json_str
+                                        );
+                                        let _ = stream.write_all(resp.as_bytes()).await;
+                                    } else if first_line
+                                        .starts_with("GET /api/sandbox/dtn_stall_01")
+                                    {
+                                        // Send 200 OK headers + partial chunk, then stall mid-body!
+                                        let _ = stream
+                                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n{\r\n")
+                                            .await;
+                                        let _ = stream.flush().await;
+                                        tokio::time::sleep(Duration::from_secs(5)).await;
+                                    } else if first_line
+                                        .starts_with("DELETE /api/sandbox/dtn_stall_01")
+                                    {
+                                        // Best-effort cleanup receives a connection that stalls headers!
+                                        cleanup_counter.fetch_add(1, Ordering::SeqCst);
+                                        tokio::time::sleep(Duration::from_secs(5)).await;
+                                    } else if first_line
+                                        .starts_with("POST /toolbox/dtn_ready_exec/process/execute")
+                                    {
+                                        if req_body.contains("\"timeout\":1") {
+                                            // Stalled body when caller requested short timeout (35ms).
+                                            let _ = stream
+                                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n{\r\n")
+                                                .await;
+                                            let _ = stream.flush().await;
+                                            tokio::time::sleep(Duration::from_secs(5)).await;
+                                        } else {
+                                            // Legitimate command running longer (90ms) than control_http_timeout (50ms)!
+                                            tokio::time::sleep(Duration::from_millis(90)).await;
+                                            let json_str = r#"{"exitCode":0,"result":"long-ok"}"#;
+                                            let resp = format!(
+                                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                                json_str.len(),
+                                                json_str
+                                            );
+                                            let _ = stream.write_all(resp.as_bytes()).await;
+                                        }
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let provider = daytona_windows_for(&base_uri)
+            .with_provision_poll_policy(3, Duration::from_millis(5))
+            .with_teardown_poll_policy(3, Duration::from_millis(5))
+            .with_http_timeouts(
+                Duration::from_millis(50),
+                Duration::from_millis(160),
+                Duration::from_millis(45),
+                Duration::from_millis(50),
+                Duration::from_millis(30),
+            );
+
+        // 1. Stalled mid-body provision poll + stalled-header cleanup DELETE returns timely ProvisionTimeout + failure receipt.
+        let t0 = Instant::now();
+        let mut stall_req = CreateSandboxRequest::command("windows-small");
+        stall_req.capabilities.os_environment = Some(OsEnvironment::Windows);
+        let stall_err = provider
+            .create(&stall_req)
+            .await
+            .expect_err("stalled provision poll must time out");
+        assert!(
+            t0.elapsed() < Duration::from_millis(900),
+            "create + bounded cleanup took too long: {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(cleanup_delete_seen.load(Ordering::SeqCst), 1);
+        assert_eq!(stall_err.failure_code(), FailureCode::ProvisionTimeout);
+        let stall_rcpt = stall_err.receipt().expect("provision timeout receipt");
+        assert!(!stall_rcpt.outcome.ok);
+        assert_eq!(
+            stall_rcpt.outcome.failure_code,
+            Some(FailureCode::ProvisionTimeout)
+        );
+
+        // 2. Legitimate `exec` (90ms) longer than `control_http_timeout` (50ms) succeeds when `timeout_ms = Some(2_000)`!
+        let mut ready_req = CreateSandboxRequest::command("windows-medium");
+        ready_req.capabilities.os_environment = Some(OsEnvironment::Windows);
+        let ready = provider.create(&ready_req).await.expect("create ready VM");
+        let mut long_exec = ExecRequest::new(["cmd.exe", "/c", "echo long"]);
+        long_exec.timeout_ms = Some(2_000);
+        let long_out = provider
+            .exec(&ready.data.sandbox_id, &long_exec)
+            .await
+            .expect("long exec within requested timeout_ms must not be clipped by control timeout");
+        assert_eq!(long_out.data.exit_code, 0);
+        assert_eq!(long_out.data.stdout, b"long-ok");
+
+        // 3. Stalled mid-body `exec` with `timeout_ms = Some(35)` fails promptly with `ExecTimeout`!
+        let t_exec = Instant::now();
+        let mut short_exec = ExecRequest::new(["cmd.exe", "/c", "hang"]);
+        short_exec.timeout_ms = Some(35);
+        let exec_err = provider
+            .exec(&ready.data.sandbox_id, &short_exec)
+            .await
+            .expect_err("stalled exec body must time out");
+        assert!(
+            t_exec.elapsed() < Duration::from_millis(700),
+            "stalled exec took too long: {:?}",
+            t_exec.elapsed()
+        );
+        assert_eq!(exec_err.failure_code(), FailureCode::ExecTimeout);
+        let exec_rcpt = exec_err.receipt().expect("exec timeout receipt");
+        assert!(!exec_rcpt.outcome.ok);
+        assert_eq!(
+            exec_rcpt.outcome.failure_code,
+            Some(FailureCode::ExecTimeout)
+        );
+
+        srv_task.abort();
     }
 }

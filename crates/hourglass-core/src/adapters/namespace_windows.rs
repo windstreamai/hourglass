@@ -24,9 +24,10 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::adapters::common::{
-    build_powershell_encoded_argv, build_provider_receipt, elapsed_ms, is_valid_sandbox_id,
-    map_reqwest_transport_error, map_upstream_http_status, normalize_windows_workspace_path,
-    populate_windows_exec_env, require_valid_sandbox_id, sanitize_windows_guest_env,
+    build_powershell_encoded_argv, build_provider_receipt, bytes_with_client_deadline,
+    drain_bytes_until, elapsed_ms, is_valid_sandbox_id, json_with_client_deadline,
+    map_upstream_http_status, normalize_windows_workspace_path, populate_windows_exec_env,
+    require_valid_sandbox_id, sanitize_windows_guest_env, send_with_client_deadline,
     validate_exec_argv, WindowsStdinSource, PS_DELETE_FILE_SCRIPT, PS_EXEC_BOOTSTRAP_SCRIPT,
     PS_READ_FILE_SCRIPT, PS_READ_GUEST_ENV_SCRIPT, PS_WRITE_FILE_SCRIPT, PS_WRITE_GUEST_ENV_SCRIPT,
     WINDOWS_MAX_INLINE_PAYLOAD_BYTES, WINDOWS_MAX_PERSISTED_ENV_BYTES, WINDOWS_WORKSPACE_ROOT,
@@ -61,6 +62,11 @@ const MAX_WINDOWS_VCPU: u32 = 32;
 const MAX_WINDOWS_MEMORY_MB: u64 = 131_072;
 const DEFAULT_TEARDOWN_POLL_INTERVAL_MS: u64 = 200;
 const DEFAULT_TEARDOWN_MAX_POLLS: u32 = 100;
+const DEFAULT_CONTROL_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_PROVISION_WAIT_TIMEOUT: Duration = Duration::from_secs(180);
+const DEFAULT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_EXEC_TIMEOUT: Duration = Duration::from_secs(300);
+const DEFAULT_EXEC_TRANSPORT_OVERHEAD: Duration = Duration::from_secs(10);
 const DOCUMENTED_PURPOSE_COMMAND: &str = "hourglass ephemeral Windows sandbox [mode=command]";
 const DOCUMENTED_PURPOSE_WORKER: &str = "hourglass ephemeral Windows sandbox [mode=worker]";
 
@@ -137,6 +143,11 @@ pub struct NamespaceWindowsProvider {
     pricing_catalog: Option<PricingCatalog>,
     teardown_poll_interval: Duration,
     teardown_max_polls: u32,
+    control_http_timeout: Duration,
+    provision_wait_timeout: Duration,
+    cleanup_timeout: Duration,
+    default_exec_timeout: Duration,
+    exec_transport_overhead: Duration,
     sessions: RwLock<HashMap<String, NamespaceWindowsSession>>,
 }
 
@@ -185,16 +196,53 @@ impl NamespaceWindowsProvider {
         config: NamespaceWindowsProviderConfig,
         pricing_catalog: Option<PricingCatalog>,
     ) -> Self {
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             capabilities: Self::default_capabilities(),
             credentials,
-            http: reqwest::Client::new(),
+            http,
             config,
             pricing_catalog,
             teardown_poll_interval: Duration::from_millis(DEFAULT_TEARDOWN_POLL_INTERVAL_MS),
             teardown_max_polls: DEFAULT_TEARDOWN_MAX_POLLS,
+            control_http_timeout: DEFAULT_CONTROL_HTTP_TIMEOUT,
+            provision_wait_timeout: DEFAULT_PROVISION_WAIT_TIMEOUT,
+            cleanup_timeout: DEFAULT_CLEANUP_TIMEOUT,
+            default_exec_timeout: DEFAULT_EXEC_TIMEOUT,
+            exec_transport_overhead: DEFAULT_EXEC_TRANSPORT_OVERHEAD,
             sessions: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Overrides the client-side wall-clock HTTP deadlines for control-plane calls,
+    /// synchronous boot wait, best-effort cleanup, default command execution, and transport overhead.
+    pub fn with_http_timeouts(
+        mut self,
+        control_http_timeout: Duration,
+        provision_wait_timeout: Duration,
+        cleanup_timeout: Duration,
+        default_exec_timeout: Duration,
+        exec_transport_overhead: Duration,
+    ) -> Self {
+        self.control_http_timeout = control_http_timeout.max(Duration::from_millis(1));
+        self.provision_wait_timeout = provision_wait_timeout.max(Duration::from_millis(1));
+        self.cleanup_timeout = cleanup_timeout.max(Duration::from_millis(1));
+        self.default_exec_timeout = default_exec_timeout.max(Duration::from_millis(1));
+        self.exec_transport_overhead = exec_transport_overhead;
+        self
+    }
+
+    fn rpc_transport_deadline(&self, timeout_ms: Option<u64>, step: DiagnosticStep) -> Duration {
+        let base = match timeout_ms {
+            Some(ms) if step == DiagnosticStep::Exec => Duration::from_millis(ms.max(1)),
+            Some(ms) => Duration::from_millis(ms.max(1)).min(self.control_http_timeout),
+            None => self.default_exec_timeout,
+        };
+        base.saturating_add(self.exec_transport_overhead)
+            .max(Duration::from_millis(1))
     }
 
     /// Overrides the [`PricingCatalog`] used to compute `catalog_estimated_cost_usd`.
@@ -327,28 +375,31 @@ impl NamespaceWindowsProvider {
             timeout_ms,
         };
         let started = Instant::now();
-        let response = self
-            .http
-            .post(&url)
-            .bearer_auth(&token)
-            .header("Connect-Protocol-Version", "1")
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|err| {
-                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, step);
-                self.attach_failure_receipt(
-                    hg_err,
-                    Some(instance_id.to_string()),
-                    WorkloadMode::Command,
-                    operation,
-                    resources_spec,
-                )
-            })?;
+        let rpc_deadline = self.rpc_transport_deadline(timeout_ms, step);
+        let (response, rpc_dl) = send_with_client_deadline(
+            PROVIDER_ID,
+            self.http
+                .post(&url)
+                .bearer_auth(&token)
+                .header("Connect-Protocol-Version", "1")
+                .json(&payload),
+            rpc_deadline,
+            step,
+        )
+        .await
+        .map_err(|hg_err| {
+            self.attach_failure_receipt(
+                hg_err,
+                Some(instance_id.to_string()),
+                WorkloadMode::Command,
+                operation,
+                resources_spec,
+            )
+        })?;
 
         if !response.status().is_success() {
             let code = response.status().as_u16();
-            let _ = response.bytes().await;
+            let _ = drain_bytes_until(response, rpc_dl).await;
             let hg_err = map_upstream_http_status(PROVIDER_ID, code, Some(instance_id), step);
             return Err(self.attach_failure_receipt(
                 hg_err,
@@ -359,16 +410,18 @@ impl NamespaceWindowsProvider {
             ));
         }
 
-        let parsed: NamespaceRunCommandResponse = response.json().await.map_err(|_| {
-            let err = HourglassError::provider(PROVIDER_ID, FailureCode::Provider5xx, step);
-            self.attach_failure_receipt(
-                err,
-                Some(instance_id.to_string()),
-                WorkloadMode::Command,
-                operation,
-                resources_spec,
-            )
-        })?;
+        let parsed: NamespaceRunCommandResponse =
+            json_with_client_deadline(PROVIDER_ID, response, rpc_dl, step)
+                .await
+                .map_err(|err| {
+                    self.attach_failure_receipt(
+                        err,
+                        Some(instance_id.to_string()),
+                        WorkloadMode::Command,
+                        operation,
+                        resources_spec,
+                    )
+                })?;
         Ok((parsed, elapsed_ms(started).max(1)))
     }
 
@@ -440,18 +493,23 @@ impl NamespaceWindowsProvider {
         let mut io_env = BTreeMap::new();
         io_env.insert("HG_IO_PATH".to_string(), guest_path.to_string());
         let argv = build_powershell_encoded_argv(PS_DELETE_FILE_SCRIPT);
-        let _ = self
-            .run_command_rpc(
+        let cleanup_ms = u64::try_from(self.cleanup_timeout.as_millis())
+            .unwrap_or(5_000)
+            .clamp(1, 5_000);
+        let _ = tokio::time::timeout(
+            self.cleanup_timeout,
+            self.run_command_rpc(
                 sandbox_id,
                 command_endpoint,
                 &argv,
                 &io_env,
-                Some(5_000),
+                Some(cleanup_ms),
                 DiagnosticStep::Exec,
                 SandboxOperation::Exec,
                 resources_spec,
-            )
-            .await;
+            ),
+        )
+        .await;
     }
 
     async fn persist_guest_env_chunked(
@@ -669,28 +727,30 @@ impl NamespaceWindowsProvider {
         )?;
 
         let url = format!("{base_url}{DESCRIBE_INSTANCE_PATH}");
-        let response = self
-            .http
-            .post(&url)
-            .bearer_auth(&token)
-            .header("Connect-Protocol-Version", "1")
-            .json(&NamespaceInstanceIdRequest { instance_id })
-            .send()
-            .await
-            .map_err(|err| {
-                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, step);
-                self.attach_failure_receipt(
-                    hg_err,
-                    Some(instance_id.to_string()),
-                    fallback_mode,
-                    operation,
-                    &fallback_resources,
-                )
-            })?;
+        let (response, desc_dl) = send_with_client_deadline(
+            PROVIDER_ID,
+            self.http
+                .post(&url)
+                .bearer_auth(&token)
+                .header("Connect-Protocol-Version", "1")
+                .json(&NamespaceInstanceIdRequest { instance_id }),
+            self.control_http_timeout,
+            step,
+        )
+        .await
+        .map_err(|hg_err| {
+            self.attach_failure_receipt(
+                hg_err,
+                Some(instance_id.to_string()),
+                fallback_mode,
+                operation,
+                &fallback_resources,
+            )
+        })?;
 
         if !response.status().is_success() {
             let code = response.status().as_u16();
-            let _ = response.bytes().await;
+            let _ = drain_bytes_until(response, desc_dl).await;
             let hg_err = map_upstream_http_status(PROVIDER_ID, code, Some(instance_id), step);
             return Err(self.attach_failure_receipt(
                 hg_err,
@@ -701,16 +761,18 @@ impl NamespaceWindowsProvider {
             ));
         }
 
-        let parsed: NamespaceInstanceEnvelope = response.json().await.map_err(|_| {
-            let err = HourglassError::provider(PROVIDER_ID, FailureCode::Provider5xx, step);
-            self.attach_failure_receipt(
-                err,
-                Some(instance_id.to_string()),
-                fallback_mode,
-                operation,
-                &fallback_resources,
-            )
-        })?;
+        let parsed: NamespaceInstanceEnvelope =
+            json_with_client_deadline(PROVIDER_ID, response, desc_dl, step)
+                .await
+                .map_err(|err| {
+                    self.attach_failure_receipt(
+                        err,
+                        Some(instance_id.to_string()),
+                        fallback_mode,
+                        operation,
+                        &fallback_resources,
+                    )
+                })?;
 
         let parsed_partial = parse_partial_namespace_resources(&parsed);
         let observed_resources = parsed_partial.resolve();
@@ -793,54 +855,71 @@ impl NamespaceWindowsProvider {
 
     async fn best_effort_destroy_instance(&self, base_url: &str, token: &str, instance_id: &str) {
         let destroy_url = format!("{base_url}{DESTROY_INSTANCE_PATH}");
-        let Ok(resp) = self
-            .http
-            .post(&destroy_url)
-            .bearer_auth(token)
-            .header("Connect-Protocol-Version", "1")
-            .json(&NamespaceInstanceIdRequest { instance_id })
-            .send()
-            .await
-        else {
-            return;
-        };
-        let status = resp.status();
-        let _ = resp.bytes().await;
-        if status == reqwest::StatusCode::NOT_FOUND || !status.is_success() {
-            return;
-        }
-
         let desc_url = format!("{base_url}{DESCRIBE_INSTANCE_PATH}");
-        let poll_cap = self.teardown_max_polls.clamp(1, 5);
-        for attempt in 0..poll_cap {
-            let Ok(desc_resp) = self
-                .http
-                .post(&desc_url)
-                .bearer_auth(token)
-                .header("Connect-Protocol-Version", "1")
-                .json(&NamespaceInstanceIdRequest { instance_id })
-                .send()
-                .await
+        let cleanup_cap = self.cleanup_timeout;
+        let _ = tokio::time::timeout(cleanup_cap, async {
+            let Ok((resp, del_dl)) = send_with_client_deadline(
+                PROVIDER_ID,
+                self.http
+                    .post(&destroy_url)
+                    .bearer_auth(token)
+                    .header("Connect-Protocol-Version", "1")
+                    .json(&NamespaceInstanceIdRequest { instance_id }),
+                cleanup_cap,
+                DiagnosticStep::Teardown,
+            )
+            .await
             else {
-                break;
+                return;
             };
-            if desc_resp.status() == reqwest::StatusCode::NOT_FOUND
-                || !desc_resp.status().is_success()
-            {
-                let _ = desc_resp.bytes().await;
-                break;
+            let status = resp.status();
+            let _ = drain_bytes_until(resp, del_dl).await;
+            if status == reqwest::StatusCode::NOT_FOUND || !status.is_success() {
+                return;
             }
-            let Ok(env) = desc_resp.json::<NamespaceInstanceEnvelope>().await else {
-                break;
-            };
-            let lifecycle = env.metadata.as_ref().and_then(|m| m.lifecycle.as_deref());
-            if is_terminal_destroyed_lifecycle(lifecycle) {
-                break;
+
+            let poll_cap = self.teardown_max_polls.clamp(1, 5);
+            for attempt in 0..poll_cap {
+                let Ok((desc_resp, poll_dl)) = send_with_client_deadline(
+                    PROVIDER_ID,
+                    self.http
+                        .post(&desc_url)
+                        .bearer_auth(token)
+                        .header("Connect-Protocol-Version", "1")
+                        .json(&NamespaceInstanceIdRequest { instance_id }),
+                    cleanup_cap,
+                    DiagnosticStep::Teardown,
+                )
+                .await
+                else {
+                    break;
+                };
+                if desc_resp.status() == reqwest::StatusCode::NOT_FOUND
+                    || !desc_resp.status().is_success()
+                {
+                    let _ = drain_bytes_until(desc_resp, poll_dl).await;
+                    break;
+                }
+                let Ok(env) = json_with_client_deadline::<NamespaceInstanceEnvelope>(
+                    PROVIDER_ID,
+                    desc_resp,
+                    poll_dl,
+                    DiagnosticStep::Teardown,
+                )
+                .await
+                else {
+                    break;
+                };
+                let lifecycle = env.metadata.as_ref().and_then(|m| m.lifecycle.as_deref());
+                if is_terminal_destroyed_lifecycle(lifecycle) {
+                    break;
+                }
+                if attempt + 1 < poll_cap {
+                    tokio::time::sleep(self.teardown_poll_interval).await;
+                }
             }
-            if attempt + 1 < poll_cap {
-                tokio::time::sleep(self.teardown_poll_interval).await;
-            }
-        }
+        })
+        .await;
     }
 
     fn session(&self, sandbox_id: &str) -> Option<NamespaceWindowsSession> {
@@ -1810,23 +1889,24 @@ impl SandboxProvider for NamespaceWindowsProvider {
 
         let url = format!("{base_url}{CREATE_INSTANCE_PATH}");
         let started = Instant::now();
-        let response = self
-            .http
-            .post(&url)
-            .bearer_auth(&token)
-            .header("Connect-Protocol-Version", "1")
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|err| {
-                let hg_err =
-                    map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Provision);
-                self.attach_failure_receipt(hg_err, None, req.mode, operation, &effective_resources)
-            })?;
+        let (response, create_dl) = send_with_client_deadline(
+            PROVIDER_ID,
+            self.http
+                .post(&url)
+                .bearer_auth(&token)
+                .header("Connect-Protocol-Version", "1")
+                .json(&payload),
+            self.control_http_timeout,
+            DiagnosticStep::Provision,
+        )
+        .await
+        .map_err(|hg_err| {
+            self.attach_failure_receipt(hg_err, None, req.mode, operation, &effective_resources)
+        })?;
 
         if !response.status().is_success() {
             let code = response.status().as_u16();
-            let _ = response.bytes().await;
+            let _ = drain_bytes_until(response, create_dl).await;
             let hg_err =
                 map_upstream_http_status(PROVIDER_ID, code, None, DiagnosticStep::Provision);
             return Err(self.attach_failure_receipt(
@@ -1838,14 +1918,18 @@ impl SandboxProvider for NamespaceWindowsProvider {
             ));
         }
 
-        let created: NamespaceInstanceEnvelope = response.json().await.map_err(|_| {
-            let err = HourglassError::provider(
-                PROVIDER_ID,
-                FailureCode::Provider5xx,
-                DiagnosticStep::Provision,
-            );
-            self.attach_failure_receipt(err, None, req.mode, operation, &effective_resources)
-        })?;
+        let created: NamespaceInstanceEnvelope =
+            json_with_client_deadline(PROVIDER_ID, response, create_dl, DiagnosticStep::Provision)
+                .await
+                .map_err(|err| {
+                    self.attach_failure_receipt(
+                        err,
+                        None,
+                        req.mode,
+                        operation,
+                        &effective_resources,
+                    )
+                })?;
         effective_resources = extract_resources_from_envelope(&created, &effective_resources);
         let mut lifecycle = created.metadata.as_ref().and_then(|m| m.lifecycle.clone());
         let mut boot_worker_failure = (req.mode == WorkloadMode::Worker)
@@ -1905,23 +1989,24 @@ impl SandboxProvider for NamespaceWindowsProvider {
         }
         if initial_state != SandboxState::Running {
             let wait_url = format!("{base_url}{WAIT_INSTANCE_SYNC_PATH}");
-            let wait_resp = match self
-                .http
-                .post(&wait_url)
-                .bearer_auth(&token)
-                .header("Connect-Protocol-Version", "1")
-                .json(&NamespaceInstanceIdRequest {
-                    instance_id: &instance_id,
-                })
-                .send()
-                .await
+            let (wait_resp, wait_dl) = match send_with_client_deadline(
+                PROVIDER_ID,
+                self.http
+                    .post(&wait_url)
+                    .bearer_auth(&token)
+                    .header("Connect-Protocol-Version", "1")
+                    .json(&NamespaceInstanceIdRequest {
+                        instance_id: &instance_id,
+                    }),
+                self.provision_wait_timeout,
+                DiagnosticStep::Provision,
+            )
+            .await
             {
-                Ok(resp) => resp,
-                Err(err) => {
+                Ok(pair) => pair,
+                Err(hg_err) => {
                     self.best_effort_destroy_instance(&base_url, &token, &instance_id)
                         .await;
-                    let hg_err =
-                        map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Provision);
                     return Err(self.attach_failure_receipt(
                         hg_err,
                         Some(instance_id),
@@ -1934,7 +2019,7 @@ impl SandboxProvider for NamespaceWindowsProvider {
 
             if !wait_resp.status().is_success() {
                 let code = wait_resp.status().as_u16();
-                let _ = wait_resp.bytes().await;
+                let _ = drain_bytes_until(wait_resp, wait_dl).await;
                 self.best_effort_destroy_instance(&base_url, &token, &instance_id)
                     .await;
                 let hg_err = map_upstream_http_status(
@@ -1952,16 +2037,18 @@ impl SandboxProvider for NamespaceWindowsProvider {
                 ));
             }
 
-            let wait_env = match wait_resp.json::<NamespaceInstanceEnvelope>().await {
+            let wait_env = match json_with_client_deadline::<NamespaceInstanceEnvelope>(
+                PROVIDER_ID,
+                wait_resp,
+                wait_dl,
+                DiagnosticStep::Provision,
+            )
+            .await
+            {
                 Ok(env) => env,
-                Err(_) => {
+                Err(err) => {
                     self.best_effort_destroy_instance(&base_url, &token, &instance_id)
                         .await;
-                    let err = HourglassError::provider(
-                        PROVIDER_ID,
-                        FailureCode::Provider5xx,
-                        DiagnosticStep::Provision,
-                    );
                     return Err(self.attach_failure_receipt(
                         err,
                         Some(instance_id),
@@ -2594,30 +2681,32 @@ impl SandboxProvider for NamespaceWindowsProvider {
             &resources_spec,
         )?;
         let url = format!("{base_url}{DESCRIBE_INSTANCE_PATH}");
-        let response = self
-            .http
-            .post(&url)
-            .bearer_auth(&token)
-            .header("Connect-Protocol-Version", "1")
-            .json(&NamespaceInstanceIdRequest {
-                instance_id: sandbox_id,
-            })
-            .send()
-            .await
-            .map_err(|err| {
-                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Status);
-                self.attach_failure_receipt(
-                    hg_err,
-                    Some(sandbox_id.to_string()),
-                    prelim_mode,
-                    SandboxOperation::Status,
-                    &resources_spec,
-                )
-            })?;
+        let (response, status_dl) = send_with_client_deadline(
+            PROVIDER_ID,
+            self.http
+                .post(&url)
+                .bearer_auth(&token)
+                .header("Connect-Protocol-Version", "1")
+                .json(&NamespaceInstanceIdRequest {
+                    instance_id: sandbox_id,
+                }),
+            self.control_http_timeout,
+            DiagnosticStep::Status,
+        )
+        .await
+        .map_err(|hg_err| {
+            self.attach_failure_receipt(
+                hg_err,
+                Some(sandbox_id.to_string()),
+                prelim_mode,
+                SandboxOperation::Status,
+                &resources_spec,
+            )
+        })?;
 
         if !response.status().is_success() {
             let code = response.status().as_u16();
-            let _ = response.bytes().await;
+            let _ = drain_bytes_until(response, status_dl).await;
             let hg_err = map_upstream_http_status(
                 PROVIDER_ID,
                 code,
@@ -2633,20 +2722,18 @@ impl SandboxProvider for NamespaceWindowsProvider {
             ));
         }
 
-        let parsed: NamespaceInstanceEnvelope = response.json().await.map_err(|_| {
-            let err = HourglassError::provider(
-                PROVIDER_ID,
-                FailureCode::Provider5xx,
-                DiagnosticStep::Status,
-            );
-            self.attach_failure_receipt(
-                err,
-                Some(sandbox_id.to_string()),
-                prelim_mode,
-                SandboxOperation::Status,
-                &resources_spec,
-            )
-        })?;
+        let parsed: NamespaceInstanceEnvelope =
+            json_with_client_deadline(PROVIDER_ID, response, status_dl, DiagnosticStep::Status)
+                .await
+                .map_err(|err| {
+                    self.attach_failure_receipt(
+                        err,
+                        Some(sandbox_id.to_string()),
+                        prelim_mode,
+                        SandboxOperation::Status,
+                        &resources_spec,
+                    )
+                })?;
         let parsed_partial = parse_partial_namespace_resources(&parsed);
         let mut partial_acc = session
             .as_ref()
@@ -2944,19 +3031,30 @@ impl SandboxProvider for NamespaceWindowsProvider {
         // calling `SuspendInstance`.
         if was_warm_session {
             let pre_url = format!("{base_url}{DESCRIBE_INSTANCE_PATH}");
-            if let Ok(pre_resp) = self
-                .http
-                .post(&pre_url)
-                .bearer_auth(&token)
-                .header("Connect-Protocol-Version", "1")
-                .json(&NamespaceInstanceIdRequest {
-                    instance_id: sandbox_id,
-                })
-                .send()
-                .await
+            let pre_cap = self.cleanup_timeout.min(self.control_http_timeout);
+            if let Ok((pre_resp, pre_dl)) = send_with_client_deadline(
+                PROVIDER_ID,
+                self.http
+                    .post(&pre_url)
+                    .bearer_auth(&token)
+                    .header("Connect-Protocol-Version", "1")
+                    .json(&NamespaceInstanceIdRequest {
+                        instance_id: sandbox_id,
+                    }),
+                pre_cap,
+                DiagnosticStep::Drain,
+            )
+            .await
             {
                 if pre_resp.status().is_success() {
-                    if let Ok(pre_env) = pre_resp.json::<NamespaceInstanceEnvelope>().await {
+                    if let Ok(pre_env) = json_with_client_deadline::<NamespaceInstanceEnvelope>(
+                        PROVIDER_ID,
+                        pre_resp,
+                        pre_dl,
+                        DiagnosticStep::Drain,
+                    )
+                    .await
+                    {
                         let pre_id = pre_env.instance_id.as_deref().or_else(|| {
                             pre_env
                                 .metadata
@@ -3050,7 +3148,7 @@ impl SandboxProvider for NamespaceWindowsProvider {
                         }
                     }
                 } else {
-                    let _ = pre_resp.bytes().await;
+                    let _ = drain_bytes_until(pre_resp, pre_dl).await;
                 }
             }
         }
@@ -3060,30 +3158,32 @@ impl SandboxProvider for NamespaceWindowsProvider {
             && !(session.paused_at.is_some() && session.drain_provenance == DrainProvenance::None);
         let url = format!("{base_url}{SUSPEND_INSTANCE_PATH}");
         let started = Instant::now();
-        let response = self
-            .http
-            .post(&url)
-            .bearer_auth(&token)
-            .header("Connect-Protocol-Version", "1")
-            .json(&NamespaceInstanceIdRequest {
-                instance_id: sandbox_id,
-            })
-            .send()
-            .await
-            .map_err(|err| {
-                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Drain);
-                self.attach_failure_receipt(
-                    hg_err,
-                    Some(sandbox_id.to_string()),
-                    WorkloadMode::Worker,
-                    SandboxOperation::Drain,
-                    &resources_spec,
-                )
-            })?;
+        let (response, suspend_dl) = send_with_client_deadline(
+            PROVIDER_ID,
+            self.http
+                .post(&url)
+                .bearer_auth(&token)
+                .header("Connect-Protocol-Version", "1")
+                .json(&NamespaceInstanceIdRequest {
+                    instance_id: sandbox_id,
+                }),
+            self.control_http_timeout,
+            DiagnosticStep::Drain,
+        )
+        .await
+        .map_err(|hg_err| {
+            self.attach_failure_receipt(
+                hg_err,
+                Some(sandbox_id.to_string()),
+                WorkloadMode::Worker,
+                SandboxOperation::Drain,
+                &resources_spec,
+            )
+        })?;
 
         if !response.status().is_success() {
             let code = response.status().as_u16();
-            let _ = response.bytes().await;
+            let _ = drain_bytes_until(response, suspend_dl).await;
             let hg_err = map_upstream_http_status(
                 PROVIDER_ID,
                 code,
@@ -3098,7 +3198,18 @@ impl SandboxProvider for NamespaceWindowsProvider {
                 &resources_spec,
             ));
         }
-        let suspend_bytes = response.bytes().await.unwrap_or_default();
+        let suspend_bytes =
+            bytes_with_client_deadline(PROVIDER_ID, response, suspend_dl, DiagnosticStep::Drain)
+                .await
+                .map_err(|hg_err| {
+                    self.attach_failure_receipt(
+                        hg_err,
+                        Some(sandbox_id.to_string()),
+                        WorkloadMode::Worker,
+                        SandboxOperation::Drain,
+                        &resources_spec,
+                    )
+                })?;
         let mut vm_confirmed_inactive = false;
         let mut failed_details: Option<(FailureCode, Option<i32>)> = session.undrained_failure;
         let mut observed_exit_code: Option<i32> = None;
@@ -3140,32 +3251,47 @@ impl SandboxProvider for NamespaceWindowsProvider {
             let desc_url = format!("{base_url}{DESCRIBE_INSTANCE_PATH}");
             let poll_cap = self.teardown_max_polls.clamp(1, 5);
             for attempt in 0..poll_cap {
-                let Ok(desc_resp) = self
-                    .http
-                    .post(&desc_url)
-                    .bearer_auth(&token)
-                    .header("Connect-Protocol-Version", "1")
-                    .json(&NamespaceInstanceIdRequest {
-                        instance_id: sandbox_id,
-                    })
-                    .send()
-                    .await
+                let now_tok = tokio::time::Instant::now();
+                if now_tok >= suspend_dl {
+                    break;
+                }
+                let rem = suspend_dl.saturating_duration_since(now_tok);
+                let Ok((desc_resp, poll_dl)) = send_with_client_deadline(
+                    PROVIDER_ID,
+                    self.http
+                        .post(&desc_url)
+                        .bearer_auth(&token)
+                        .header("Connect-Protocol-Version", "1")
+                        .json(&NamespaceInstanceIdRequest {
+                            instance_id: sandbox_id,
+                        }),
+                    rem,
+                    DiagnosticStep::Drain,
+                )
+                .await
                 else {
                     break;
                 };
                 if desc_resp.status() == reqwest::StatusCode::NOT_FOUND {
-                    let _ = desc_resp.bytes().await;
+                    let _ = drain_bytes_until(desc_resp, poll_dl).await;
                     vm_confirmed_inactive = true;
                     break;
                 }
                 if !desc_resp.status().is_success() {
-                    let body = desc_resp.bytes().await.unwrap_or_default();
+                    let body = drain_bytes_until(desc_resp, poll_dl).await;
                     if is_connect_not_found_body(&body) {
                         vm_confirmed_inactive = true;
                     }
                     break;
                 }
-                let Ok(env) = desc_resp.json::<NamespaceInstanceEnvelope>().await else {
+                let Ok(env) = json_with_client_deadline::<NamespaceInstanceEnvelope>(
+                    PROVIDER_ID,
+                    desc_resp,
+                    poll_dl,
+                    DiagnosticStep::Drain,
+                )
+                .await
+                else {
                     break;
                 };
                 partial_acc.merge_from(parse_partial_namespace_resources(&env));
@@ -3199,7 +3325,15 @@ impl SandboxProvider for NamespaceWindowsProvider {
                     break;
                 }
                 if attempt + 1 < poll_cap {
-                    tokio::time::sleep(self.teardown_poll_interval).await;
+                    let now_sleep = tokio::time::Instant::now();
+                    if now_sleep >= suspend_dl {
+                        break;
+                    }
+                    tokio::time::sleep(
+                        self.teardown_poll_interval
+                            .min(suspend_dl.saturating_duration_since(now_sleep)),
+                    )
+                    .await;
                 }
             }
         }
@@ -3306,20 +3440,30 @@ impl SandboxProvider for NamespaceWindowsProvider {
         // before DestroyInstance so immediate NotFound teardown polls still preserve Worker/OutOfBand
         // mode, allocated VM resources, and suspended zero-delta billing.
         if session.as_ref().is_none_or(|s| s.mode.is_none()) {
-            if let Ok(pre_resp) = self
-                .http
-                .post(&desc_url)
-                .bearer_auth(&token)
-                .header("Connect-Protocol-Version", "1")
-                .timeout(Duration::from_secs(5))
-                .json(&NamespaceInstanceIdRequest {
-                    instance_id: sandbox_id,
-                })
-                .send()
-                .await
+            let probe_cap = self.cleanup_timeout.min(Duration::from_secs(5));
+            if let Ok((pre_resp, pre_dl)) = send_with_client_deadline(
+                PROVIDER_ID,
+                self.http
+                    .post(&desc_url)
+                    .bearer_auth(&token)
+                    .header("Connect-Protocol-Version", "1")
+                    .json(&NamespaceInstanceIdRequest {
+                        instance_id: sandbox_id,
+                    }),
+                probe_cap,
+                DiagnosticStep::Teardown,
+            )
+            .await
             {
                 if pre_resp.status().is_success() {
-                    if let Ok(env) = pre_resp.json::<NamespaceInstanceEnvelope>().await {
+                    if let Ok(env) = json_with_client_deadline::<NamespaceInstanceEnvelope>(
+                        PROVIDER_ID,
+                        pre_resp,
+                        pre_dl,
+                        DiagnosticStep::Teardown,
+                    )
+                    .await
+                    {
                         resources_spec = extract_resources_from_envelope(&env, &resources_spec);
                         if resolved_mode.is_none() {
                             if let Some(m) = extract_namespace_workload_mode(&env) {
@@ -3337,39 +3481,41 @@ impl SandboxProvider for NamespaceWindowsProvider {
                         }
                     }
                 } else {
-                    let _ = pre_resp.bytes().await;
+                    let _ = drain_bytes_until(pre_resp, pre_dl).await;
                 }
             }
         }
 
         let url = format!("{base_url}{DESTROY_INSTANCE_PATH}");
         let started = Instant::now();
-        let response = self
-            .http
-            .post(&url)
-            .bearer_auth(&token)
-            .header("Connect-Protocol-Version", "1")
-            .json(&NamespaceInstanceIdRequest {
-                instance_id: sandbox_id,
-            })
-            .send()
-            .await
-            .map_err(|err| {
-                let hg_err =
-                    map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Teardown);
-                self.attach_failure_receipt(
-                    hg_err,
-                    Some(sandbox_id.to_string()),
-                    mode,
-                    SandboxOperation::Destroy,
-                    &resources_spec,
-                )
-            })?;
+        let teardown_deadline_at = tokio::time::Instant::now() + self.provision_wait_timeout;
+        let (response, del_dl) = send_with_client_deadline(
+            PROVIDER_ID,
+            self.http
+                .post(&url)
+                .bearer_auth(&token)
+                .header("Connect-Protocol-Version", "1")
+                .json(&NamespaceInstanceIdRequest {
+                    instance_id: sandbox_id,
+                }),
+            self.control_http_timeout.min(self.provision_wait_timeout),
+            DiagnosticStep::Teardown,
+        )
+        .await
+        .map_err(|hg_err| {
+            self.attach_failure_receipt(
+                hg_err,
+                Some(sandbox_id.to_string()),
+                mode,
+                SandboxOperation::Destroy,
+                &resources_spec,
+            )
+        })?;
 
         let mut confirmed_destroyed = false;
         if !response.status().is_success() {
             let code = response.status().as_u16();
-            let body = response.bytes().await.unwrap_or_default();
+            let body = drain_bytes_until(response, del_dl).await;
             if session.is_some()
                 && (code == 404 || (code < 500 && is_connect_not_found_body(&body)))
             {
@@ -3390,7 +3536,7 @@ impl SandboxProvider for NamespaceWindowsProvider {
                 ));
             }
         } else {
-            let _ = response.bytes().await;
+            let _ = drain_bytes_until(response, del_dl).await;
         }
 
         let max_polls = if confirmed_destroyed {
@@ -3399,37 +3545,45 @@ impl SandboxProvider for NamespaceWindowsProvider {
             self.teardown_max_polls.max(1)
         };
         for attempt in 0..max_polls {
-            let desc_resp = self
-                .http
-                .post(&desc_url)
-                .bearer_auth(&token)
-                .header("Connect-Protocol-Version", "1")
-                .json(&NamespaceInstanceIdRequest {
-                    instance_id: sandbox_id,
-                })
-                .send()
-                .await
-                .map_err(|err| {
-                    let hg_err =
-                        map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Teardown);
-                    self.attach_failure_receipt(
-                        hg_err,
-                        Some(sandbox_id.to_string()),
-                        mode,
-                        SandboxOperation::Destroy,
-                        &resources_spec,
-                    )
-                })?;
+            let now_tok = tokio::time::Instant::now();
+            if now_tok >= teardown_deadline_at {
+                break;
+            }
+            let poll_budget = self
+                .control_http_timeout
+                .min(teardown_deadline_at.saturating_duration_since(now_tok));
+            let (desc_resp, poll_dl) = send_with_client_deadline(
+                PROVIDER_ID,
+                self.http
+                    .post(&desc_url)
+                    .bearer_auth(&token)
+                    .header("Connect-Protocol-Version", "1")
+                    .json(&NamespaceInstanceIdRequest {
+                        instance_id: sandbox_id,
+                    }),
+                poll_budget,
+                DiagnosticStep::Teardown,
+            )
+            .await
+            .map_err(|hg_err| {
+                self.attach_failure_receipt(
+                    hg_err,
+                    Some(sandbox_id.to_string()),
+                    mode,
+                    SandboxOperation::Destroy,
+                    &resources_spec,
+                )
+            })?;
 
             if desc_resp.status() == reqwest::StatusCode::NOT_FOUND {
-                let _ = desc_resp.bytes().await;
+                let _ = drain_bytes_until(desc_resp, poll_dl).await;
                 confirmed_destroyed = true;
                 break;
             }
 
             if !desc_resp.status().is_success() {
                 let code = desc_resp.status().as_u16();
-                let body = desc_resp.bytes().await.unwrap_or_default();
+                let body = drain_bytes_until(desc_resp, poll_dl).await;
                 if code < 500 && is_connect_not_found_body(&body) {
                     confirmed_destroyed = true;
                     break;
@@ -3449,23 +3603,22 @@ impl SandboxProvider for NamespaceWindowsProvider {
                 ));
             }
 
-            let env = desc_resp
-                .json::<NamespaceInstanceEnvelope>()
-                .await
-                .map_err(|_| {
-                    let err = HourglassError::provider(
-                        PROVIDER_ID,
-                        FailureCode::Provider5xx,
-                        DiagnosticStep::Teardown,
-                    );
-                    self.attach_failure_receipt(
-                        err,
-                        Some(sandbox_id.to_string()),
-                        mode,
-                        SandboxOperation::Destroy,
-                        &resources_spec,
-                    )
-                })?;
+            let env = json_with_client_deadline::<NamespaceInstanceEnvelope>(
+                PROVIDER_ID,
+                desc_resp,
+                poll_dl,
+                DiagnosticStep::Teardown,
+            )
+            .await
+            .map_err(|err| {
+                self.attach_failure_receipt(
+                    err,
+                    Some(sandbox_id.to_string()),
+                    mode,
+                    SandboxOperation::Destroy,
+                    &resources_spec,
+                )
+            })?;
 
             resources_spec = extract_resources_from_envelope(&env, &resources_spec);
             if resolved_mode.is_none() {
@@ -3481,7 +3634,15 @@ impl SandboxProvider for NamespaceWindowsProvider {
             }
 
             if attempt + 1 < max_polls {
-                tokio::time::sleep(self.teardown_poll_interval).await;
+                let now_sleep = tokio::time::Instant::now();
+                if now_sleep >= teardown_deadline_at {
+                    break;
+                }
+                tokio::time::sleep(
+                    self.teardown_poll_interval
+                        .min(teardown_deadline_at.saturating_duration_since(now_sleep)),
+                )
+                .await;
             }
         }
 
@@ -7503,5 +7664,192 @@ mod tests {
         assert_eq!(transitional_post_st.data.state, SandboxState::Stopped);
         assert_eq!(transitional_post_st.data.failure_code, None);
         assert!(transitional_post_st.receipt.outcome.ok);
+    }
+
+    #[tokio::test]
+    async fn namespace_windows_enforces_client_deadlines_on_stalled_wait_cleanup_and_exec_while_scaling_long_commands(
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stall server");
+        let addr = listener.local_addr().unwrap();
+        let base_uri = format!("http://{addr}");
+        let destroy_seen = Arc::new(AtomicUsize::new(0));
+        let destroy_seen_bg = Arc::clone(&destroy_seen);
+        let create_seq = Arc::new(AtomicUsize::new(0));
+        let create_seq_bg = Arc::clone(&create_seq);
+
+        let srv_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let destroy_counter = Arc::clone(&destroy_seen_bg);
+                let create_counter = Arc::clone(&create_seq_bg);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let mut read_total = 0usize;
+                    while read_total < buf.len() {
+                        match stream.read(&mut buf[read_total..]).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                read_total += n;
+                                if let Some(hdr_end) =
+                                    buf[..read_total].windows(4).position(|w| w == b"\r\n\r\n")
+                                {
+                                    let hdr_str =
+                                        String::from_utf8_lossy(&buf[..hdr_end]).into_owned();
+                                    let content_len = hdr_str
+                                        .lines()
+                                        .find_map(|l| {
+                                            let (k, v) = l.split_once(':')?;
+                                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                                v.trim().parse::<usize>().ok()
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                        .unwrap_or(0);
+                                    let body_start = hdr_end + 4;
+                                    while read_total < body_start + content_len {
+                                        match stream.read(&mut buf[read_total..]).await {
+                                            Ok(0) | Err(_) => break,
+                                            Ok(m) => read_total += m,
+                                        }
+                                    }
+                                    let first_line = hdr_str.lines().next().unwrap_or("");
+                                    let req_body =
+                                        String::from_utf8_lossy(&buf[body_start..read_total]);
+
+                                    if first_line.contains(CREATE_INSTANCE_PATH) {
+                                        let is_ready =
+                                            create_counter.fetch_add(1, Ordering::SeqCst) >= 1;
+                                        let json_str = serde_json::json!({
+                                            "metadata": {
+                                                "instanceId": if is_ready { "nsc_ready_exec" } else { "nsc_stall_wait" },
+                                                "status": if is_ready { "READY" } else { "CREATE_PENDING" },
+                                                "shape": { "virtualCpu": 2, "memoryMegabytes": 4096 }
+                                            }
+                                        })
+                                        .to_string();
+                                        let resp = format!(
+                                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                            json_str.len(),
+                                            json_str
+                                        );
+                                        let _ = stream.write_all(resp.as_bytes()).await;
+                                    } else if first_line.contains(WAIT_INSTANCE_SYNC_PATH) {
+                                        // Send 200 headers + partial chunk, then stall mid-body!
+                                        let _ = stream
+                                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n{\r\n")
+                                            .await;
+                                        let _ = stream.flush().await;
+                                        tokio::time::sleep(Duration::from_secs(5)).await;
+                                    } else if first_line.contains(DESTROY_INSTANCE_PATH) {
+                                        // Best-effort cleanup stalls before sending headers!
+                                        destroy_counter.fetch_add(1, Ordering::SeqCst);
+                                        tokio::time::sleep(Duration::from_secs(5)).await;
+                                    } else if first_line.contains(RUN_COMMAND_PATH) {
+                                        if req_body.contains("\"timeoutMs\":35") {
+                                            // Stalled mid-body RPC when caller requested 35ms timeout.
+                                            let _ = stream
+                                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n{\r\n")
+                                                .await;
+                                            let _ = stream.flush().await;
+                                            tokio::time::sleep(Duration::from_secs(5)).await;
+                                        } else {
+                                            // Legitimate command running 90ms (> 45ms control timeout) when timeout_ms = 250ms!
+                                            tokio::time::sleep(Duration::from_millis(90)).await;
+                                            let json_str = serde_json::json!({
+                                                "exitStatus": { "code": 0 },
+                                                "stdout": BASE64_STANDARD.encode(b"ns-long-ok"),
+                                                "stderr": ""
+                                            })
+                                            .to_string();
+                                            let resp = format!(
+                                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                                json_str.len(),
+                                                json_str
+                                            );
+                                            let _ = stream.write_all(resp.as_bytes()).await;
+                                        }
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let provider = build_test_provider(base_uri).with_http_timeouts(
+            Duration::from_millis(45),
+            Duration::from_millis(75),
+            Duration::from_millis(40),
+            Duration::from_millis(50),
+            Duration::from_millis(30),
+        );
+
+        // 1. Stalled mid-body `WaitInstanceSync` + stalled-header `DestroyInstance` cleanup completes promptly with ProvisionTimeout.
+        let t0 = Instant::now();
+        let mut stall_req = CreateSandboxRequest::command("stall-win");
+        stall_req.capabilities.os_environment = Some(OsEnvironment::Windows);
+        let stall_err = provider
+            .create(&stall_req)
+            .await
+            .expect_err("stalled WaitInstanceSync body must time out");
+        assert!(
+            t0.elapsed() < Duration::from_millis(800),
+            "WaitInstanceSync + cleanup took too long: {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(destroy_seen.load(Ordering::SeqCst), 1);
+        assert_eq!(stall_err.failure_code(), FailureCode::ProvisionTimeout);
+        let stall_rcpt = stall_err.receipt().expect("provision timeout receipt");
+        assert!(!stall_rcpt.outcome.ok);
+        assert_eq!(
+            stall_rcpt.outcome.failure_code,
+            Some(FailureCode::ProvisionTimeout)
+        );
+
+        // 2. Legitimate `exec` (90ms) exceeding `control_http_timeout` (45ms) succeeds when `timeout_ms = Some(250)`!
+        let mut ready_req = CreateSandboxRequest::command("ready-win");
+        ready_req.capabilities.os_environment = Some(OsEnvironment::Windows);
+        let ready = provider.create(&ready_req).await.expect("create ready VM");
+        let mut long_exec = ExecRequest::new(["cmd.exe", "/c", "echo long"]);
+        long_exec.timeout_ms = Some(250);
+        let long_out = provider
+            .exec(&ready.data.sandbox_id, &long_exec)
+            .await
+            .expect("long exec within requested timeout_ms must succeed");
+        assert_eq!(long_out.data.exit_code, 0);
+        assert_eq!(long_out.data.stdout, b"ns-long-ok");
+
+        // 3. Stalled mid-body `RunCommandSync` with `timeout_ms = Some(35)` fails promptly with `ExecTimeout`!
+        let t_exec = Instant::now();
+        let mut short_exec = ExecRequest::new(["cmd.exe", "/c", "hang"]);
+        short_exec.timeout_ms = Some(35);
+        let exec_err = provider
+            .exec(&ready.data.sandbox_id, &short_exec)
+            .await
+            .expect_err("stalled RunCommandSync body must time out");
+        assert!(
+            t_exec.elapsed() < Duration::from_millis(700),
+            "stalled RunCommandSync took too long: {:?}",
+            t_exec.elapsed()
+        );
+        assert_eq!(exec_err.failure_code(), FailureCode::ExecTimeout);
+        let exec_rcpt = exec_err.receipt().expect("exec timeout receipt");
+        assert!(!exec_rcpt.outcome.ok);
+        assert_eq!(
+            exec_rcpt.outcome.failure_code,
+            Some(FailureCode::ExecTimeout)
+        );
+
+        srv_task.abort();
     }
 }
