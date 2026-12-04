@@ -2361,6 +2361,18 @@ impl SandboxProvider for DaytonaWindowsProvider {
         };
 
         let effective_mode = resolved_mode.unwrap_or(WorkloadMode::Command);
+        let worker_stopped_with_err = effective_mode == WorkloadMode::Worker
+            && state == SandboxState::Stopped
+            && parsed
+                .error_reason
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|r| !r.is_empty());
+        let state = if worker_stopped_with_err {
+            SandboxState::Failed
+        } else {
+            state
+        };
         let failure_code = (state == SandboxState::Failed).then(|| {
             classify_daytona_failed_state(
                 effective_mode,

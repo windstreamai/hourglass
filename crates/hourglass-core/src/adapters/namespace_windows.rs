@@ -1400,6 +1400,103 @@ fn map_namespace_state(raw: Option<&str>) -> SandboxState {
     }
 }
 
+fn resolve_namespace_status_and_diagnostics(
+    mode: WorkloadMode,
+    lifecycle: Option<&str>,
+    env: &NamespaceInstanceEnvelope,
+    was_drained: bool,
+) -> (SandboxState, Option<i32>, Option<FailureCode>) {
+    let vm_state = map_namespace_state(lifecycle);
+    if mode == WorkloadMode::Worker {
+        let apps = env
+            .metadata
+            .as_ref()
+            .map(|m| m.applications.as_slice())
+            .filter(|a| !a.is_empty())
+            .unwrap_or(env.applications.as_slice());
+        if let Some(app) = apps
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case("hourglass-worker"))
+            .or_else(|| apps.first())
+        {
+            let app_status = app
+                .status
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_ascii_uppercase());
+            let app_is_active = matches!(
+                app_status.as_deref(),
+                Some(
+                    "RUNNING"
+                        | "READY"
+                        | "STARTING"
+                        | "PENDING"
+                        | "CREATED"
+                        | "PULLING"
+                        | "ACCEPTED"
+                )
+            );
+            let app_is_explicit_fail = matches!(
+                app_status.as_deref(),
+                Some(
+                    "FAILED"
+                        | "CRASHED"
+                        | "ERROR"
+                        | "OOM_KILLED"
+                        | "KILLED"
+                        | "IMAGE_PULL_BACKOFF"
+                        | "ERR_IMAGE_PULL"
+                )
+            );
+            let app_is_terminal_exit = matches!(
+                app_status.as_deref(),
+                Some("EXITED" | "STOPPED" | "COMPLETED" | "SUCCEEDED" | "TERMINATED" | "FINISHED")
+            );
+            let app_error_present = app
+                .error
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|e| !e.is_empty());
+            let is_graceful_drained_stop = was_drained
+                && vm_state == SandboxState::Stopped
+                && !app_is_explicit_fail
+                && !app_error_present
+                && app.exit_code != Some(137);
+
+            if !is_graceful_drained_stop
+                && (app_is_explicit_fail
+                    || (!app_is_active
+                        && (app.exit_code.is_some_and(|c| c != 0) || app_error_present)))
+            {
+                let ec = app.exit_code;
+                let fc = classify_namespace_failed_state(WorkloadMode::Worker, lifecycle, env, ec);
+                return (SandboxState::Failed, ec, Some(fc));
+            }
+            if (app_is_terminal_exit && app.exit_code.unwrap_or(0) == 0 && !app_error_present)
+                || (app_status.is_none() && app.exit_code == Some(0) && !app_error_present)
+            {
+                let ec = app.exit_code.or(Some(0));
+                if vm_state == SandboxState::Failed {
+                    let fc =
+                        classify_namespace_failed_state(WorkloadMode::Worker, lifecycle, env, ec);
+                    return (SandboxState::Failed, ec, Some(fc));
+                }
+                return (SandboxState::Stopped, ec, None);
+            }
+        }
+    }
+
+    let ec = if vm_state == SandboxState::Running {
+        None
+    } else {
+        extract_namespace_app_exit_code(env, mode)
+    };
+    let fc = (vm_state == SandboxState::Failed)
+        .then(|| classify_namespace_failed_state(mode, lifecycle, env, ec));
+    (vm_state, ec, fc)
+}
+
 fn extract_namespace_app_exit_code(
     env: &NamespaceInstanceEnvelope,
     mode: WorkloadMode,
@@ -2451,9 +2548,10 @@ impl SandboxProvider for NamespaceWindowsProvider {
                 .as_ref()
                 .and_then(|em| em.command_service_endpoint.clone()),
         );
-        let state = map_namespace_state(lifecycle.as_deref());
-        let is_inactive = matches!(state, SandboxState::Stopped | SandboxState::Failed);
+        let vm_state = map_namespace_state(lifecycle.as_deref());
+        let is_inactive = matches!(vm_state, SandboxState::Stopped | SandboxState::Failed);
         let should_start_meter = has_explicit_lifecycle && !is_inactive;
+        let was_drained = session.as_ref().is_some_and(|s| s.paused_at.is_some());
 
         let (resolved_mode, active_ms, metered_ms, final_observed_resources, final_resources_spec) = {
             let now = Instant::now();
@@ -2538,19 +2636,12 @@ impl SandboxProvider for NamespaceWindowsProvider {
         };
         let resources_spec = final_resources_spec;
         let effective_mode = resolved_mode.unwrap_or(WorkloadMode::Command);
-        let exit_code = if state == SandboxState::Running {
-            None
-        } else {
-            extract_namespace_app_exit_code(&parsed, effective_mode)
-        };
-        let failure_code = (state == SandboxState::Failed).then(|| {
-            classify_namespace_failed_state(
-                effective_mode,
-                lifecycle.as_deref(),
-                &parsed,
-                exit_code,
-            )
-        });
+        let (state, exit_code, failure_code) = resolve_namespace_status_and_diagnostics(
+            effective_mode,
+            lifecycle.as_deref(),
+            &parsed,
+            was_drained,
+        );
         let outcome = match failure_code {
             Some(code) => ReceiptOutcome::failure(code, DiagnosticStep::Status),
             None => ReceiptOutcome::success(),
@@ -6189,5 +6280,160 @@ mod tests {
             .await
             .expect("drain (omitted shape)");
         assert_eq!(dr_omitted.data.resources, Some(expected));
+    }
+
+    #[tokio::test]
+    async fn namespace_windows_ready_vm_surfaces_failed_oom_and_clean_exit_worker_applications() {
+        let canary = DEFAULT_CANARY_SECRET;
+        let server = MockServer::start().await;
+        let desc_body: Arc<Mutex<serde_json::Value>> = Arc::new(Mutex::new(json!({
+            "metadata": {
+                "instanceId": "nsc_win_ready_app_01",
+                "status": "READY",
+                "documentedPurpose": DOCUMENTED_PURPOSE_WORKER,
+                "shape": { "virtualCpu": 4, "memoryMegabytes": 8_192 },
+                "applications": [
+                    {
+                        "name": "hourglass-worker",
+                        "status": "FAILED",
+                        "exitCode": 7,
+                        "error": format!("worker entrypoint panicked ({canary})")
+                    }
+                ]
+            }
+        })));
+
+        struct DynamicDescribe(Arc<Mutex<serde_json::Value>>);
+        impl Respond for DynamicDescribe {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                ResponseTemplate::new(200).set_body_json(self.0.lock().unwrap().clone())
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path(CREATE_INSTANCE_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "metadata": {
+                    "instanceId": "nsc_win_ready_app_01",
+                    "status": "READY",
+                    "documentedPurpose": DOCUMENTED_PURPOSE_WORKER,
+                    "shape": { "virtualCpu": 4, "memoryMegabytes": 8_192 },
+                    "applications": [
+                        { "name": "hourglass-worker", "status": "RUNNING" }
+                    ]
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path(DESCRIBE_INSTANCE_PATH))
+            .respond_with(DynamicDescribe(Arc::clone(&desc_body)))
+            .mount(&server)
+            .await;
+
+        let provider = Arc::new(build_test_provider(server.uri()));
+        let router = SandboxRouter::builder()
+            .provider(Arc::clone(&provider) as Arc<dyn SandboxProvider>)
+            .build();
+
+        let mut worker_req = CreateSandboxRequest::worker(
+            "mcr.microsoft.com/windows/nanoserver:ltsc2022",
+            vec![
+                "powershell.exe".into(),
+                "-NoProfile".into(),
+                "-Command".into(),
+                "exit 7".into(),
+            ],
+        );
+        worker_req.capabilities.os_environment = Some(OsEnvironment::Windows);
+        let spawned = router
+            .spawn_worker(
+                &worker_req,
+                Some(&crate::types::RoutingStrategySpec::Explicit {
+                    provider: PROVIDER_ID.to_string(),
+                }),
+            )
+            .await
+            .expect("spawn worker on Namespace Windows");
+        assert_eq!(spawned.data.sandbox_id, "nsc_win_ready_app_01");
+
+        // 1. VM remains `READY` while `hourglass-worker` has `status: "FAILED"`, `exitCode: 7`:
+        //    must promote to `SandboxState::Failed` + `WorkerEntrypointFailed` + `!outcome.ok`,
+        //    never leaking raw `error` text.
+        let failed_app_st = router
+            .status("nsc_win_ready_app_01")
+            .await
+            .expect("status on READY VM with FAILED worker app");
+        assert_no_canary_leak(&failed_app_st, canary, "READY VM failed worker app status");
+        assert_eq!(failed_app_st.data.state, SandboxState::Failed);
+        assert_eq!(failed_app_st.data.exit_code, Some(7));
+        assert_eq!(
+            failed_app_st.data.failure_code,
+            Some(FailureCode::WorkerEntrypointFailed)
+        );
+        assert!(!failed_app_st.receipt.outcome.ok);
+        assert_eq!(
+            failed_app_st.receipt.outcome.failure_code,
+            Some(FailureCode::WorkerEntrypointFailed)
+        );
+
+        // 2. VM remains `READY` while `hourglass-worker` exited due to OOM (`exitCode: 137`):
+        //    must promote to `SandboxState::Failed` + `OomKilled` + `!outcome.ok`, scrubbed.
+        *desc_body.lock().unwrap() = json!({
+            "metadata": {
+                "instanceId": "nsc_win_ready_app_01",
+                "status": "READY",
+                "documentedPurpose": DOCUMENTED_PURPOSE_WORKER,
+                "shape": { "virtualCpu": 4, "memoryMegabytes": 8_192 },
+                "applications": [
+                    {
+                        "name": "hourglass-worker",
+                        "status": "EXITED",
+                        "exitCode": 137,
+                        "error": format!("out of memory ({canary})")
+                    }
+                ]
+            }
+        });
+        let oom_app_st = provider
+            .status("nsc_win_ready_app_01")
+            .await
+            .expect("status on READY VM with OOM worker app");
+        assert_no_canary_leak(&oom_app_st, canary, "READY VM OOM worker app status");
+        assert_eq!(oom_app_st.data.state, SandboxState::Failed);
+        assert_eq!(oom_app_st.data.exit_code, Some(137));
+        assert_eq!(oom_app_st.data.failure_code, Some(FailureCode::OomKilled));
+        assert!(!oom_app_st.receipt.outcome.ok);
+        assert_eq!(
+            oom_app_st.receipt.outcome.failure_code,
+            Some(FailureCode::OomKilled)
+        );
+
+        // 3. VM remains `READY` while `hourglass-worker` exited cleanly (`status: "EXITED"`, `exitCode: 0`):
+        //    must report `SandboxState::Stopped` + `exit_code: Some(0)` + `failure_code: None` + `outcome.ok`.
+        *desc_body.lock().unwrap() = json!({
+            "metadata": {
+                "instanceId": "nsc_win_ready_app_01",
+                "status": "READY",
+                "documentedPurpose": DOCUMENTED_PURPOSE_WORKER,
+                "shape": { "virtualCpu": 4, "memoryMegabytes": 8_192 },
+                "applications": [
+                    {
+                        "name": "hourglass-worker",
+                        "status": "EXITED",
+                        "exitCode": 0
+                    }
+                ]
+            }
+        });
+        let clean_app_st = router
+            .status("nsc_win_ready_app_01")
+            .await
+            .expect("status on READY VM with clean-exit worker app");
+        assert_eq!(clean_app_st.data.state, SandboxState::Stopped);
+        assert_eq!(clean_app_st.data.exit_code, Some(0));
+        assert_eq!(clean_app_st.data.failure_code, None);
+        assert!(clean_app_st.receipt.outcome.ok);
     }
 }
