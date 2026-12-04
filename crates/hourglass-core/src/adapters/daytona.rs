@@ -44,6 +44,9 @@ pub const PROVIDER_ID: &str = "daytona";
 
 const DEFAULT_TEARDOWN_POLL_ATTEMPTS: usize = 50;
 const DEFAULT_TEARDOWN_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const MAX_CLEANUP_ONLY_SESSIONS: usize = 1024;
+const CREATE_CLEANUP_INLINE_ATTEMPTS: usize = 3;
+const CREATE_CLEANUP_BG_ATTEMPTS: usize = 6;
 
 #[derive(Debug, Default, Clone)]
 struct PartialDaytonaResources {
@@ -213,6 +216,9 @@ struct DaytonaSession {
     last_billed_at: Option<Instant>,
     paused_at: Option<Instant>,
     generation: u64,
+    cleanup_only: bool,
+    reaper_confirmed: bool,
+    cleanup_nonce: Option<u128>,
 }
 
 impl DaytonaSession {
@@ -249,6 +255,9 @@ impl DaytonaSession {
             last_billed_at: rt.last_billed_at,
             paused_at: rt.paused_at,
             generation: rt.generation,
+            cleanup_only: false,
+            reaper_confirmed: false,
+            cleanup_nonce: None,
         }
     }
 
@@ -371,10 +380,21 @@ pub struct DaytonaProvider {
     pricing_catalog: Option<PricingCatalog>,
     teardown_poll_attempts: usize,
     teardown_poll_interval: Duration,
-    sessions: RwLock<HashMap<String, DaytonaSession>>,
+    sessions: Arc<RwLock<HashMap<String, DaytonaSession>>>,
     seeded_fallbacks: RwLock<HashMap<String, (WorkloadMode, ResourceSpec)>>,
     seeded_runtime_states: RwLock<HashMap<String, SeededDaytonaRuntime>>,
-    destroyed_sessions: RwLock<HashMap<String, GpuRuntimeStateSnapshot>>,
+    destroyed_sessions: Arc<RwLock<HashMap<String, GpuRuntimeStateSnapshot>>>,
+    cleanup_tasks: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+impl Drop for DaytonaProvider {
+    fn drop(&mut self) {
+        if let Ok(mut tasks) = self.cleanup_tasks.lock() {
+            for handle in tasks.drain(..) {
+                handle.abort();
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for DaytonaProvider {
@@ -442,10 +462,11 @@ impl DaytonaProvider {
             pricing_catalog,
             teardown_poll_attempts: DEFAULT_TEARDOWN_POLL_ATTEMPTS,
             teardown_poll_interval: DEFAULT_TEARDOWN_POLL_INTERVAL,
-            sessions: RwLock::new(HashMap::new()),
+            sessions: Arc::new(RwLock::new(HashMap::new())),
             seeded_fallbacks: RwLock::new(HashMap::new()),
             seeded_runtime_states: RwLock::new(HashMap::new()),
-            destroyed_sessions: RwLock::new(HashMap::new()),
+            destroyed_sessions: Arc::new(RwLock::new(HashMap::new())),
+            cleanup_tasks: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -467,7 +488,9 @@ impl DaytonaProvider {
         self.sessions
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .len()
+            .values()
+            .filter(|s| !s.cleanup_only)
+            .count()
     }
 
     fn resolve_creds(
@@ -736,12 +759,12 @@ impl DaytonaProvider {
                 (settled_spec, Some(active_ms), billed, prior_segments)
             } else {
                 existing.last_billed_at = None;
-                existing.unbilled_carry_us = 0;
+                let billed = std::mem::take(&mut existing.unbilled_carry_us);
                 if existing.paused_at.is_none() {
                     existing.paused_at = Some(now);
                 }
                 let active_ms = (existing.accumulated_active_us / 1_000).max(1);
-                (settled_spec, Some(active_ms), 0, prior_segments)
+                (settled_spec, Some(active_ms), billed, prior_segments)
             }
         } else {
             guard.insert(
@@ -759,6 +782,9 @@ impl DaytonaProvider {
                     last_billed_at: None,
                     paused_at: Some(now),
                     generation: 1,
+                    cleanup_only: false,
+                    reaper_confirmed: false,
+                    cleanup_nonce: None,
                 },
             );
             (
@@ -811,7 +837,7 @@ impl DaytonaProvider {
                                     .unwrap_or(teardown_us),
                             )
                         } else {
-                            0
+                            s.unbilled_carry_us
                         };
                         let final_settled = before_snap
                             .settled_runtime_us
@@ -828,14 +854,16 @@ impl DaytonaProvider {
                     None => match removed_seeded_rt {
                         Some(rt) => {
                             let before_snap = rt.snapshot(now);
-                            let current_us = if !rt.destroyed && rt.active_since.is_some() {
+                            let current_us = if rt.destroyed {
+                                0
+                            } else if rt.active_since.is_some() {
                                 rt.unbilled_carry_us.saturating_add(
                                     rt.last_billed_at
                                         .map(|t| duration_us_between(t, now))
                                         .unwrap_or(teardown_us),
                                 )
                             } else {
-                                0
+                                rt.unbilled_carry_us
                             };
                             let final_settled =
                                 before_snap.settled_runtime_us.saturating_add(current_us);
@@ -1002,6 +1030,9 @@ impl DaytonaProvider {
                 last_billed_at: None,
                 paused_at: Some(now),
                 generation: 1,
+                cleanup_only: false,
+                reaper_confirmed: false,
+                cleanup_nonce: None,
             });
         }
         if !guard.contains_key(sandbox_id) {
@@ -1076,6 +1107,9 @@ impl DaytonaProvider {
             last_billed_at: (!is_inactive).then_some(origin),
             paused_at: is_inactive.then_some(now),
             generation: 0,
+            cleanup_only: false,
+            reaper_confirmed: false,
+            cleanup_nonce: None,
         };
         guard.insert(sandbox_id.to_string(), recovered.clone());
         drop(guard);
@@ -1231,6 +1265,179 @@ impl DaytonaProvider {
         );
         err.with_receipt(rcpt)
     }
+
+    async fn confirm_create_cleanup(
+        &self,
+        api_base: &str,
+        api_key: &str,
+        sandbox_id: &str,
+    ) -> bool {
+        let poll_attempts = self.teardown_poll_attempts.clamp(1, 10);
+        for attempt in 0..CREATE_CLEANUP_INLINE_ATTEMPTS {
+            match confirm_daytona_cleanup_once(
+                &self.http,
+                api_base,
+                api_key,
+                sandbox_id,
+                poll_attempts,
+                self.teardown_poll_interval,
+            )
+            .await
+            {
+                CleanupAttemptOutcome::Confirmed => return true,
+                CleanupAttemptOutcome::PermanentFailure => return false,
+                CleanupAttemptOutcome::Retryable => {
+                    if attempt + 1 < CREATE_CLEANUP_INLINE_ATTEMPTS {
+                        tokio::time::sleep(Duration::from_millis(50u64 << attempt)).await;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn spawn_cleanup_reaper(
+        &self,
+        api_base: String,
+        api_key: String,
+        sandbox_id: String,
+        nonce: u128,
+    ) {
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let http = self.http.clone();
+        let sessions = Arc::clone(&self.sessions);
+        let poll_attempts = self.teardown_poll_attempts.clamp(1, 10);
+        let poll_interval = self.teardown_poll_interval;
+        let handle = rt.spawn(async move {
+            for attempt in 0..CREATE_CLEANUP_BG_ATTEMPTS {
+                let backoff_ms = (500u64 << attempt.min(3)).min(4_000);
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                let still_pending = sessions
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&sandbox_id)
+                    .is_some_and(|s| {
+                        s.cleanup_only && !s.reaper_confirmed && s.cleanup_nonce == Some(nonce)
+                    });
+                if !still_pending {
+                    return;
+                }
+                match confirm_daytona_cleanup_once(
+                    &http,
+                    &api_base,
+                    &api_key,
+                    &sandbox_id,
+                    poll_attempts,
+                    poll_interval,
+                )
+                .await
+                {
+                    CleanupAttemptOutcome::Confirmed => {
+                        let reaper_now = Instant::now();
+                        let mut guard = sessions.write().unwrap_or_else(|e| e.into_inner());
+                        if let Some(s) = guard.get_mut(&sandbox_id) {
+                            if s.cleanup_only && s.cleanup_nonce == Some(nonce) {
+                                s.reaper_confirmed = true;
+                                if let Some(since) = s.active_since.take() {
+                                    let elapsed = duration_us_between(since, reaper_now);
+                                    s.accumulated_active_us =
+                                        s.accumulated_active_us.saturating_add(elapsed);
+                                    let delta = s
+                                        .last_billed_at
+                                        .take()
+                                        .map(|t| duration_us_between(t, reaper_now))
+                                        .unwrap_or(0);
+                                    s.unbilled_carry_us = s.unbilled_carry_us.saturating_add(delta);
+                                    s.paused_at = Some(reaper_now);
+                                    s.generation = s.generation.saturating_add(1);
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    CleanupAttemptOutcome::PermanentFailure => return,
+                    CleanupAttemptOutcome::Retryable => {}
+                }
+            }
+        });
+        if let Ok(mut tasks) = self.cleanup_tasks.lock() {
+            tasks.retain(|t| !t.is_finished());
+            tasks.push(handle);
+        }
+    }
+}
+
+enum CleanupAttemptOutcome {
+    Confirmed,
+    Retryable,
+    PermanentFailure,
+}
+
+async fn confirm_daytona_cleanup_once(
+    http: &reqwest::Client,
+    api_base: &str,
+    api_key: &str,
+    sandbox_id: &str,
+    poll_attempts: usize,
+    poll_interval: Duration,
+) -> CleanupAttemptOutcome {
+    let url = format!("{api_base}/sandbox/{sandbox_id}");
+    let resp = match http.delete(&url).bearer_auth(api_key).send().await {
+        Ok(r) => r,
+        Err(_) => return CleanupAttemptOutcome::Retryable,
+    };
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        let _ = resp.bytes().await;
+        return CleanupAttemptOutcome::Confirmed;
+    }
+    if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        let _ = resp.bytes().await;
+        return if matches!(code, 408 | 429 | 500..=599) {
+            CleanupAttemptOutcome::Retryable
+        } else {
+            CleanupAttemptOutcome::PermanentFailure
+        };
+    }
+    let _ = resp.bytes().await;
+
+    for attempt in 0..poll_attempts {
+        let check = match http.get(&url).bearer_auth(api_key).send().await {
+            Ok(r) => r,
+            Err(_) => return CleanupAttemptOutcome::Retryable,
+        };
+        if check.status() == reqwest::StatusCode::NOT_FOUND {
+            let _ = check.bytes().await;
+            return CleanupAttemptOutcome::Confirmed;
+        }
+        if !check.status().is_success() {
+            let code = check.status().as_u16();
+            let _ = check.bytes().await;
+            return if matches!(code, 408 | 429 | 500..=599) {
+                CleanupAttemptOutcome::Retryable
+            } else {
+                CleanupAttemptOutcome::PermanentFailure
+            };
+        }
+        let Ok(info) = check.json::<DaytonaGetResponse>().await else {
+            return CleanupAttemptOutcome::Retryable;
+        };
+        if matches!(
+            info.state
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("destroyed" | "deleted" | "stopped")
+        ) {
+            return CleanupAttemptOutcome::Confirmed;
+        }
+        if attempt + 1 < poll_attempts {
+            tokio::time::sleep(poll_interval).await;
+        }
+    }
+    CleanupAttemptOutcome::Retryable
 }
 
 #[derive(Serialize)]
@@ -1409,13 +1616,12 @@ fn parse_partial_daytona_resources(
             count,
             min_vram_gb: fallback_gpu.and_then(|g| g.min_vram_gb),
         })),
-        None => observed_model.map(|model| {
-            Some(GpuSpec {
-                model: Some(model),
-                count: fallback_gpu.map(|g| g.count).unwrap_or(1),
-                min_vram_gb: fallback_gpu.and_then(|g| g.min_vram_gb),
-            })
-        }),
+        None if has_explicit_gpu_types => Some(Some(GpuSpec {
+            model: observed_model,
+            count: fallback_gpu.map(|g| g.count).unwrap_or(1),
+            min_vram_gb: fallback_gpu.and_then(|g| g.min_vram_gb),
+        })),
+        None => None,
     };
     PartialDaytonaResources {
         vcpu: parsed_cpu,
@@ -1700,13 +1906,60 @@ impl SandboxProvider for DaytonaProvider {
                 created.gpu,
                 created.gpu_type.as_deref(),
             ) {
-                let del_url = format!("{api_base}/sandbox/{}", created.id);
-                let _ = self
-                    .http
-                    .delete(&del_url)
-                    .bearer_auth(&api_key)
-                    .send()
+                let confirmed = self
+                    .confirm_create_cleanup(&api_base, &api_key, &created.id)
                     .await;
+                if !confirmed {
+                    let created_state = map_daytona_state(created.state.as_deref());
+                    let created_inactive =
+                        matches!(created_state, SandboxState::Stopped | SandboxState::Failed);
+                    let nonce = Uuid::new_v4().as_u128();
+                    {
+                        let mut sessions = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+                        if sessions.values().filter(|s| s.cleanup_only).count()
+                            >= MAX_CLEANUP_ONLY_SESSIONS
+                            && !sessions.contains_key(&created.id)
+                        {
+                            let evict_key = sessions
+                                .iter()
+                                .find(|(_, s)| s.cleanup_only && s.reaper_confirmed)
+                                .or_else(|| sessions.iter().find(|(_, s)| s.cleanup_only))
+                                .map(|(k, _)| k.clone());
+                            if let Some(evict) = evict_key {
+                                sessions.remove(&evict);
+                            }
+                        }
+                        self.seeded_runtime_states
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&created.id);
+                        self.destroyed_sessions
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&created.id);
+                        sessions.insert(
+                            created.id.clone(),
+                            DaytonaSession {
+                                mode: req.mode,
+                                toolbox_base_url: session_toolbox,
+                                resources: metered_resources.clone(),
+                                partial_resources: created_partial,
+                                observed_resources,
+                                accumulated_active_us: 0,
+                                unbilled_carry_us: 0,
+                                pending_prior_settlements: Vec::new(),
+                                active_since: (!created_inactive).then_some(started),
+                                last_billed_at: (!created_inactive).then_some(started),
+                                paused_at: created_inactive.then_some(started),
+                                generation: 0,
+                                cleanup_only: true,
+                                reaper_confirmed: false,
+                                cleanup_nonce: Some(nonce),
+                            },
+                        );
+                    }
+                    self.spawn_cleanup_reaper(api_base, api_key, created.id.clone(), nonce);
+                }
                 let err = HourglassError::provider(
                     PROVIDER_ID,
                     FailureCode::CapabilityUnsatisfied,
@@ -1753,6 +2006,9 @@ impl SandboxProvider for DaytonaProvider {
                     last_billed_at: (!created_inactive).then_some(now),
                     paused_at: created_inactive.then_some(now),
                     generation: 0,
+                    cleanup_only: false,
+                    reaper_confirmed: false,
+                    cleanup_nonce: None,
                 },
             );
         }
@@ -1788,6 +2044,19 @@ impl SandboxProvider for DaytonaProvider {
     ) -> Result<OutcomeEnvelope<ExecOutput>, HourglassError> {
         let (session, known_mode, resources_spec) =
             self.session_or_seeded(sandbox_id, WorkloadMode::Command);
+        if session.as_ref().is_some_and(|s| s.cleanup_only) {
+            let err = HourglassError::config(ConfigErrorKind::SandboxNotFound {
+                provider_id: PROVIDER_ID.to_string(),
+                sandbox_id: sandbox_id.to_string(),
+            });
+            return Err(self.attach_failure_receipt(
+                err,
+                Some(sandbox_id.to_string()),
+                WorkloadMode::Command,
+                SandboxOperation::Exec,
+                &resources_spec,
+            ));
+        }
         if known_mode != WorkloadMode::Command {
             let err = HourglassError::config(ConfigErrorKind::UnsupportedWorkloadMode {
                 provider_id: PROVIDER_ID.to_string(),
@@ -2021,6 +2290,19 @@ impl SandboxProvider for DaytonaProvider {
     ) -> Result<OutcomeEnvelope<()>, HourglassError> {
         let (session, known_mode, resources_spec) =
             self.session_or_seeded(sandbox_id, WorkloadMode::Command);
+        if session.as_ref().is_some_and(|s| s.cleanup_only) {
+            let err = HourglassError::config(ConfigErrorKind::SandboxNotFound {
+                provider_id: PROVIDER_ID.to_string(),
+                sandbox_id: sandbox_id.to_string(),
+            });
+            return Err(self.attach_failure_receipt(
+                err,
+                Some(sandbox_id.to_string()),
+                WorkloadMode::Command,
+                SandboxOperation::WriteFile,
+                &resources_spec,
+            ));
+        }
         if known_mode != WorkloadMode::Command {
             let err = HourglassError::config(ConfigErrorKind::UnsupportedWorkloadMode {
                 provider_id: PROVIDER_ID.to_string(),
@@ -2223,6 +2505,19 @@ impl SandboxProvider for DaytonaProvider {
     ) -> Result<OutcomeEnvelope<FileReadResponse>, HourglassError> {
         let (session, known_mode, resources_spec) =
             self.session_or_seeded(sandbox_id, WorkloadMode::Command);
+        if session.as_ref().is_some_and(|s| s.cleanup_only) {
+            let err = HourglassError::config(ConfigErrorKind::SandboxNotFound {
+                provider_id: PROVIDER_ID.to_string(),
+                sandbox_id: sandbox_id.to_string(),
+            });
+            return Err(self.attach_failure_receipt(
+                err,
+                Some(sandbox_id.to_string()),
+                WorkloadMode::Command,
+                SandboxOperation::ReadFile,
+                &resources_spec,
+            ));
+        }
         if known_mode != WorkloadMode::Command {
             let err = HourglassError::config(ConfigErrorKind::UnsupportedWorkloadMode {
                 provider_id: PROVIDER_ID.to_string(),
@@ -2693,16 +2988,21 @@ impl SandboxProvider for DaytonaProvider {
                             ((closed_active_us / 1_000).max(1), billed)
                         }
                         (None, false) => {
-                            existing.paused_at = None;
-                            existing.unbilled_carry_us = 0;
-                            existing.active_since = Some(now);
-                            existing.last_billed_at = Some(now);
-                            existing.generation = existing.generation.saturating_add(1);
-                            ((existing.accumulated_active_us / 1_000).max(1), 0)
+                            if existing.reaper_confirmed {
+                                let billed = std::mem::take(&mut existing.unbilled_carry_us);
+                                ((existing.accumulated_active_us / 1_000).max(1), billed)
+                            } else {
+                                existing.paused_at = None;
+                                existing.unbilled_carry_us = 0;
+                                existing.active_since = Some(now);
+                                existing.last_billed_at = Some(now);
+                                existing.generation = existing.generation.saturating_add(1);
+                                ((existing.accumulated_active_us / 1_000).max(1), 0)
+                            }
                         }
                         (None, true) => {
-                            existing.unbilled_carry_us = 0;
-                            ((existing.accumulated_active_us / 1_000).max(1), 0)
+                            let billed = std::mem::take(&mut existing.unbilled_carry_us);
+                            ((existing.accumulated_active_us / 1_000).max(1), billed)
                         }
                     };
                     // Settle the elapsed active interval `[last_billed_at, now]` against the prior
@@ -2752,6 +3052,9 @@ impl SandboxProvider for DaytonaProvider {
                         last_billed_at: (!is_inactive).then_some(now),
                         paused_at: is_inactive.then_some(now),
                         generation: 0,
+                        cleanup_only: false,
+                        reaper_confirmed: false,
+                        cleanup_nonce: None,
                     },
                 );
                 (obs, metered.clone(), metered, 1, 0, Vec::new(), true)
@@ -5024,5 +5327,168 @@ mod tests {
         let next_del = p_next.destroy("dtn_stopped_4xx_01").await.unwrap();
         assert_eq!(next_del.receipt.resources.gpu_seconds, Some(0.0));
         assert_eq!(next_del.receipt.resources.vcpu_seconds, 0.0);
+    }
+
+    #[tokio::test]
+    async fn daytona_unconfirmed_gpu_mismatch_cleanup_retains_cleanup_only_session_and_reaper() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let server = MockServer::start().await;
+        let delete_calls_1 = Arc::new(AtomicUsize::new(0));
+        let toolbox_hits = Arc::new(AtomicUsize::new(0));
+
+        Mock::given(method("POST"))
+            .and(path("/api/sandbox"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "id": "dtn_orphan_01",
+                "state": "started",
+                "cpu": 8.0,
+                "memory": 32.0,
+                "gpu": 1,
+                "gpuType": ["H100"]
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+
+        let del_counter_1 = Arc::clone(&delete_calls_1);
+        Mock::given(method("DELETE"))
+            .and(path("/api/sandbox/dtn_orphan_01"))
+            .respond_with(move |_req: &WireRequest| {
+                let n = del_counter_1.fetch_add(1, Ordering::SeqCst) + 1;
+                if n <= 3 {
+                    ResponseTemplate::new(503).set_body_string("daytona delete unavailable")
+                } else {
+                    ResponseTemplate::new(200).set_body_json(json!({}))
+                }
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/sandbox/dtn_orphan_01"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+
+        let tbx_counter = Arc::clone(&toolbox_hits);
+        Mock::given(method("POST"))
+            .and(path("/toolbox/dtn_orphan_01/process/execute"))
+            .respond_with(move |_req: &WireRequest| {
+                tbx_counter.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(json!({ "exitCode": 0, "result": "bad" }))
+            })
+            .mount(&server)
+            .await;
+
+        let provider = daytona_for(&server.uri());
+        let mut req = CreateSandboxRequest::command("nvidia/cuda:12.6.0-base-ubuntu24.04");
+        req.resources = ResourceSpec::new(8.0, 32_768).with_gpu(GpuSpec::new("H100", 2));
+
+        let create_err = provider.create(&req).await.unwrap_err();
+        assert_eq!(
+            create_err.failure_code(),
+            FailureCode::CapabilityUnsatisfied
+        );
+        assert_eq!(
+            delete_calls_1.load(Ordering::SeqCst),
+            3,
+            "create cleanup must retry transient 503s before retaining cleanup_only session"
+        );
+        assert_eq!(
+            create_err.receipt().unwrap().sandbox_id.as_deref(),
+            Some("dtn_orphan_01")
+        );
+        assert_eq!(provider.active_session_count(), 0);
+
+        // Cleanup-only session MUST block exec / write_file / read_file with SandboxNotFound.
+        let exec_err = provider
+            .exec("dtn_orphan_01", &ExecRequest::new(["echo", "nope"]))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            exec_err.config_error,
+            Some(ConfigErrorKind::SandboxNotFound { .. })
+        ));
+        assert_eq!(toolbox_hits.load(Ordering::SeqCst), 0);
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let destroyed = provider
+            .destroy("dtn_orphan_01")
+            .await
+            .expect("explicit destroy tears down retained cleanup_only orphan");
+        assert_eq!(delete_calls_1.load(Ordering::SeqCst), 4);
+        assert_eq!(destroyed.receipt.resources.gpu_count, Some(1));
+        assert_eq!(
+            destroyed.receipt.resources.gpu_model.as_deref(),
+            Some("H100")
+        );
+        assert!(destroyed.receipt.resources.gpu_seconds.unwrap_or(0.0) >= 0.15);
+
+        // Part 2: Background reaper automatically deletes orphaned GPU sandbox when caller never retries immediately.
+        let reaped = Arc::new(AtomicBool::new(false));
+        let delete_calls_2 = Arc::new(AtomicUsize::new(0));
+        Mock::given(method("POST"))
+            .and(path("/api/sandbox"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "id": "dtn_orphan_reaper_01",
+                "state": "started",
+                "cpu": 8.0,
+                "memory": 32.0,
+                "gpu": 1,
+                "gpuType": ["H100"]
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+
+        let del_counter_2 = Arc::clone(&delete_calls_2);
+        let reaped_flag = Arc::clone(&reaped);
+        Mock::given(method("DELETE"))
+            .and(path("/api/sandbox/dtn_orphan_reaper_01"))
+            .respond_with(move |_req: &WireRequest| {
+                let n = del_counter_2.fetch_add(1, Ordering::SeqCst) + 1;
+                if n <= 3 {
+                    ResponseTemplate::new(503)
+                } else {
+                    reaped_flag.store(true, Ordering::SeqCst);
+                    ResponseTemplate::new(200).set_body_json(json!({}))
+                }
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/sandbox/dtn_orphan_reaper_01"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+
+        let err2 = provider.create(&req).await.unwrap_err();
+        assert_eq!(err2.failure_code(), FailureCode::CapabilityUnsatisfied);
+        assert!(!reaped.load(Ordering::SeqCst));
+
+        tokio::time::sleep(Duration::from_millis(620)).await;
+        assert!(
+            reaped.load(Ordering::SeqCst),
+            "background reaper must delete unconfirmed Daytona GPU orphan"
+        );
+        let snap_after_reap = provider
+            .current_gpu_runtime_state("dtn_orphan_reaper_01")
+            .unwrap();
+        assert!(
+            !snap_after_reap.active,
+            "background reaper must pause billing cursor once upstream deletion is confirmed"
+        );
+
+        let late_del = provider
+            .destroy("dtn_orphan_reaper_01")
+            .await
+            .expect("late destroy settles pre-reaper carry cleanly");
+        assert!(late_del.receipt.resources.gpu_seconds.unwrap_or(0.0) > 0.0);
+        assert!(
+            provider
+                .current_gpu_runtime_state("dtn_orphan_reaper_01")
+                .unwrap()
+                .destroyed
+        );
     }
 }

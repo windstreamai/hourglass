@@ -394,6 +394,10 @@ pub struct CliDestroyAck {
     pub destroyed: bool,
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// Non-secret metadata persisted locally so stateless CLI invocations (`create` -> `exec` -> `destroy`)
 /// resolve `sandbox_id -> (provider_id, provider_instance_id, mode, resources)` across processes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -408,6 +412,8 @@ pub struct PersistedSandboxRecord {
     pub drain_grace_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_runtime: Option<GpuRuntimeStateSnapshot>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cleanup_only: bool,
 }
 
 /// Advisory OS file lock guard serializing concurrent CLI sandbox state / GPU-cursor updates.
@@ -2507,8 +2513,17 @@ async fn run_sandbox_with_router_inner(
         .await;
         match load_res {
             Ok(all) => {
+                let allow_cleanup_only = matches!(
+                    args.action,
+                    SandboxSubcommand::Destroy(_)
+                        | SandboxSubcommand::Drain(_)
+                        | SandboxSubcommand::Status(_)
+                );
                 let baseline = target_id_opt.as_deref().and_then(|id| all.get(id)).cloned();
                 for rec in all.into_values() {
+                    if rec.cleanup_only && !allow_cleanup_only {
+                        continue;
+                    }
                     let sid = rec.sandbox_id.clone();
                     let gpu_rt = rec.gpu_runtime;
                     router.register_sandbox_with_resources(
@@ -2589,7 +2604,14 @@ async fn run_sandbox_with_router_inner(
             let envelope = match envelope_res {
                 Ok(env) => env,
                 Err(err) => {
-                    let _ = flush_deferred_sink(state_store, deferred_sink).await;
+                    persist_failed_create_cleanup_record(
+                        state_store,
+                        router,
+                        &req,
+                        &err,
+                        deferred_sink,
+                    )
+                    .await;
                     return Err(err);
                 }
             };
@@ -2622,6 +2644,7 @@ async fn run_sandbox_with_router_inner(
                     resources: provisioned_resources,
                     drain_grace_secs: req.drain_grace_secs,
                     gpu_runtime,
+                    cleanup_only: false,
                 };
                 if let Some((deferred, real_sink)) = deferred_sink {
                     let staged = deferred.take_all();
@@ -2648,12 +2671,17 @@ async fn run_sandbox_with_router_inner(
             req.env = parse_secret_env_pairs(&exec_args.env_vars)?;
             req.timeout_ms = exec_args.timeout_ms;
 
-            let target_provider = resolve_target_provider(
-                router,
-                &exec_args.sandbox_id,
-                exec_args.provider.as_deref(),
-                fallback_explicit.as_deref(),
-            );
+            let target_provider = if baseline_record.as_ref().is_some_and(|r| r.cleanup_only) {
+                None
+            } else {
+                resolve_target_provider(
+                    router,
+                    &exec_args.sandbox_id,
+                    exec_args.provider.as_deref(),
+                    fallback_explicit.as_deref(),
+                    false,
+                )
+            };
             let mut envelope = match target_provider {
                 Some(provider_id) => {
                     router
@@ -2698,12 +2726,17 @@ async fn run_sandbox_with_router_inner(
                 contents,
             };
 
-            let target_provider = resolve_target_provider(
-                router,
-                &write_args.sandbox_id,
-                write_args.provider.as_deref(),
-                fallback_explicit.as_deref(),
-            );
+            let target_provider = if baseline_record.as_ref().is_some_and(|r| r.cleanup_only) {
+                None
+            } else {
+                resolve_target_provider(
+                    router,
+                    &write_args.sandbox_id,
+                    write_args.provider.as_deref(),
+                    fallback_explicit.as_deref(),
+                    false,
+                )
+            };
             let mut envelope = match target_provider {
                 Some(provider_id) => {
                     router
@@ -2733,12 +2766,17 @@ async fn run_sandbox_with_router_inner(
             format_outcome_envelope(&cli_env, args.format)
         }
         SandboxSubcommand::ReadFile(read_args) => {
-            let target_provider = resolve_target_provider(
-                router,
-                &read_args.sandbox_id,
-                read_args.provider.as_deref(),
-                fallback_explicit.as_deref(),
-            );
+            let target_provider = if baseline_record.as_ref().is_some_and(|r| r.cleanup_only) {
+                None
+            } else {
+                resolve_target_provider(
+                    router,
+                    &read_args.sandbox_id,
+                    read_args.provider.as_deref(),
+                    fallback_explicit.as_deref(),
+                    false,
+                )
+            };
             let mut envelope = match target_provider {
                 Some(provider_id) => {
                     router
@@ -2784,6 +2822,7 @@ async fn run_sandbox_with_router_inner(
                 &target_args.sandbox_id,
                 target_args.provider.as_deref(),
                 fallback_explicit.as_deref(),
+                true,
             );
             let mut envelope = match target_provider {
                 Some(provider_id) => {
@@ -2818,6 +2857,7 @@ async fn run_sandbox_with_router_inner(
                 &target_args.sandbox_id,
                 target_args.provider.as_deref(),
                 fallback_explicit.as_deref(),
+                true,
             );
             let mut envelope = match target_provider {
                 Some(provider_id) => router.drain_on(&provider_id, &target_args.sandbox_id).await,
@@ -2853,6 +2893,7 @@ async fn run_sandbox_with_router_inner(
                 &target_args.sandbox_id,
                 target_args.provider.as_deref(),
                 fallback_explicit.as_deref(),
+                true,
             );
             let mut envelope = match target_provider {
                 Some(provider_id) => {
@@ -3464,17 +3505,105 @@ fn target_sandbox_id_from_action(action: &SandboxSubcommand) -> Option<&str> {
     }
 }
 
+async fn persist_failed_create_cleanup_record(
+    state_store: Option<&CliSandboxStateStore>,
+    router: &SandboxRouter,
+    req: &CreateSandboxRequest,
+    err: &HourglassError,
+    deferred_sink: Option<(&DeferredCliReceiptSink, &Arc<dyn ReceiptSink>)>,
+) {
+    if let (Some(store), Some(rcpt)) = (state_store, err.receipt()) {
+        if let Some(ref sid) = rcpt.sandbox_id {
+            if let Some(provider) = router.provider(&rcpt.provider) {
+                let retained = provider
+                    .current_gpu_runtime_state(sid)
+                    .is_some_and(|s| !s.destroyed)
+                    || provider.current_sandbox_resources(sid).is_some();
+                if retained {
+                    let cleanup_resources =
+                        provider.current_sandbox_resources(sid).unwrap_or_else(|| {
+                            let gpu =
+                                rcpt.resources
+                                    .gpu_count
+                                    .filter(|&c| c > 0)
+                                    .map(|count| GpuSpec {
+                                        model: rcpt.resources.gpu_model.clone(),
+                                        count,
+                                        min_vram_gb: req
+                                            .resources
+                                            .gpu
+                                            .as_ref()
+                                            .and_then(|g| g.min_vram_gb),
+                                    });
+                            ResourceSpec {
+                                vcpu: rcpt.resources.vcpu,
+                                memory_mb: rcpt.resources.memory_mb,
+                                disk_mb: req.resources.disk_mb,
+                                gpu,
+                            }
+                        });
+                    if provider.seed_known_sandbox(sid, rcpt.mode, &cleanup_resources) {
+                        if let Ok(lock) = store.lock_sandbox(sid).await {
+                            let record = PersistedSandboxRecord {
+                                sandbox_id: sid.clone(),
+                                provider_id: rcpt.provider.clone(),
+                                provider_instance_id: Some(sid.clone()),
+                                mode: rcpt.mode,
+                                resources: cleanup_resources,
+                                drain_grace_secs: req.drain_grace_secs,
+                                gpu_runtime: provider.current_gpu_runtime_state(sid),
+                                cleanup_only: true,
+                            };
+                            if let Some((deferred, real_sink)) = deferred_sink {
+                                let staged = deferred.take_all();
+                                if let Ok(pending) = store.commit_mutation_and_stage_receipts(
+                                    StoreMutation::Upsert(Box::new(record)),
+                                    &staged,
+                                ) {
+                                    drop(lock);
+                                    if !pending.is_empty() {
+                                        let _ = flush_store_outbox(store, real_sink).await;
+                                    }
+                                    return;
+                                }
+                            } else if store.upsert(record).is_ok() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let _ = flush_deferred_sink(state_store, deferred_sink).await;
+}
+
 fn resolve_target_provider(
     router: &SandboxRouter,
     sandbox_id: &str,
     explicit_flag: Option<&str>,
     fallback_explicit_default: Option<&str>,
+    allow_unregistered_cleanup: bool,
 ) -> Option<String> {
     if let Some(flag) = explicit_flag.map(str::trim).filter(|s| !s.is_empty()) {
         return Some(flag.to_string());
     }
     if router.owner_provider_id(sandbox_id).is_some() {
         return None;
+    }
+    if allow_unregistered_cleanup {
+        if let Some(pid) = router
+            .providers()
+            .iter()
+            .find(|p| {
+                p.current_gpu_runtime_state(sandbox_id)
+                    .is_some_and(|s| !s.destroyed)
+                    || p.current_sandbox_resources(sandbox_id).is_some()
+            })
+            .map(|p| p.provider_id().to_string())
+        {
+            return Some(pid);
+        }
     }
     fallback_explicit_default.map(str::to_string)
 }
@@ -5426,5 +5555,188 @@ mod tests {
             "concurrent outbox flushes must never duplicate JSONL receipts, got {} lines",
             jsonl_lines.len()
         );
+    }
+
+    #[tokio::test]
+    async fn stateless_cli_persists_cleanup_only_record_on_unconfirmed_create_cleanup_and_blocks_exec(
+    ) {
+        use std::sync::atomic::AtomicUsize;
+
+        const DTN_KEY: &str = "dtn_cli_orphan_key_99";
+        let server = MockServer::start().await;
+        let delete_calls = Arc::new(AtomicUsize::new(0));
+        let toolbox_calls = Arc::new(AtomicUsize::new(0));
+
+        Mock::given(method("POST"))
+            .and(path("/api/sandbox"))
+            .and(bearer_token(DTN_KEY))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": "dtn_cli_orphan_01",
+                "state": "started",
+                "cpu": 8.0,
+                "memory": 32.0,
+                "gpu": 1,
+                "gpuType": ["H100"]
+            })))
+            .mount(&server)
+            .await;
+
+        let del_counter = Arc::clone(&delete_calls);
+        Mock::given(method("DELETE"))
+            .and(path("/api/sandbox/dtn_cli_orphan_01"))
+            .and(bearer_token(DTN_KEY))
+            .respond_with(move |_req: &WireRequest| {
+                let n = del_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                if n <= 3 {
+                    ResponseTemplate::new(503)
+                } else {
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({}))
+                }
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/sandbox/dtn_cli_orphan_01"))
+            .and(bearer_token(DTN_KEY))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        let tbx_counter = Arc::clone(&toolbox_calls);
+        Mock::given(method("POST"))
+            .and(path("/toolbox/dtn_cli_orphan_01/process/execute"))
+            .respond_with(move |_req: &WireRequest| {
+                tbx_counter.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "exitCode": 0, "result": "bad" }))
+            })
+            .mount(&server)
+            .await;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let ledger_path = tmp.path().join("orphan_cli.db");
+        let catalog = PricingCatalog::builtin().unwrap();
+        let uri = server.uri();
+
+        let run_cli = |args: SandboxCommandArgs| {
+            let ledger_path = ledger_path.clone();
+            let catalog = catalog.clone();
+            let uri = uri.clone();
+            async move {
+                let mut cfg = HourglassConfig::default();
+                cfg.providers.daytona.enabled = true;
+                cfg.providers.daytona.api_base_url = Some(format!("{uri}/api"));
+                cfg.providers.daytona.toolbox_base_url = Some(format!("{uri}/toolbox"));
+                let env_map =
+                    BTreeMap::from([("DAYTONA_API_KEY".to_string(), DTN_KEY.to_string())]);
+                let creds: Arc<dyn CredentialSource> = Arc::new(
+                    EnvConfigCredentialSource::with_env_map(cfg.clone(), env_map).unwrap(),
+                );
+                let daytona: Arc<dyn SandboxProvider> = Arc::new(
+                    DaytonaProvider::with_config(
+                        creds,
+                        cfg.providers.daytona,
+                        Some(catalog.clone()),
+                    )
+                    .with_teardown_poll_policy(2, Duration::from_millis(5)),
+                );
+                let real_sink: Arc<dyn ReceiptSink> =
+                    Arc::new(LocalLedgerSink::open(&ledger_path).unwrap());
+                let store = CliSandboxStateStore::from_ledger_path(&ledger_path).unwrap();
+                let deferred = Arc::new(DeferredCliReceiptSink::default());
+                let router = SandboxRouter::builder()
+                    .providers([daytona])
+                    .receipt_sink(Arc::clone(&deferred) as Arc<dyn ReceiptSink>)
+                    .pricing_catalog(catalog)
+                    .default_strategy(RoutingStrategySpec::Explicit {
+                        provider: "daytona".to_string(),
+                    })
+                    .build();
+                run_sandbox_with_router_inner(
+                    &args,
+                    &router,
+                    Some(&store),
+                    Some((&deferred, &real_sink)),
+                )
+                .await
+            }
+        };
+
+        let create_err = run_cli(SandboxCommandArgs {
+            format: EnvelopeOutputFormat::Json,
+            ledger: None,
+            action: SandboxSubcommand::Create(SandboxCreateArgs {
+                provider: Some("daytona".to_string()),
+                mode: CliWorkloadMode::Command,
+                image: "nvidia/cuda:12.6.0-base-ubuntu24.04".to_string(),
+                entrypoint: Vec::new(),
+                env_vars: Vec::new(),
+                egress: CliEgressMode::None,
+                egress_allowlist: Vec::new(),
+                vcpu: 8.0,
+                memory_mb: 32_768,
+                ttl_secs: 300,
+                drain_grace_secs: None,
+                min_isolation: None,
+                os: None,
+                gpu: Some("H100:2".to_string()),
+                min_vram_gb: None,
+            }),
+        })
+        .await
+        .expect_err("underprovisioned Daytona GPU create must fail");
+        assert_eq!(
+            create_err.failure_code(),
+            FailureCode::CapabilityUnsatisfied
+        );
+        assert_eq!(delete_calls.load(Ordering::SeqCst), 3);
+
+        let store = CliSandboxStateStore::from_ledger_path(&ledger_path).unwrap();
+        let rec = store
+            .get("dtn_cli_orphan_01")
+            .expect("cleanup_only record persisted");
+        assert!(rec.cleanup_only);
+        assert_eq!(rec.resources.gpu.as_ref().map(|g| g.count), Some(1));
+
+        // Fresh process `exec` MUST fail closed with SandboxNotFound even with `--provider daytona`.
+        let exec_err = run_cli(SandboxCommandArgs {
+            format: EnvelopeOutputFormat::Json,
+            ledger: None,
+            action: SandboxSubcommand::Exec(SandboxExecArgs {
+                sandbox_id: "dtn_cli_orphan_01".to_string(),
+                provider: Some("daytona".to_string()),
+                cwd: None,
+                env_vars: Vec::new(),
+                timeout_ms: None,
+                argv: vec!["echo".to_string(), "blocked".to_string()],
+            }),
+        })
+        .await
+        .expect_err("cleanup_only CLI record must reject exec");
+        assert!(matches!(
+            exec_err.config_error,
+            Some(ConfigErrorKind::SandboxNotFound { .. })
+        ));
+        assert_eq!(toolbox_calls.load(Ordering::SeqCst), 0);
+
+        // Fresh process `destroy` tears down Daytona orphan, settles cross-process 1x H100 uptime,
+        // and removes the cleanup_only record!
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let del_json = run_cli(SandboxCommandArgs {
+            format: EnvelopeOutputFormat::Json,
+            ledger: None,
+            action: SandboxSubcommand::Destroy(SandboxTargetArgs {
+                sandbox_id: "dtn_cli_orphan_01".to_string(),
+                provider: None,
+            }),
+        })
+        .await
+        .expect("CLI destroy tears down cleanup_only orphan");
+        let del_env: OutcomeEnvelope<CliDestroyAck> = serde_json::from_str(&del_json).unwrap();
+        assert!(del_env.data.destroyed);
+        assert_eq!(delete_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(del_env.receipt.resources.gpu_count, Some(1));
+        assert_eq!(del_env.receipt.resources.gpu_model.as_deref(), Some("H100"));
+        assert!(del_env.receipt.resources.gpu_seconds.unwrap_or(0.0) >= 0.15);
+        assert!(store.get("dtn_cli_orphan_01").is_none());
     }
 }

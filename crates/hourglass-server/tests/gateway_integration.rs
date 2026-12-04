@@ -1637,3 +1637,135 @@ async fn modal_gpu_sse_midstream_error_records_elapsed_gpu_seconds_and_sku_cost(
 
     server_task.abort();
 }
+
+#[tokio::test]
+async fn daytona_gateway_recovers_and_tears_down_unconfirmed_gpu_mismatch_orphan() {
+    use hourglass_core::adapters::daytona::DaytonaProvider;
+    use hourglass_core::{EnvConfigCredentialSource, GpuSpec, ResourceSpec};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use wiremock::matchers::{bearer_token, method, path};
+    use wiremock::{Mock, MockServer, Request as WireRequest, ResponseTemplate};
+
+    const DTN_KEY: &str = "dtn_gw_orphan_secret_88";
+    let upstream = MockServer::start().await;
+    let delete_calls = Arc::new(AtomicUsize::new(0));
+
+    Mock::given(method("POST"))
+        .and(path("/api/sandbox"))
+        .and(bearer_token(DTN_KEY))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": "dtn_gw_orphan_01",
+            "state": "started",
+            "cpu": 8.0,
+            "memory": 32.0,
+            "gpu": 1,
+            "gpuType": ["H100"]
+        })))
+        .mount(&upstream)
+        .await;
+
+    let del_counter = Arc::clone(&delete_calls);
+    Mock::given(method("DELETE"))
+        .and(path("/api/sandbox/dtn_gw_orphan_01"))
+        .and(bearer_token(DTN_KEY))
+        .respond_with(move |_req: &WireRequest| {
+            let n = del_counter.fetch_add(1, Ordering::SeqCst) + 1;
+            if n <= 3 {
+                ResponseTemplate::new(503).set_body_string("upstream delete 503")
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!({}))
+            }
+        })
+        .mount(&upstream)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/sandbox/dtn_gw_orphan_01"))
+        .and(bearer_token(DTN_KEY))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&upstream)
+        .await;
+
+    let mut cfg = HourglassConfig::default();
+    cfg.providers.daytona.enabled = true;
+    cfg.providers.daytona.api_base_url = Some(format!("{}/api", upstream.uri()));
+    cfg.providers.daytona.toolbox_base_url = Some(format!("{}/toolbox", upstream.uri()));
+    cfg.default_strategy = hourglass_core::RoutingStrategySpec::Explicit {
+        provider: "daytona".to_string(),
+    };
+    let creds = Arc::new(
+        EnvConfigCredentialSource::with_env_map(
+            cfg.clone(),
+            BTreeMap::from([("DAYTONA_API_KEY".to_string(), DTN_KEY.to_string())]),
+        )
+        .unwrap(),
+    );
+    let catalog = PricingCatalog::builtin().unwrap();
+    let daytona: Arc<dyn SandboxProvider> = Arc::new(
+        DaytonaProvider::with_config(creds, cfg.providers.daytona.clone(), Some(catalog.clone()))
+            .with_teardown_poll_policy(2, Duration::from_millis(5)),
+    );
+    let ledger = Arc::new(LocalLedgerSink::in_memory().unwrap());
+    let service = Arc::new(
+        GatewayService::with_ledger_and_providers(cfg, catalog, vec![daytona], Arc::clone(&ledger))
+            .unwrap(),
+    );
+
+    let (base_url, server_task) =
+        spawn_test_gateway(service, GatewayAuthConfig::unauthenticated()).await;
+    let client = reqwest::Client::new();
+
+    // 1. Request 2x H100; Daytona returns 1x H100 and fails all 3 inline cleanup DELETEs with 503.
+    let mut create_req = CreateSandboxApiRequest::command("nvidia/cuda:12.6.0-base-ubuntu24.04");
+    create_req.resources = ResourceSpec::new(8.0, 32_768).with_gpu(GpuSpec::new("H100", 2));
+    let create_resp = client
+        .post(format!("{base_url}/v1/sandboxes"))
+        .json(&create_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), 422);
+    let create_err: ApiErrorResponse = create_resp.json().await.unwrap();
+    assert_eq!(create_err.failure_code, FailureCode::CapabilityUnsatisfied);
+    let orphan_id = create_err
+        .receipt
+        .as_ref()
+        .and_then(|r| r.sandbox_id.clone())
+        .expect("422 receipt carries orphan sandbox_id");
+    assert_eq!(orphan_id, "dtn_gw_orphan_01");
+    assert_eq!(delete_calls.load(Ordering::SeqCst), 3);
+
+    // 2. Execution and file I/O against the rejected orphan remain blocked with 404.
+    let exec_resp = client
+        .post(format!("{base_url}/v1/sandboxes/{orphan_id}/exec"))
+        .json(&json!({ "argv": ["echo", "blocked"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exec_resp.status(), 404);
+
+    // 3. Gateway DELETE /v1/sandboxes/{id} contacts Daytona, confirms teardown, and meters 1x H100!
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let del_resp = client
+        .delete(format!("{base_url}/v1/sandboxes/{orphan_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), 200);
+    let del_env: OutcomeEnvelope<DestroyAck> = del_resp.json().await.unwrap();
+    assert!(del_env.data.destroyed);
+    assert_eq!(delete_calls.load(Ordering::SeqCst), 4);
+    assert_eq!(del_env.receipt.resources.gpu_count, Some(1));
+    assert_eq!(del_env.receipt.resources.gpu_model.as_deref(), Some("H100"));
+    assert!(del_env.receipt.resources.gpu_seconds.unwrap_or(0.0) >= 0.15);
+    assert!(del_env.receipt.cost.catalog_estimated_cost_usd > 0.0);
+
+    // 4. Subsequent DELETE returns 404 once teardown is confirmed.
+    let del_again = client
+        .delete(format!("{base_url}/v1/sandboxes/{orphan_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_again.status(), 404);
+
+    server_task.abort();
+}

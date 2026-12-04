@@ -608,6 +608,11 @@ impl GatewayService {
         &self,
         id: &str,
     ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError> {
+        if self.router.owner_provider_id(id).is_none() {
+            if let Some(provider_id) = self.find_unregistered_cleanup_owner(id) {
+                return self.router.status_on(&provider_id, id).await;
+            }
+        }
         self.router.status(id).await
     }
 
@@ -854,6 +859,11 @@ impl GatewayService {
         &self,
         id: &str,
     ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError> {
+        if self.router.owner_provider_id(id).is_none() {
+            if let Some(provider_id) = self.find_unregistered_cleanup_owner(id) {
+                return self.router.drain_on(&provider_id, id).await;
+            }
+        }
         self.router.drain(id).await
     }
 
@@ -863,11 +873,31 @@ impl GatewayService {
         id: &str,
     ) -> Result<OutcomeEnvelope<DestroyAck>, HourglassError> {
         let sandbox_id = id.to_string();
-        let outcome = self.router.destroy(id).await?;
+        let outcome = if self.router.owner_provider_id(id).is_none() {
+            if let Some(provider_id) = self.find_unregistered_cleanup_owner(id) {
+                self.router.destroy_on(&provider_id, id).await?
+            } else {
+                self.router.destroy(id).await?
+            }
+        } else {
+            self.router.destroy(id).await?
+        };
         Ok(outcome.map(|()| DestroyAck {
             sandbox_id,
             destroyed: true,
         }))
+    }
+
+    fn find_unregistered_cleanup_owner(&self, id: &str) -> Option<String> {
+        self.router
+            .providers()
+            .iter()
+            .find(|p| {
+                p.current_gpu_runtime_state(id)
+                    .is_some_and(|state| !state.destroyed)
+                    || p.current_sandbox_resources(id).is_some()
+            })
+            .map(|p| p.provider_id().to_string())
     }
 
     /// Queries per-`(provider, mode, measurement_vantage)` benchmark summaries from the active

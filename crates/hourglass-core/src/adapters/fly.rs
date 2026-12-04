@@ -15,6 +15,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
 use reqwest::{Client, Method, Response};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::adapters::common::resolve_provider_gpu_allocation_with_ceiling;
 use crate::config::{FlyProviderConfig, PricingCatalog, DEFAULT_PRICING_CATALOG_VERSION};
@@ -43,6 +44,9 @@ pub const DEFAULT_FLY_ORG_SLUG: &str = "personal";
 const DEFAULT_EXEC_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_DRAIN_GRACE_SECS: u64 = 15;
 const MAX_SCRUB_CLASSIFY_BYTES: usize = 512;
+const MAX_CLEANUP_ONLY_SESSIONS: usize = 1024;
+const CREATE_CLEANUP_INLINE_ATTEMPTS: usize = 3;
+const CREATE_CLEANUP_BG_ATTEMPTS: usize = 6;
 
 /// Fly Machine vCPU class (`"shared"` vs `"performance"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -225,6 +229,9 @@ struct FlySandboxSession {
     pre_drain_exit: Option<FlyEventIdentity>,
     created_at: Instant,
     last_billed_at: Instant,
+    cleanup_only: bool,
+    cleanup_nonce: Option<u128>,
+    cleanup_stopped_at: Option<Instant>,
 }
 
 struct DrainInFlightGuard<'a> {
@@ -394,12 +401,27 @@ pub struct FlyProvider {
     cpu_kind: FlyCpuKind,
     wait_timeout_secs: Option<u64>,
     max_resources: Option<ResourceSpec>,
-    sessions: RwLock<HashMap<String, FlySandboxSession>>,
+    sessions: Arc<RwLock<HashMap<String, FlySandboxSession>>>,
+    cleanup_tasks: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+impl Drop for FlyProvider {
+    fn drop(&mut self) {
+        if let Ok(mut tasks) = self.cleanup_tasks.lock() {
+            for handle in tasks.drain(..) {
+                handle.abort();
+            }
+        }
+    }
 }
 
 impl fmt::Debug for FlyProvider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let active_sessions = self.sessions.read().map(|g| g.len()).unwrap_or(0);
+        let active_sessions = self
+            .sessions
+            .read()
+            .map(|g| g.values().filter(|s| !s.cleanup_only).count())
+            .unwrap_or(0);
         f.debug_struct("FlyProvider")
             .field("provider_id", &PROVIDER_ID)
             .field("app_name", &self.config.app_name)
@@ -433,7 +455,8 @@ impl FlyProvider {
             cpu_kind: FlyCpuKind::Shared,
             wait_timeout_secs: None,
             max_resources: None,
-            sessions: RwLock::new(HashMap::new()),
+            sessions: Arc::new(RwLock::new(HashMap::new())),
+            cleanup_tasks: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -813,6 +836,56 @@ impl FlyProvider {
         })
     }
 
+    fn lookup_active_session(
+        &self,
+        sandbox_id: &str,
+        operation: SandboxOperation,
+    ) -> Result<FlySandboxSession, HourglassError> {
+        let step = match operation {
+            SandboxOperation::Exec => DiagnosticStep::Exec,
+            SandboxOperation::WriteFile | SandboxOperation::ReadFile => DiagnosticStep::FileIo,
+            _ => DiagnosticStep::Status,
+        };
+        let guard = self
+            .sessions
+            .read()
+            .map_err(|_| HourglassError::provider(PROVIDER_ID, FailureCode::InternalError, step))?;
+        match guard.get(sandbox_id) {
+            Some(s) if !s.cleanup_only => Ok(s.clone()),
+            Some(s) => {
+                let resources = s.resources.clone();
+                drop(guard);
+                let err = HourglassError::config(ConfigErrorKind::SandboxNotFound {
+                    provider_id: PROVIDER_ID.to_string(),
+                    sandbox_id: sandbox_id.to_string(),
+                });
+                Err(self.attach_failure_receipt(
+                    err,
+                    Some(sandbox_id.to_string()),
+                    WorkloadMode::Command,
+                    operation,
+                    &resources,
+                    ReceiptTimings::default(),
+                ))
+            }
+            None => {
+                drop(guard);
+                let err = HourglassError::config(ConfigErrorKind::SandboxNotFound {
+                    provider_id: PROVIDER_ID.to_string(),
+                    sandbox_id: sandbox_id.to_string(),
+                });
+                Err(self.attach_failure_receipt(
+                    err,
+                    Some(sandbox_id.to_string()),
+                    WorkloadMode::Command,
+                    operation,
+                    &ResourceSpec::default(),
+                    ReceiptTimings::default(),
+                ))
+            }
+        }
+    }
+
     async fn send_fly_request<B: Serialize + ?Sized>(
         &self,
         target: &ResolvedFlyTarget,
@@ -864,36 +937,150 @@ impl FlyProvider {
         app_name: &str,
         ephemeral_app: bool,
         machine_id: Option<&str>,
-    ) {
-        if let Some(mid) = machine_id {
-            if is_safe_url_segment(app_name) && is_safe_url_segment(mid) {
+    ) -> (bool, bool) {
+        let auth_header = Self::format_auth_header_value(&target.api_token);
+        let machine_ok = match machine_id {
+            Some(mid) if is_safe_url_segment(app_name) && is_safe_url_segment(mid) => {
                 let delete_machine_url = format!(
                     "{}/apps/{}/machines/{}?force=true",
                     target.api_base_url, app_name, mid
                 );
-                let _ = self
-                    .client
-                    .delete(&delete_machine_url)
-                    .header(
-                        reqwest::header::AUTHORIZATION,
-                        Self::format_auth_header_value(&target.api_token),
-                    )
-                    .send()
-                    .await;
+                confirm_fly_delete_with_retries(&self.client, &delete_machine_url, &auth_header)
+                    .await
             }
+            Some(_) => false,
+            None => true,
+        };
+
+        let app_ok = if ephemeral_app && is_safe_url_segment(app_name) {
+            let delete_app_url = format!("{}/apps/{}", target.api_base_url, app_name);
+            confirm_fly_delete_with_retries(&self.client, &delete_app_url, &auth_header).await
+        } else {
+            !ephemeral_app
+        };
+
+        (machine_ok || (ephemeral_app && app_ok), app_ok)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn retain_unconfirmed_cleanup_session(
+        &self,
+        sandbox_id: &str,
+        target: &ResolvedFlyTarget,
+        app_name: &str,
+        ephemeral_app: bool,
+        machine_id: &str,
+        mode: WorkloadMode,
+        resources: &ResourceSpec,
+        drain_grace_secs: Option<u64>,
+        started_at: Instant,
+        failed_at: Instant,
+        machine_already_deleted: bool,
+    ) {
+        let nonce = Uuid::new_v4().as_u128();
+        if let Ok(mut guard) = self.sessions.write() {
+            if guard.values().filter(|s| s.cleanup_only).count() >= MAX_CLEANUP_ONLY_SESSIONS
+                && !guard.contains_key(sandbox_id)
+            {
+                let evict_key = guard
+                    .iter()
+                    .find(|(_, s)| s.cleanup_only && s.cleanup_stopped_at.is_some())
+                    .or_else(|| guard.iter().find(|(_, s)| s.cleanup_only))
+                    .map(|(k, _)| k.clone());
+                if let Some(evict) = evict_key {
+                    guard.remove(&evict);
+                }
+            }
+            guard.insert(
+                sandbox_id.to_string(),
+                FlySandboxSession {
+                    app_name: app_name.to_string(),
+                    ephemeral_app,
+                    machine_id: machine_id.to_string(),
+                    mode,
+                    resources: resources.clone(),
+                    drain_grace_secs: drain_grace_secs.unwrap_or(DEFAULT_DRAIN_GRACE_SECS),
+                    draining: FlyDrainState::None,
+                    pre_drain_state: FlyDrainState::None,
+                    in_flight_drains: 0,
+                    observed_exit_count: 0,
+                    drain_exit_baseline: 0,
+                    observed_run_start: None,
+                    observed_latest_exit: None,
+                    drained_run_start: None,
+                    pre_drain_exit: None,
+                    created_at: started_at,
+                    last_billed_at: failed_at,
+                    cleanup_only: true,
+                    cleanup_nonce: Some(nonce),
+                    cleanup_stopped_at: machine_already_deleted.then_some(failed_at),
+                },
+            );
         }
 
-        if ephemeral_app && is_safe_url_segment(app_name) {
-            let delete_app_url = format!("{}/apps/{}", target.api_base_url, app_name);
-            let _ = self
-                .client
-                .delete(&delete_app_url)
-                .header(
-                    reqwest::header::AUTHORIZATION,
-                    Self::format_auth_header_value(&target.api_token),
-                )
-                .send()
-                .await;
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let client = self.client.clone();
+        let sessions = Arc::clone(&self.sessions);
+        let sid = sandbox_id.to_string();
+        let app = app_name.to_string();
+        let mid = machine_id.to_string();
+        let base = target.api_base_url.clone();
+        let auth_header = Self::format_auth_header_value(&target.api_token);
+        let handle = rt.spawn(async move {
+            let mut app_done = !ephemeral_app;
+            for attempt in 0..CREATE_CLEANUP_BG_ATTEMPTS {
+                let backoff_ms = (500u64 << attempt.min(3)).min(4_000);
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                let state = sessions.read().ok().and_then(|g| {
+                    g.get(&sid)
+                        .filter(|s| s.cleanup_only && s.cleanup_nonce == Some(nonce))
+                        .map(|s| s.cleanup_stopped_at.is_some())
+                });
+                let Some(mut machine_done) = state else {
+                    return;
+                };
+                if machine_done && app_done {
+                    return;
+                }
+                if !machine_done && is_safe_url_segment(&app) && is_safe_url_segment(&mid) {
+                    let del_machine = format!("{base}/apps/{app}/machines/{mid}?force=true");
+                    if confirm_fly_delete_once(&client, &del_machine, &auth_header).await {
+                        machine_done = true;
+                        let stopped_now = Instant::now();
+                        if let Ok(mut g) = sessions.write() {
+                            if let Some(s) = g.get_mut(&sid) {
+                                if s.cleanup_only && s.cleanup_nonce == Some(nonce) {
+                                    s.cleanup_stopped_at.get_or_insert(stopped_now);
+                                }
+                            }
+                        }
+                    }
+                }
+                if !app_done && is_safe_url_segment(&app) {
+                    let del_app = format!("{base}/apps/{app}");
+                    if confirm_fly_delete_once(&client, &del_app, &auth_header).await {
+                        app_done = true;
+                        machine_done = true;
+                        let stopped_now = Instant::now();
+                        if let Ok(mut g) = sessions.write() {
+                            if let Some(s) = g.get_mut(&sid) {
+                                if s.cleanup_only && s.cleanup_nonce == Some(nonce) {
+                                    s.cleanup_stopped_at.get_or_insert(stopped_now);
+                                }
+                            }
+                        }
+                    }
+                }
+                if machine_done && app_done {
+                    return;
+                }
+            }
+        });
+        if let Ok(mut tasks) = self.cleanup_tasks.lock() {
+            tasks.retain(|t| !t.is_finished());
+            tasks.push(handle);
         }
     }
 
@@ -926,6 +1113,45 @@ impl FlyProvider {
             .map_err(|_| HourglassError::provider(PROVIDER_ID, FailureCode::InternalError, step))?;
         Ok(parsed)
     }
+}
+
+async fn confirm_fly_delete_once(client: &Client, url: &str, auth_header: &str) -> bool {
+    let Ok(resp) = client
+        .delete(url)
+        .header(reqwest::header::AUTHORIZATION, auth_header)
+        .send()
+        .await
+    else {
+        return false;
+    };
+    let status = resp.status();
+    let _ = resp.bytes().await;
+    status.is_success() || status == reqwest::StatusCode::NOT_FOUND
+}
+
+async fn confirm_fly_delete_with_retries(client: &Client, url: &str, auth_header: &str) -> bool {
+    for attempt in 0..CREATE_CLEANUP_INLINE_ATTEMPTS {
+        if let Ok(resp) = client
+            .delete(url)
+            .header(reqwest::header::AUTHORIZATION, auth_header)
+            .send()
+            .await
+        {
+            let status = resp.status();
+            let code = status.as_u16();
+            let _ = resp.bytes().await;
+            if status.is_success() || status == reqwest::StatusCode::NOT_FOUND {
+                return true;
+            }
+            if !matches!(code, 408 | 429 | 500..=599) {
+                return false;
+            }
+        }
+        if attempt + 1 < CREATE_CLEANUP_INLINE_ATTEMPTS {
+            tokio::time::sleep(Duration::from_millis(50u64 << attempt)).await;
+        }
+    }
+    false
 }
 
 #[async_trait]
@@ -1186,7 +1412,8 @@ impl SandboxProvider for FlyProvider {
         {
             Ok(resp) => resp,
             Err(err) => {
-                self.best_effort_cleanup(&target, &app_name, ephemeral_app, None)
+                let _ = self
+                    .best_effort_cleanup(&target, &app_name, ephemeral_app, None)
                     .await;
                 let elapsed_ms = elapsed_ms_at_least_one(started_at, Instant::now());
                 return Err(self.attach_failure_receipt(
@@ -1206,7 +1433,8 @@ impl SandboxProvider for FlyProvider {
         let created_machine: FlyMachineWireResponse = match create_resp.json().await {
             Ok(parsed) => parsed,
             Err(_) => {
-                self.best_effort_cleanup(&target, &app_name, ephemeral_app, None)
+                let _ = self
+                    .best_effort_cleanup(&target, &app_name, ephemeral_app, None)
                     .await;
                 let elapsed_ms = elapsed_ms_at_least_one(started_at, Instant::now());
                 let err = HourglassError::provider(
@@ -1229,7 +1457,8 @@ impl SandboxProvider for FlyProvider {
         };
 
         if !is_safe_url_segment(&created_machine.id) {
-            self.best_effort_cleanup(&target, &app_name, ephemeral_app, None)
+            let _ = self
+                .best_effort_cleanup(&target, &app_name, ephemeral_app, None)
                 .await;
             let elapsed_ms = elapsed_ms_at_least_one(started_at, Instant::now());
             let err =
@@ -1255,14 +1484,31 @@ impl SandboxProvider for FlyProvider {
 
         if let Some(ref req_gpu) = allocated_gpu {
             if !fly_observed_gpu_satisfies_request(&created_machine, req_gpu) {
-                self.best_effort_cleanup(
-                    &target,
-                    &app_name,
-                    ephemeral_app,
-                    Some(&created_machine.id),
-                )
-                .await;
-                let elapsed_ms = elapsed_ms_at_least_one(started_at, Instant::now());
+                let (machine_deleted, app_deleted) = self
+                    .best_effort_cleanup(
+                        &target,
+                        &app_name,
+                        ephemeral_app,
+                        Some(&created_machine.id),
+                    )
+                    .await;
+                let failed_at = Instant::now();
+                if !(machine_deleted && app_deleted) {
+                    self.retain_unconfirmed_cleanup_session(
+                        &sandbox_id,
+                        &target,
+                        &app_name,
+                        ephemeral_app,
+                        &created_machine.id,
+                        req.mode,
+                        &provisioned_resources,
+                        req.drain_grace_secs,
+                        started_at,
+                        failed_at,
+                        machine_deleted,
+                    );
+                }
+                let elapsed_ms = elapsed_ms_at_least_one(started_at, failed_at);
                 let err = HourglassError::provider(
                     PROVIDER_ID,
                     FailureCode::CapabilityUnsatisfied,
@@ -1305,9 +1551,26 @@ impl SandboxProvider for FlyProvider {
             )
             .await
         {
-            self.best_effort_cleanup(&target, &app_name, ephemeral_app, Some(&created_machine.id))
+            let (machine_deleted, app_deleted) = self
+                .best_effort_cleanup(&target, &app_name, ephemeral_app, Some(&created_machine.id))
                 .await;
-            let elapsed_ms = elapsed_ms_at_least_one(started_at, Instant::now());
+            let failed_at = Instant::now();
+            if !(machine_deleted && app_deleted) {
+                self.retain_unconfirmed_cleanup_session(
+                    &sandbox_id,
+                    &target,
+                    &app_name,
+                    ephemeral_app,
+                    &created_machine.id,
+                    req.mode,
+                    &provisioned_resources,
+                    req.drain_grace_secs,
+                    started_at,
+                    failed_at,
+                    machine_deleted,
+                );
+            }
+            let elapsed_ms = elapsed_ms_at_least_one(started_at, failed_at);
             return Err(self.attach_failure_receipt(
                 err,
                 Some(sandbox_id),
@@ -1346,6 +1609,9 @@ impl SandboxProvider for FlyProvider {
             pre_drain_exit: initial_latest_exit,
             created_at: ready_at,
             last_billed_at: ready_at,
+            cleanup_only: false,
+            cleanup_nonce: None,
+            cleanup_stopped_at: None,
         };
 
         {
@@ -1384,7 +1650,7 @@ impl SandboxProvider for FlyProvider {
         sandbox_id: &str,
         req: &ExecRequest,
     ) -> Result<OutcomeEnvelope<ExecOutput>, HourglassError> {
-        let session = self.lookup_session(sandbox_id)?;
+        let session = self.lookup_active_session(sandbox_id, SandboxOperation::Exec)?;
         if session.mode != WorkloadMode::Command {
             let err = HourglassError::config(ConfigErrorKind::UnsupportedWorkloadMode {
                 provider_id: PROVIDER_ID.to_string(),
@@ -1499,7 +1765,7 @@ impl SandboxProvider for FlyProvider {
         sandbox_id: &str,
         req: &FileWriteRequest,
     ) -> Result<OutcomeEnvelope<()>, HourglassError> {
-        let session = self.lookup_session(sandbox_id)?;
+        let session = self.lookup_active_session(sandbox_id, SandboxOperation::WriteFile)?;
         if session.mode != WorkloadMode::Command {
             let err = HourglassError::config(ConfigErrorKind::UnsupportedWorkloadMode {
                 provider_id: PROVIDER_ID.to_string(),
@@ -1618,7 +1884,7 @@ impl SandboxProvider for FlyProvider {
         sandbox_id: &str,
         path: &str,
     ) -> Result<OutcomeEnvelope<FileReadResponse>, HourglassError> {
-        let session = self.lookup_session(sandbox_id)?;
+        let session = self.lookup_active_session(sandbox_id, SandboxOperation::ReadFile)?;
         if session.mode != WorkloadMode::Command {
             let err = HourglassError::config(ConfigErrorKind::UnsupportedWorkloadMode {
                 provider_id: PROVIDER_ID.to_string(),
@@ -1973,8 +2239,19 @@ impl SandboxProvider for FlyProvider {
                 )
             })?;
             if let Some(entry) = guard.get_mut(sandbox_id) {
-                let delta_ms = elapsed_ms_at_least_one(entry.last_billed_at, now);
-                entry.last_billed_at = now;
+                let delta_ms = match entry.cleanup_stopped_at {
+                    Some(stopped_at) if stopped_at <= entry.last_billed_at => 0,
+                    Some(stopped_at) => {
+                        let d = elapsed_ms_at_least_one(entry.last_billed_at, stopped_at);
+                        entry.last_billed_at = stopped_at;
+                        d
+                    }
+                    None => {
+                        let d = elapsed_ms_at_least_one(entry.last_billed_at, now);
+                        entry.last_billed_at = now;
+                        d
+                    }
+                };
                 let prior = entry.resources.clone();
                 let next = if let Some(obs) = merge_observed_fly_guest_resources(&machine, &prior) {
                     entry.resources = obs.clone();
@@ -2255,8 +2532,20 @@ impl SandboxProvider for FlyProvider {
         let (metered_ms, prior_drain_resources, drain_resources) = {
             if let Ok(mut guard) = self.sessions.write() {
                 if let Some(entry) = guard.get_mut(sandbox_id) {
-                    let delta_ms = elapsed_ms_at_least_one(entry.last_billed_at, now).max(drain_ms);
-                    entry.last_billed_at = now;
+                    let delta_ms = match entry.cleanup_stopped_at {
+                        Some(stopped_at) if stopped_at <= entry.last_billed_at => 0,
+                        Some(stopped_at) => {
+                            let d = elapsed_ms_at_least_one(entry.last_billed_at, stopped_at);
+                            entry.last_billed_at = stopped_at;
+                            d
+                        }
+                        None => {
+                            let d =
+                                elapsed_ms_at_least_one(entry.last_billed_at, now).max(drain_ms);
+                            entry.last_billed_at = now;
+                            d
+                        }
+                    };
                     let prior = entry.resources.clone();
                     let next = pre_drain_snap
                         .as_ref()
@@ -2395,10 +2684,12 @@ impl SandboxProvider for FlyProvider {
                 )
             })?;
             if let Some(removed) = guard.remove(sandbox_id) {
-                (
-                    elapsed_ms_at_least_one(removed.last_billed_at, now).max(teardown_ms),
-                    removed.resources,
-                )
+                let metered = match removed.cleanup_stopped_at {
+                    Some(stopped_at) if stopped_at <= removed.last_billed_at => 0,
+                    Some(stopped_at) => elapsed_ms_at_least_one(removed.last_billed_at, stopped_at),
+                    None => elapsed_ms_at_least_one(removed.last_billed_at, now).max(teardown_ms),
+                };
+                (metered, removed.resources)
             } else {
                 (teardown_ms, session.resources.clone())
             }
