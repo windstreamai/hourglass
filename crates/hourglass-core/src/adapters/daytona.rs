@@ -65,9 +65,6 @@ impl PartialDaytonaResources {
         match (self.gpu.as_mut(), newer.gpu) {
             (_, Some(None)) => self.gpu = Some(None),
             (Some(Some(existing_gpu)), Some(Some(mut newer_gpu))) => {
-                if newer_gpu.model.is_none() {
-                    newer_gpu.model = existing_gpu.model.clone();
-                }
                 if newer_gpu.min_vram_gb.is_none() {
                     newer_gpu.min_vram_gb = existing_gpu.min_vram_gb;
                 }
@@ -99,8 +96,16 @@ struct DaytonaSession {
     resources: ResourceSpec,
     partial_resources: PartialDaytonaResources,
     observed_resources: Option<ResourceSpec>,
-    created_at: Instant,
-    last_billed_at: Instant,
+    accumulated_active_ms: u64,
+    active_since: Option<Instant>,
+    last_billed_at: Option<Instant>,
+    paused_at: Option<Instant>,
+}
+
+fn duration_ms_between(start: Instant, end: Instant) -> u64 {
+    end.checked_duration_since(start)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// Daytona [`SandboxProvider`] implementation (`Linux`, `Container`, `Uptime`).
@@ -286,6 +291,137 @@ impl DaytonaProvider {
             .cloned()
     }
 
+    fn session_or_seeded(
+        &self,
+        sandbox_id: &str,
+        default_mode: WorkloadMode,
+    ) -> (Option<DaytonaSession>, WorkloadMode, ResourceSpec) {
+        let session = self.session(sandbox_id);
+        if let Some(ref s) = session {
+            return (session.clone(), s.mode, s.resources.clone());
+        }
+        if let Some((mode, res)) = self
+            .seeded_fallbacks
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(sandbox_id)
+            .cloned()
+        {
+            return (None, mode, res);
+        }
+        (None, default_mode, ResourceSpec::default())
+    }
+
+    fn record_active_operation_ms(
+        &self,
+        sandbox_id: &str,
+        op_started: Instant,
+        op_ms: u64,
+        had_session: bool,
+    ) -> u64 {
+        let now = Instant::now();
+        let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+        let Some(session) = guard.get_mut(sandbox_id) else {
+            return op_ms;
+        };
+        if !had_session {
+            if session.active_since.is_none() {
+                session.active_since = Some(op_started.min(now));
+            }
+            session.last_billed_at = Some(now);
+            return op_ms;
+        }
+        if session.active_since.is_some() {
+            let delta = session
+                .last_billed_at
+                .map(|t| duration_ms_between(t, now))
+                .unwrap_or(op_ms);
+            if session.last_billed_at.is_none_or(|t| now > t) {
+                session.last_billed_at = Some(now);
+            }
+            delta
+        } else if session.paused_at.is_some_and(|p| op_started < p) {
+            0
+        } else {
+            session.paused_at = None;
+            session.active_since = Some(op_started.min(now));
+            session.last_billed_at = Some(now);
+            op_ms
+        }
+    }
+
+    fn pause_session_on_drain(
+        &self,
+        sandbox_id: &str,
+        drain_ms: u64,
+        resources_spec: &ResourceSpec,
+    ) -> (Option<u64>, u64) {
+        let now = Instant::now();
+        let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.get_mut(sandbox_id) {
+            if let Some(since) = existing.active_since.take() {
+                existing.accumulated_active_ms = existing
+                    .accumulated_active_ms
+                    .saturating_add(duration_ms_between(since, now))
+                    .max(1);
+                existing.paused_at = Some(now);
+                let billed = existing
+                    .last_billed_at
+                    .take()
+                    .map(|t| duration_ms_between(t, now))
+                    .unwrap_or(drain_ms);
+                (Some(existing.accumulated_active_ms), billed)
+            } else {
+                existing.last_billed_at = None;
+                if existing.paused_at.is_none() {
+                    existing.paused_at = Some(now);
+                }
+                (Some(existing.accumulated_active_ms.max(1)), 0)
+            }
+        } else {
+            guard.insert(
+                sandbox_id.to_string(),
+                DaytonaSession {
+                    mode: WorkloadMode::Worker,
+                    toolbox_base_url: None,
+                    resources: resources_spec.clone(),
+                    partial_resources: PartialDaytonaResources::default(),
+                    observed_resources: None,
+                    accumulated_active_ms: drain_ms.max(1),
+                    active_since: None,
+                    last_billed_at: None,
+                    paused_at: Some(now),
+                },
+            );
+            (Some(drain_ms.max(1)), drain_ms)
+        }
+    }
+
+    fn finish_session_teardown_ms(&self, sandbox_id: &str, teardown_ms: u64) -> u64 {
+        let now = Instant::now();
+        let removed = self
+            .sessions
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(sandbox_id);
+        self.seeded_fallbacks
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(sandbox_id);
+        match removed {
+            Some(s) => {
+                if s.active_since.is_some() {
+                    s.last_billed_at
+                        .map(|t| duration_ms_between(t, now))
+                        .unwrap_or(teardown_ms)
+                } else {
+                    0
+                }
+            }
+            None => teardown_ms,
+        }
+    }
+
     async fn ensure_session(
         &self,
         sandbox_id: &str,
@@ -374,14 +510,18 @@ impl DaytonaProvider {
         }
 
         let now = Instant::now();
+        let state = map_daytona_state(parsed.state.as_deref());
+        let is_inactive = matches!(state, SandboxState::Stopped | SandboxState::Failed);
         let recovered = DaytonaSession {
             mode: fallback_mode,
             toolbox_base_url: toolbox_base_url.clone(),
             resources: metered_resources,
             partial_resources: parsed_partial.clone(),
             observed_resources,
-            created_at: now,
-            last_billed_at: now,
+            accumulated_active_ms: 0,
+            active_since: (!is_inactive).then_some(now),
+            last_billed_at: (!is_inactive).then_some(now),
+            paused_at: is_inactive.then_some(now),
         };
 
         let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
@@ -564,17 +704,19 @@ struct DaytonaGetResponse {
 }
 
 fn daytona_gpu_type_to_canonical(raw: &str) -> Option<&'static str> {
-    let norm = raw.trim().to_ascii_uppercase().replace('_', "-");
-    match norm.as_str() {
-        "T4" | "NVIDIA-T4" => Some("T4"),
-        "L4" | "NVIDIA-L4" => Some("L4"),
-        "A10" | "A10G" | "NVIDIA-A10G" => Some("A10G"),
-        "RTX-4090" | "RTX4090" | "NVIDIA-RTX-4090" => Some("RTX-4090"),
-        "L40S" | "NVIDIA-L40S" => Some("L40S"),
-        "A100" | "A100-40GB" | "A100-PCIE-40GB" => Some("A100-40GB"),
-        "A100-80GB" | "A100-SXM4-80GB" | "A100-SXM-80GB" => Some("A100-80GB"),
-        "H100" | "H100-80GB" | "NVIDIA-H100" => Some("H100"),
-        "RTX-PRO-6000" | "RTXPRO6000" => Some("RTX-PRO-6000"),
+    if !crate::types::is_safe_gpu_model_id(raw.trim()) {
+        return None;
+    }
+    match canonicalize_gpu_model(raw).as_str() {
+        "T4" => Some("T4"),
+        "L4" => Some("L4"),
+        "A10G" => Some("A10G"),
+        "RTX-4090" => Some("RTX-4090"),
+        "L40S" => Some("L40S"),
+        "A100-40GB" => Some("A100-40GB"),
+        "A100-80GB" => Some("A100-80GB"),
+        "H100" => Some("H100"),
+        "RTX-PRO-6000" => Some("RTX-PRO-6000"),
         _ => None,
     }
 }
@@ -590,28 +732,19 @@ fn daytona_observed_gpu_satisfies_request(
         }
     }
     if let Some(types) = observed_types.filter(|list| list.iter().any(|s| !s.trim().is_empty())) {
-        match types.iter().find_map(|s| daytona_gpu_type_to_canonical(s)) {
-            Some(obs_canon) => {
-                if let Some(ref wanted) = req_gpu.model {
-                    if canonicalize_gpu_model(wanted) != obs_canon {
-                        return false;
-                    }
-                }
-                if let (Some(req_vram), Some(obs_vram)) =
-                    (req_gpu.min_vram_gb, known_gpu_model_vram_gb(obs_canon))
-                {
-                    if obs_vram < req_vram {
-                        return false;
-                    }
-                }
+        let Some(obs_canon) = types.iter().find_map(|s| daytona_gpu_type_to_canonical(s)) else {
+            return false;
+        };
+        if let Some(ref wanted) = req_gpu.model {
+            if canonicalize_gpu_model(wanted) != obs_canon {
+                return false;
             }
-            None => {
-                // Unrecognized upstream `gpuType` strings are scrubbed and fall back to the
-                // canonical requested SKU when `observed_count` positively confirmed GPU allocation;
-                // if `observed_count` was also absent, fail closed.
-                if observed_count.is_none() {
-                    return false;
-                }
+        }
+        if let (Some(req_vram), Some(obs_vram)) =
+            (req_gpu.min_vram_gb, known_gpu_model_vram_gb(obs_canon))
+        {
+            if obs_vram < req_vram {
+                return false;
             }
         }
     }
@@ -642,13 +775,19 @@ fn parse_partial_daytona_resources(
             .map(|g| (g * 1024.0).round() as u64)
             .filter(|&d| d > 0)
     });
+    let has_explicit_gpu_types =
+        gpu_types.is_some_and(|list| list.iter().any(|s| !s.trim().is_empty()));
     let observed_model = gpu_types
         .and_then(|list| list.iter().find_map(|s| daytona_gpu_type_to_canonical(s)))
         .map(str::to_string);
     let parsed_gpu = match gpu_count {
         Some(0) => Some(None),
         Some(count) => Some(Some(GpuSpec {
-            model: observed_model.or_else(|| fallback_gpu.and_then(|g| g.model.clone())),
+            model: if has_explicit_gpu_types {
+                observed_model
+            } else {
+                fallback_gpu.and_then(|g| g.model.clone())
+            },
             count,
             min_vram_gb: fallback_gpu.and_then(|g| g.min_vram_gb),
         })),
@@ -758,6 +897,7 @@ impl SandboxProvider for DaytonaProvider {
             ));
         }
 
+        let caller_requested_gpu = crate::types::resolve_requested_gpu(req).ok().flatten();
         let allocated_gpu = resolve_provider_gpu_allocation(
             &self.capabilities,
             BillingModel::Uptime,
@@ -874,7 +1014,7 @@ impl SandboxProvider for DaytonaProvider {
             metered_resources.gpu = explicit.clone();
         }
 
-        if let Some(ref req_gpu) = allocated_gpu {
+        if let Some(req_gpu) = caller_requested_gpu.as_ref().or(allocated_gpu.as_ref()) {
             if !daytona_observed_gpu_satisfies_request(
                 req_gpu,
                 created.gpu,
@@ -915,8 +1055,10 @@ impl SandboxProvider for DaytonaProvider {
                     resources: metered_resources.clone(),
                     partial_resources: created_partial,
                     observed_resources,
-                    created_at: now,
-                    last_billed_at: now,
+                    accumulated_active_ms: 0,
+                    active_since: Some(now),
+                    last_billed_at: Some(now),
+                    paused_at: None,
                 },
             );
 
@@ -949,20 +1091,21 @@ impl SandboxProvider for DaytonaProvider {
         sandbox_id: &str,
         req: &ExecRequest,
     ) -> Result<OutcomeEnvelope<ExecOutput>, HourglassError> {
-        let session = self.session(sandbox_id);
-        let resources_spec = session
-            .as_ref()
-            .map(|s| s.resources.clone())
-            .unwrap_or_default();
-        if let Some(s) = &session {
-            if s.mode != WorkloadMode::Command {
-                return Err(HourglassError::config(
-                    ConfigErrorKind::UnsupportedWorkloadMode {
-                        provider_id: PROVIDER_ID.to_string(),
-                        mode: WorkloadMode::Command,
-                    },
-                ));
-            }
+        let (session, known_mode, resources_spec) =
+            self.session_or_seeded(sandbox_id, WorkloadMode::Command);
+        let had_session = session.is_some();
+        if known_mode != WorkloadMode::Command {
+            let err = HourglassError::config(ConfigErrorKind::UnsupportedWorkloadMode {
+                provider_id: PROVIDER_ID.to_string(),
+                mode: WorkloadMode::Command,
+            });
+            return Err(self.attach_failure_receipt(
+                err,
+                Some(sandbox_id.to_string()),
+                known_mode,
+                SandboxOperation::Exec,
+                &resources_spec,
+            ));
         }
         require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Exec).map_err(|err| {
             self.attach_failure_receipt(
@@ -1023,21 +1166,58 @@ impl SandboxProvider for DaytonaProvider {
             .send()
             .await
             .map_err(|err| {
+                let exec_ms = elapsed_ms(started).max(1);
+                let metered_ms = if err.is_connect() {
+                    0
+                } else {
+                    self.record_active_operation_ms(sandbox_id, started, exec_ms, had_session)
+                };
                 let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Exec);
-                self.attach_failure_receipt(
-                    hg_err,
+                let timings = if err.is_connect() {
+                    ReceiptTimings::default()
+                } else {
+                    ReceiptTimings {
+                        exec_ms: Some(exec_ms),
+                        ..ReceiptTimings::default()
+                    }
+                };
+                let rcpt = self.make_receipt(
                     Some(sandbox_id.to_string()),
                     WorkloadMode::Command,
                     SandboxOperation::Exec,
+                    false,
                     &resources_spec,
-                )
+                    metered_ms,
+                    timings,
+                    hg_err.to_receipt_outcome(),
+                );
+                hg_err.with_receipt(rcpt)
             })?;
 
         if !response.status().is_success() {
             let code = response.status().as_u16();
             let _ = response.bytes().await;
+            let exec_ms = elapsed_ms(started).max(1);
             let hg_err =
                 map_upstream_http_status(PROVIDER_ID, code, Some(sandbox_id), DiagnosticStep::Exec);
+            if code >= 500 {
+                let metered_ms =
+                    self.record_active_operation_ms(sandbox_id, started, exec_ms, had_session);
+                let rcpt = self.make_receipt(
+                    Some(sandbox_id.to_string()),
+                    WorkloadMode::Command,
+                    SandboxOperation::Exec,
+                    false,
+                    &resources_spec,
+                    metered_ms,
+                    ReceiptTimings {
+                        exec_ms: Some(exec_ms),
+                        ..ReceiptTimings::default()
+                    },
+                    hg_err.to_receipt_outcome(),
+                );
+                return Err(hg_err.with_receipt(rcpt));
+            }
             return Err(self.attach_failure_receipt(
                 hg_err,
                 Some(sandbox_id.to_string()),
@@ -1048,20 +1228,31 @@ impl SandboxProvider for DaytonaProvider {
         }
 
         let parsed: DaytonaProcessExecResponse = response.json().await.map_err(|_| {
+            let exec_ms = elapsed_ms(started).max(1);
+            let metered_ms =
+                self.record_active_operation_ms(sandbox_id, started, exec_ms, had_session);
             let err = HourglassError::provider(
                 PROVIDER_ID,
                 FailureCode::Provider5xx,
                 DiagnosticStep::Exec,
             );
-            self.attach_failure_receipt(
-                err,
+            let rcpt = self.make_receipt(
                 Some(sandbox_id.to_string()),
                 WorkloadMode::Command,
                 SandboxOperation::Exec,
+                false,
                 &resources_spec,
-            )
+                metered_ms,
+                ReceiptTimings {
+                    exec_ms: Some(exec_ms),
+                    ..ReceiptTimings::default()
+                },
+                err.to_receipt_outcome(),
+            );
+            err.with_receipt(rcpt)
         })?;
         let exec_ms = elapsed_ms(started).max(1);
+        let metered_ms = self.record_active_operation_ms(sandbox_id, started, exec_ms, had_session);
 
         let output = ExecOutput {
             exit_code: parsed.exit_code,
@@ -1078,7 +1269,7 @@ impl SandboxProvider for DaytonaProvider {
             SandboxOperation::Exec,
             false,
             &resources_spec,
-            exec_ms,
+            metered_ms,
             timings,
             ReceiptOutcome::success(),
         );
@@ -1090,11 +1281,22 @@ impl SandboxProvider for DaytonaProvider {
         sandbox_id: &str,
         req: &FileWriteRequest,
     ) -> Result<OutcomeEnvelope<()>, HourglassError> {
-        let session = self.session(sandbox_id);
-        let resources_spec = session
-            .as_ref()
-            .map(|s| s.resources.clone())
-            .unwrap_or_default();
+        let (session, known_mode, resources_spec) =
+            self.session_or_seeded(sandbox_id, WorkloadMode::Command);
+        let had_session = session.is_some();
+        if known_mode != WorkloadMode::Command {
+            let err = HourglassError::config(ConfigErrorKind::UnsupportedWorkloadMode {
+                provider_id: PROVIDER_ID.to_string(),
+                mode: WorkloadMode::Command,
+            });
+            return Err(self.attach_failure_receipt(
+                err,
+                Some(sandbox_id.to_string()),
+                known_mode,
+                SandboxOperation::WriteFile,
+                &resources_spec,
+            ));
+        }
         let (canonical_path, _rel) =
             normalize_workspace_path(&req.path, PROVIDER_ID).map_err(|err| {
                 self.attach_failure_receipt(
@@ -1157,25 +1359,62 @@ impl SandboxProvider for DaytonaProvider {
             .send()
             .await
             .map_err(|err| {
+                let file_io_ms = elapsed_ms(started).max(1);
+                let metered_ms = if err.is_connect() {
+                    0
+                } else {
+                    self.record_active_operation_ms(sandbox_id, started, file_io_ms, had_session)
+                };
                 let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::FileIo);
-                self.attach_failure_receipt(
-                    hg_err,
+                let timings = if err.is_connect() {
+                    ReceiptTimings::default()
+                } else {
+                    ReceiptTimings {
+                        file_io_ms: Some(file_io_ms),
+                        ..ReceiptTimings::default()
+                    }
+                };
+                let rcpt = self.make_receipt(
                     Some(sandbox_id.to_string()),
                     WorkloadMode::Command,
                     SandboxOperation::WriteFile,
+                    false,
                     &resources_spec,
-                )
+                    metered_ms,
+                    timings,
+                    hg_err.to_receipt_outcome(),
+                );
+                hg_err.with_receipt(rcpt)
             })?;
 
         if !response.status().is_success() {
             let code = response.status().as_u16();
             let _ = response.bytes().await;
+            let file_io_ms = elapsed_ms(started).max(1);
             let hg_err = map_upstream_http_status(
                 PROVIDER_ID,
                 code,
                 Some(sandbox_id),
                 DiagnosticStep::FileIo,
             );
+            if code >= 500 {
+                let metered_ms =
+                    self.record_active_operation_ms(sandbox_id, started, file_io_ms, had_session);
+                let rcpt = self.make_receipt(
+                    Some(sandbox_id.to_string()),
+                    WorkloadMode::Command,
+                    SandboxOperation::WriteFile,
+                    false,
+                    &resources_spec,
+                    metered_ms,
+                    ReceiptTimings {
+                        file_io_ms: Some(file_io_ms),
+                        ..ReceiptTimings::default()
+                    },
+                    hg_err.to_receipt_outcome(),
+                );
+                return Err(hg_err.with_receipt(rcpt));
+            }
             return Err(self.attach_failure_receipt(
                 hg_err,
                 Some(sandbox_id.to_string()),
@@ -1186,6 +1425,8 @@ impl SandboxProvider for DaytonaProvider {
         }
         let _ = response.bytes().await;
         let file_io_ms = elapsed_ms(started).max(1);
+        let metered_ms =
+            self.record_active_operation_ms(sandbox_id, started, file_io_ms, had_session);
         let timings = ReceiptTimings {
             file_io_ms: Some(file_io_ms),
             ..ReceiptTimings::default()
@@ -1196,7 +1437,7 @@ impl SandboxProvider for DaytonaProvider {
             SandboxOperation::WriteFile,
             false,
             &resources_spec,
-            file_io_ms,
+            metered_ms,
             timings,
             ReceiptOutcome::success(),
         );
@@ -1208,11 +1449,22 @@ impl SandboxProvider for DaytonaProvider {
         sandbox_id: &str,
         path: &str,
     ) -> Result<OutcomeEnvelope<FileReadResponse>, HourglassError> {
-        let session = self.session(sandbox_id);
-        let resources_spec = session
-            .as_ref()
-            .map(|s| s.resources.clone())
-            .unwrap_or_default();
+        let (session, known_mode, resources_spec) =
+            self.session_or_seeded(sandbox_id, WorkloadMode::Command);
+        let had_session = session.is_some();
+        if known_mode != WorkloadMode::Command {
+            let err = HourglassError::config(ConfigErrorKind::UnsupportedWorkloadMode {
+                provider_id: PROVIDER_ID.to_string(),
+                mode: WorkloadMode::Command,
+            });
+            return Err(self.attach_failure_receipt(
+                err,
+                Some(sandbox_id.to_string()),
+                known_mode,
+                SandboxOperation::ReadFile,
+                &resources_spec,
+            ));
+        }
         let (canonical_path, _rel) =
             normalize_workspace_path(path, PROVIDER_ID).map_err(|err| {
                 self.attach_failure_receipt(
@@ -1268,25 +1520,62 @@ impl SandboxProvider for DaytonaProvider {
             .send()
             .await
             .map_err(|err| {
+                let file_io_ms = elapsed_ms(started).max(1);
+                let metered_ms = if err.is_connect() {
+                    0
+                } else {
+                    self.record_active_operation_ms(sandbox_id, started, file_io_ms, had_session)
+                };
                 let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::FileIo);
-                self.attach_failure_receipt(
-                    hg_err,
+                let timings = if err.is_connect() {
+                    ReceiptTimings::default()
+                } else {
+                    ReceiptTimings {
+                        file_io_ms: Some(file_io_ms),
+                        ..ReceiptTimings::default()
+                    }
+                };
+                let rcpt = self.make_receipt(
                     Some(sandbox_id.to_string()),
                     WorkloadMode::Command,
                     SandboxOperation::ReadFile,
+                    false,
                     &resources_spec,
-                )
+                    metered_ms,
+                    timings,
+                    hg_err.to_receipt_outcome(),
+                );
+                hg_err.with_receipt(rcpt)
             })?;
 
         if !response.status().is_success() {
             let code = response.status().as_u16();
             let _ = response.bytes().await;
+            let file_io_ms = elapsed_ms(started).max(1);
             let hg_err = map_upstream_http_status(
                 PROVIDER_ID,
                 code,
                 Some(sandbox_id),
                 DiagnosticStep::FileIo,
             );
+            if code >= 500 {
+                let metered_ms =
+                    self.record_active_operation_ms(sandbox_id, started, file_io_ms, had_session);
+                let rcpt = self.make_receipt(
+                    Some(sandbox_id.to_string()),
+                    WorkloadMode::Command,
+                    SandboxOperation::ReadFile,
+                    false,
+                    &resources_spec,
+                    metered_ms,
+                    ReceiptTimings {
+                        file_io_ms: Some(file_io_ms),
+                        ..ReceiptTimings::default()
+                    },
+                    hg_err.to_receipt_outcome(),
+                );
+                return Err(hg_err.with_receipt(rcpt));
+            }
             return Err(self.attach_failure_receipt(
                 hg_err,
                 Some(sandbox_id.to_string()),
@@ -1300,17 +1589,29 @@ impl SandboxProvider for DaytonaProvider {
             .bytes()
             .await
             .map_err(|err| {
+                let file_io_ms = elapsed_ms(started).max(1);
+                let metered_ms =
+                    self.record_active_operation_ms(sandbox_id, started, file_io_ms, had_session);
                 let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::FileIo);
-                self.attach_failure_receipt(
-                    hg_err,
+                let rcpt = self.make_receipt(
                     Some(sandbox_id.to_string()),
                     WorkloadMode::Command,
                     SandboxOperation::ReadFile,
+                    false,
                     &resources_spec,
-                )
+                    metered_ms,
+                    ReceiptTimings {
+                        file_io_ms: Some(file_io_ms),
+                        ..ReceiptTimings::default()
+                    },
+                    hg_err.to_receipt_outcome(),
+                );
+                hg_err.with_receipt(rcpt)
             })?
             .to_vec();
         let file_io_ms = elapsed_ms(started).max(1);
+        let metered_ms =
+            self.record_active_operation_ms(sandbox_id, started, file_io_ms, had_session);
         let timings = ReceiptTimings {
             file_io_ms: Some(file_io_ms),
             ..ReceiptTimings::default()
@@ -1321,7 +1622,7 @@ impl SandboxProvider for DaytonaProvider {
             SandboxOperation::ReadFile,
             false,
             &resources_spec,
-            file_io_ms,
+            metered_ms,
             timings,
             ReceiptOutcome::success(),
         );
@@ -1444,6 +1745,7 @@ impl SandboxProvider for DaytonaProvider {
             .map(|u| u.trim().trim_end_matches('/').to_string())
             .filter(|u| !u.is_empty());
         let state = map_daytona_state(parsed.state.as_deref());
+        let is_inactive = matches!(state, SandboxState::Stopped | SandboxState::Failed);
         let now = Instant::now();
         let (known_resources, metered_resources, active_ms, metered_ms) = {
             let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
@@ -1459,23 +1761,46 @@ impl SandboxProvider for DaytonaProvider {
                 if existing.toolbox_base_url.is_none() {
                     existing.toolbox_base_url = recovered_toolbox;
                 }
-                let active_ms = now
-                    .checked_duration_since(existing.created_at)
-                    .map(|d| (d.as_millis() as u64).max(1))
-                    .unwrap_or(1);
-                let delta_ms = if matches!(
-                    state,
-                    SandboxState::Running | SandboxState::Pending | SandboxState::Draining
-                ) {
-                    let delta = now
-                        .checked_duration_since(existing.last_billed_at)
-                        .map(|d| d.as_millis() as u64)
-                        .unwrap_or(0);
-                    existing.last_billed_at = now;
-                    delta
-                } else {
-                    existing.last_billed_at = now;
-                    0
+                let (active_ms, delta_ms) = match (existing.active_since, is_inactive) {
+                    (Some(since), false) => {
+                        let active = existing
+                            .accumulated_active_ms
+                            .saturating_add(duration_ms_between(since, now))
+                            .max(1);
+                        let billed = existing
+                            .last_billed_at
+                            .map(|t| duration_ms_between(t, now))
+                            .unwrap_or(0);
+                        if existing.last_billed_at.is_none_or(|t| now > t) {
+                            existing.last_billed_at = Some(now);
+                        }
+                        (active, billed)
+                    }
+                    (Some(since), true) => {
+                        // Sandbox transitioned from active to Stopped/Failed since the last check:
+                        // meter the final active interval once, then close the active cursor so
+                        // subsequent terminal polls emit 0.
+                        let closed_active = existing
+                            .accumulated_active_ms
+                            .saturating_add(duration_ms_between(since, now))
+                            .max(1);
+                        let billed = existing
+                            .last_billed_at
+                            .take()
+                            .map(|t| duration_ms_between(t, now))
+                            .unwrap_or(0);
+                        existing.accumulated_active_ms = closed_active;
+                        existing.active_since = None;
+                        existing.paused_at = Some(now);
+                        (closed_active, billed)
+                    }
+                    (None, false) => {
+                        existing.paused_at = None;
+                        existing.active_since = Some(now);
+                        existing.last_billed_at = Some(now);
+                        (existing.accumulated_active_ms.max(1), 0)
+                    }
+                    (None, true) => (existing.accumulated_active_ms.max(1), 0),
                 };
                 (
                     existing.observed_resources.clone(),
@@ -1497,8 +1822,10 @@ impl SandboxProvider for DaytonaProvider {
                         resources: metered.clone(),
                         partial_resources: parsed_partial,
                         observed_resources: obs.clone(),
-                        created_at: now,
-                        last_billed_at: now,
+                        accumulated_active_ms: 0,
+                        active_since: (!is_inactive).then_some(now),
+                        last_billed_at: (!is_inactive).then_some(now),
+                        paused_at: is_inactive.then_some(now),
                     },
                 );
                 (obs, metered, 1, 0)
@@ -1612,19 +1939,22 @@ impl SandboxProvider for DaytonaProvider {
         }
         let _ = response.bytes().await;
         let drain_ms = elapsed_ms(started).max(1);
+        let (active_duration_ms, metered_ms) =
+            self.pause_session_on_drain(sandbox_id, drain_ms, &resources_spec);
         let status_out = SandboxStatus {
             sandbox_id: sandbox_id.to_string(),
             provider_id: PROVIDER_ID.to_string(),
             mode: WorkloadMode::Worker,
             state: SandboxState::Stopped,
             exit_code: None,
-            active_duration_ms: None,
+            active_duration_ms,
             failure_code: None,
             resources: known_resources,
             peak_memory_mb: None,
         };
         let timings = ReceiptTimings {
             drain_ms: Some(drain_ms),
+            active_duration_ms,
             ..ReceiptTimings::default()
         };
         let receipt = self.make_receipt(
@@ -1633,7 +1963,7 @@ impl SandboxProvider for DaytonaProvider {
             SandboxOperation::Drain,
             false,
             &resources_spec,
-            drain_ms,
+            metered_ms,
             timings,
             ReceiptOutcome::success(),
         );
@@ -1701,15 +2031,8 @@ impl SandboxProvider for DaytonaProvider {
             && (session.is_some() || seeded.is_some())
         {
             let _ = response.bytes().await;
-            self.sessions
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(sandbox_id);
-            self.seeded_fallbacks
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(sandbox_id);
             let teardown_ms = elapsed_ms(started).max(1);
+            let metered_ms = self.finish_session_teardown_ms(sandbox_id, 0);
             let timings = ReceiptTimings {
                 teardown_ms: Some(teardown_ms),
                 ..ReceiptTimings::default()
@@ -1720,7 +2043,7 @@ impl SandboxProvider for DaytonaProvider {
                 SandboxOperation::Destroy,
                 false,
                 &resources_spec,
-                teardown_ms,
+                metered_ms,
                 timings,
                 ReceiptOutcome::success(),
             );
@@ -1837,16 +2160,8 @@ impl SandboxProvider for DaytonaProvider {
             ));
         }
 
-        self.sessions
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(sandbox_id);
-        self.seeded_fallbacks
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(sandbox_id);
-
         let teardown_ms = elapsed_ms(started).max(1);
+        let metered_ms = self.finish_session_teardown_ms(sandbox_id, teardown_ms);
         let timings = ReceiptTimings {
             teardown_ms: Some(teardown_ms),
             ..ReceiptTimings::default()
@@ -1857,7 +2172,7 @@ impl SandboxProvider for DaytonaProvider {
             SandboxOperation::Destroy,
             false,
             &resources_spec,
-            teardown_ms,
+            metered_ms,
             timings,
             ReceiptOutcome::success(),
         );
@@ -2576,31 +2891,58 @@ mod tests {
 
     #[tokio::test]
     async fn daytona_provider_wires_gpu_type_and_scrubs_unrecognized_upstream_gpu_strings() {
-        let server = MockServer::start().await;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
-        struct GpuCreateCheck;
-        impl Respond for GpuCreateCheck {
+        let server = MockServer::start().await;
+        let delete_calls = Arc::new(AtomicUsize::new(0));
+        let create_attempt = Arc::new(AtomicUsize::new(0));
+
+        struct GpuCreateSequence(Arc<AtomicUsize>);
+        impl Respond for GpuCreateSequence {
             fn respond(&self, req: &WireRequest) -> ResponseTemplate {
                 let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
                 assert_eq!(body["gpu"], json!(2));
                 assert_eq!(body["gpuType"], json!(["A100-40GB"]));
-                ResponseTemplate::new(201).set_body_json(json!({
-                    "id": "dtn_gpu_01",
-                    "state": "started",
-                    "cpu": 8.0,
-                    "memory": 32.0,
-                    "gpu": 2,
-                    "gpuType": [DEFAULT_CANARY_SECRET]
-                }))
+                let n = self.0.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    ResponseTemplate::new(201).set_body_json(json!({
+                        "id": "dtn_gpu_bad_01",
+                        "state": "started",
+                        "cpu": 8.0,
+                        "memory": 32.0,
+                        "gpu": 2,
+                        "gpuType": [DEFAULT_CANARY_SECRET]
+                    }))
+                } else {
+                    ResponseTemplate::new(201).set_body_json(json!({
+                        "id": "dtn_gpu_01",
+                        "state": "started",
+                        "cpu": 8.0,
+                        "memory": 32.0,
+                        "gpu": 2,
+                        "gpuType": ["a100-40gb"]
+                    }))
+                }
+            }
+        }
+        struct DeleteCounter(Arc<AtomicUsize>);
+        impl Respond for DeleteCounter {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200)
             }
         }
 
         Mock::given(method("POST"))
             .and(path("/api/sandbox"))
-            .respond_with(GpuCreateCheck)
+            .respond_with(GpuCreateSequence(Arc::clone(&create_attempt)))
             .mount(&server)
             .await;
-
+        Mock::given(method("DELETE"))
+            .and(path("/api/sandbox/dtn_gpu_bad_01"))
+            .respond_with(DeleteCounter(Arc::clone(&delete_calls)))
+            .mount(&server)
+            .await;
         Mock::given(method("GET"))
             .and(path("/api/sandbox/dtn_gpu_01"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -2609,7 +2951,7 @@ mod tests {
                 "cpu": 8.0,
                 "memory": 32.0,
                 "gpu": 2,
-                "gpuType": ["a100-40gb"]
+                "gpuType": [DEFAULT_CANARY_SECRET]
             })))
             .mount(&server)
             .await;
@@ -2619,11 +2961,29 @@ mod tests {
         req.resources =
             ResourceSpec::new(8.0, 32_768).with_gpu(GpuSpec::any(2).with_min_vram_gb(40));
 
+        // 1. Unrecognized explicit `gpuType` on `create` fails closed, cleans up, scrubs the
+        //    unrecognized string, and leaves `gpu_model: None` on the 0ms rejection receipt.
+        let bad_err = provider
+            .create(&req)
+            .await
+            .expect_err("unrecognized explicit gpuType must fail closed");
+        assert_eq!(bad_err.failure_code(), FailureCode::CapabilityUnsatisfied);
+        assert_eq!(delete_calls.load(Ordering::SeqCst), 1);
+        assert_error_no_canary_leak(
+            &bad_err,
+            DEFAULT_CANARY_SECRET,
+            "daytona create unrecognized gpuType",
+        );
+        let bad_rcpt = bad_err.receipt().unwrap();
+        assert_eq!(bad_rcpt.resources.gpu_model, None);
+        assert_eq!(bad_rcpt.resources.gpu_count, Some(2));
+        assert_eq!(bad_rcpt.resources.gpu_seconds, Some(0.0));
+
+        // 2. Recognized canonical alias `a100-40gb` succeeds and prices as `A100-40GB`.
         let created = provider
             .create(&req)
             .await
             .expect("daytona selects A100-40GB for 40 GiB floor");
-        assert_no_canary_leak(&created, DEFAULT_CANARY_SECRET, "daytona create gpuType");
         assert_eq!(
             created.receipt.resources.gpu_model.as_deref(),
             Some("A100-40GB")
@@ -2632,14 +2992,25 @@ mod tests {
         assert!(created.receipt.resources.gpu_seconds.unwrap() > 0.0);
         assert!(created.receipt.cost.catalog_estimated_cost_usd > 0.0);
 
+        // 3. Subsequent `status` poll returning unrecognized `gpuType` scrubs `model` to `None`
+        //    rather than leaking the raw string or mislabeling it as `A100-40GB`.
         let st = provider.status("dtn_gpu_01").await.expect("daytona status");
+        assert_no_canary_leak(&st, DEFAULT_CANARY_SECRET, "daytona status gpuType");
         assert_eq!(
             st.data
                 .resources
                 .as_ref()
                 .and_then(|r| r.gpu.as_ref())
                 .and_then(|g| g.model.as_deref()),
-            Some("A100-40GB")
+            None
+        );
+        assert_eq!(
+            st.data
+                .resources
+                .as_ref()
+                .and_then(|r| r.gpu.as_ref())
+                .map(|g| g.count),
+            Some(2)
         );
     }
 
@@ -2787,5 +3158,133 @@ mod tests {
             None,
             "explicit upstream gpu: 0 must clear GPU allocation rather than retaining stale H100"
         );
+    }
+
+    #[tokio::test]
+    async fn daytona_provider_synchronizes_uptime_cursor_across_exec_status_terminal_transition_and_seeded_failures(
+    ) {
+        let server = MockServer::start().await;
+        let status_response = Arc::new(Mutex::new(json!({
+            "id": "dtn_cursor_01",
+            "state": "started",
+            "cpu": 8.0,
+            "memory": 32.0,
+            "gpu": 2,
+            "gpuType": ["H100"]
+        })));
+
+        struct DynamicStatus(Arc<Mutex<serde_json::Value>>);
+        impl Respond for DynamicStatus {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                ResponseTemplate::new(200).set_body_json(self.0.lock().unwrap().clone())
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path("/api/sandbox"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "id": "dtn_cursor_01",
+                "state": "started",
+                "cpu": 8.0,
+                "memory": 32.0,
+                "gpu": 2,
+                "gpuType": ["H100"]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/toolbox/dtn_cursor_01/process/execute"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(50))
+                    .set_body_json(json!({
+                        "exitCode": 0,
+                        "result": "ok\n"
+                    })),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/sandbox/dtn_cursor_01"))
+            .respond_with(DynamicStatus(Arc::clone(&status_response)))
+            .mount(&server)
+            .await;
+
+        let provider = daytona_for(&server.uri());
+
+        // 1. Pre-hydration validation failure on a seeded GPU sandbox retains seeded GPU metadata
+        //    with `gpu_seconds == Some(0.0)` instead of emitting default CPU-only resources.
+        assert!(provider.seed_known_sandbox(
+            "dtn_seeded_gpu_01",
+            WorkloadMode::Command,
+            &ResourceSpec::new(8.0, 32_768).with_gpu(GpuSpec::new("H100", 2)),
+        ));
+        let seeded_err = provider
+            .exec("dtn_seeded_gpu_01", &ExecRequest::new(Vec::<String>::new()))
+            .await
+            .expect_err("empty argv must fail validation before hydration");
+        let seeded_rcpt = seeded_err.receipt().unwrap();
+        assert_eq!(seeded_rcpt.resources.vcpu, 8.0);
+        assert_eq!(seeded_rcpt.resources.memory_mb, 32_768);
+        assert_eq!(seeded_rcpt.resources.gpu_model.as_deref(), Some("H100"));
+        assert_eq!(seeded_rcpt.resources.gpu_count, Some(2));
+        assert_eq!(seeded_rcpt.resources.gpu_seconds, Some(0.0));
+
+        // 2. `exec` advances `last_billed_at` so an immediate `status` poll does NOT double-charge
+        //    the 50ms `exec` interval.
+        let mut req = CreateSandboxRequest::command("nvidia/cuda:12.6.0-base-ubuntu24.04");
+        req.resources = ResourceSpec::new(8.0, 32_768).with_gpu(GpuSpec::new("H100", 2));
+        provider.create(&req).await.expect("create 2x H100");
+
+        let exec_out = provider
+            .exec("dtn_cursor_01", &ExecRequest::new(["nvidia-smi"]))
+            .await
+            .expect("exec on 2x H100");
+        let st_after_exec = provider
+            .status("dtn_cursor_01")
+            .await
+            .expect("status immediately after exec");
+        let exec_gpu_s = exec_out.receipt.resources.gpu_seconds.unwrap();
+        let st_gpu_s = st_after_exec.receipt.resources.gpu_seconds.unwrap();
+        let total_active_s = st_after_exec.data.active_duration_ms.unwrap() as f64 / 1000.0;
+        assert!(
+            exec_gpu_s >= 0.09,
+            "2x H100 over >=50ms exec should bill >=0.09 gpu_s, got {exec_gpu_s}"
+        );
+        assert!(
+            exec_gpu_s + st_gpu_s <= 2.0 * total_active_s + 0.015,
+            "exec ({exec_gpu_s}) + status ({st_gpu_s}) must not double-count active window ({})",
+            2.0 * total_active_s
+        );
+
+        // 3. Active -> `Stopped` transition bills the final active interval once, then freezes
+        //    subsequent terminal `status` polls at `0.0`.
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        *status_response.lock().unwrap() = json!({
+            "id": "dtn_cursor_01",
+            "state": "stopped",
+            "cpu": 8.0,
+            "memory": 32.0,
+            "gpu": 2,
+            "gpuType": ["H100"]
+        });
+        let st_stopped_1 = provider
+            .status("dtn_cursor_01")
+            .await
+            .expect("first stopped status");
+        assert_eq!(st_stopped_1.data.state, SandboxState::Stopped);
+        assert!(
+            st_stopped_1.receipt.resources.gpu_seconds.unwrap() >= 0.05,
+            "transition to Stopped must bill the final >=35ms active window once"
+        );
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let st_stopped_2 = provider
+            .status("dtn_cursor_01")
+            .await
+            .expect("second stopped status");
+        assert_eq!(st_stopped_2.data.state, SandboxState::Stopped);
+        assert_eq!(st_stopped_2.receipt.resources.gpu_seconds, Some(0.0));
+        assert_eq!(st_stopped_2.receipt.cost.catalog_estimated_cost_usd, 0.0);
     }
 }

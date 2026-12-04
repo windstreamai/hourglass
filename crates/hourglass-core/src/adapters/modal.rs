@@ -136,137 +136,9 @@ impl ModalProvider {
         req: &ExecRequest,
     ) -> Result<ModalExecEventStream, HourglassError> {
         let resources_spec = self.ensure_command_resources(sandbox_id)?;
-        require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Exec).map_err(|err| {
-            self.attach_failure_receipt(
-                err,
-                Some(sandbox_id.to_string()),
-                WorkloadMode::Command,
-                SandboxOperation::Exec,
-                &resources_spec,
-            )
-        })?;
-        validate_exec_argv(PROVIDER_ID, &req.argv).map_err(|err| {
-            self.attach_failure_receipt(
-                err,
-                Some(sandbox_id.to_string()),
-                WorkloadMode::Command,
-                SandboxOperation::Exec,
-                &resources_spec,
-            )
-        })?;
-        if req.timeout_ms == Some(0) {
-            let err = HourglassError::provider(
-                PROVIDER_ID,
-                FailureCode::ExecTimeout,
-                DiagnosticStep::Exec,
-            );
-            let rcpt = self.make_receipt(
-                Some(sandbox_id.to_string()),
-                WorkloadMode::Command,
-                SandboxOperation::Exec,
-                false,
-                ReceiptTimings {
-                    exec_ms: Some(0),
-                    ..ReceiptTimings::default()
-                },
-                &resources_spec,
-                0,
-                err.to_receipt_outcome(),
-            );
-            return Err(err.with_receipt(rcpt));
-        }
-
-        let (base_url, api_key, _app) = self.resolve_credentials(
-            Some(sandbox_id.to_string()),
-            WorkloadMode::Command,
-            SandboxOperation::Exec,
-            &resources_spec,
-        )?;
-
-        let url = format!("{base_url}/v1/sandbox/{sandbox_id}/exec");
-        let wire_body = ModalBridgeExecRequest {
-            argv: &req.argv,
-            cwd: req.cwd.as_deref(),
-            env: req.env.expose_for_guest_injection(),
-            timeout_ms: req.timeout_ms,
-        };
-
-        let mut builder = self
-            .client
-            .post(&url)
-            .bearer_auth(&api_key)
-            .header(reqwest::header::ACCEPT, "text/event-stream")
-            .json(&wire_body);
-
-        if let Some(timeout_ms) = req.timeout_ms {
-            builder = builder.timeout(Duration::from_millis(
-                timeout_ms.saturating_add(DEFAULT_HTTP_TIMEOUT_PADDING_MS),
-            ));
-        }
-
-        let started = std::time::Instant::now();
-        let response = builder.send().await.map_err(|err| {
-            let elapsed_ms = started.elapsed().as_millis() as u64;
-            let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Exec);
-            if err.is_connect() {
-                return self.attach_failure_receipt(
-                    hg_err,
-                    Some(sandbox_id.to_string()),
-                    WorkloadMode::Command,
-                    SandboxOperation::Exec,
-                    &resources_spec,
-                );
-            }
-            let rcpt = self.make_receipt(
-                Some(sandbox_id.to_string()),
-                WorkloadMode::Command,
-                SandboxOperation::Exec,
-                false,
-                ReceiptTimings {
-                    exec_ms: Some(elapsed_ms),
-                    ..ReceiptTimings::default()
-                },
-                &resources_spec,
-                elapsed_ms,
-                hg_err.to_receipt_outcome(),
-            );
-            hg_err.with_receipt(rcpt)
-        })?;
-
-        if !response.status().is_success() {
-            let status_code = response.status().as_u16();
-            let _ = response.bytes().await;
-            let elapsed_ms = started.elapsed().as_millis() as u64;
-            let hg_err = map_upstream_http_status(
-                PROVIDER_ID,
-                status_code,
-                Some(sandbox_id),
-                DiagnosticStep::Exec,
-            );
-            if status_code >= 500 {
-                let rcpt = self.make_receipt(
-                    Some(sandbox_id.to_string()),
-                    WorkloadMode::Command,
-                    SandboxOperation::Exec,
-                    false,
-                    ReceiptTimings {
-                        exec_ms: Some(elapsed_ms),
-                        ..ReceiptTimings::default()
-                    },
-                    &resources_spec,
-                    elapsed_ms,
-                    hg_err.to_receipt_outcome(),
-                );
-                return Err(hg_err.with_receipt(rcpt));
-            }
-            return Err(self.attach_failure_receipt(
-                hg_err,
-                Some(sandbox_id.to_string()),
-                WorkloadMode::Command,
-                SandboxOperation::Exec,
-                &resources_spec,
-            ));
-        }
+        let (response, _started) = self
+            .send_modal_exec_request(sandbox_id, req, &resources_spec, "text/event-stream")
+            .await?;
 
         let state = ModalSseState {
             byte_stream: response.bytes_stream(),
@@ -338,6 +210,150 @@ impl ModalProvider {
         });
 
         Ok(Box::pin(stream))
+    }
+
+    async fn send_modal_exec_request(
+        &self,
+        sandbox_id: &str,
+        req: &ExecRequest,
+        resources_spec: &ResourceSpec,
+        accept: &'static str,
+    ) -> Result<(reqwest::Response, std::time::Instant), HourglassError> {
+        require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Exec).map_err(|err| {
+            self.attach_failure_receipt(
+                err,
+                Some(sandbox_id.to_string()),
+                WorkloadMode::Command,
+                SandboxOperation::Exec,
+                resources_spec,
+            )
+        })?;
+        validate_exec_argv(PROVIDER_ID, &req.argv).map_err(|err| {
+            self.attach_failure_receipt(
+                err,
+                Some(sandbox_id.to_string()),
+                WorkloadMode::Command,
+                SandboxOperation::Exec,
+                resources_spec,
+            )
+        })?;
+        if req.timeout_ms == Some(0) {
+            let err = HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::ExecTimeout,
+                DiagnosticStep::Exec,
+            );
+            let rcpt = self.make_receipt(
+                Some(sandbox_id.to_string()),
+                WorkloadMode::Command,
+                SandboxOperation::Exec,
+                false,
+                ReceiptTimings {
+                    exec_ms: Some(0),
+                    ..ReceiptTimings::default()
+                },
+                resources_spec,
+                0,
+                err.to_receipt_outcome(),
+            );
+            return Err(err.with_receipt(rcpt));
+        }
+
+        let (base_url, api_key, _app) = self.resolve_credentials(
+            Some(sandbox_id.to_string()),
+            WorkloadMode::Command,
+            SandboxOperation::Exec,
+            resources_spec,
+        )?;
+
+        let url = format!("{base_url}/v1/sandbox/{sandbox_id}/exec");
+        let wire_body = ModalBridgeExecRequest {
+            argv: &req.argv,
+            cwd: req.cwd.as_deref(),
+            env: req.env.expose_for_guest_injection(),
+            timeout_ms: req.timeout_ms,
+        };
+
+        let mut builder = self
+            .client
+            .post(&url)
+            .bearer_auth(&api_key)
+            .header(reqwest::header::ACCEPT, accept)
+            .json(&wire_body);
+
+        if let Some(timeout_ms) = req.timeout_ms {
+            builder = builder.timeout(Duration::from_millis(
+                timeout_ms.saturating_add(DEFAULT_HTTP_TIMEOUT_PADDING_MS),
+            ));
+        }
+
+        let started = std::time::Instant::now();
+        let response = builder.send().await.map_err(|err| {
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Exec);
+            if err.is_connect() {
+                return self.attach_failure_receipt(
+                    hg_err,
+                    Some(sandbox_id.to_string()),
+                    WorkloadMode::Command,
+                    SandboxOperation::Exec,
+                    resources_spec,
+                );
+            }
+            self.attach_metered_exec_failure_receipt(hg_err, sandbox_id, resources_spec, elapsed_ms)
+        })?;
+
+        if !response.status().is_success() {
+            let status_code = response.status().as_u16();
+            let _ = response.bytes().await;
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            let hg_err = map_upstream_http_status(
+                PROVIDER_ID,
+                status_code,
+                Some(sandbox_id),
+                DiagnosticStep::Exec,
+            );
+            if status_code >= 500 {
+                return Err(self.attach_metered_exec_failure_receipt(
+                    hg_err,
+                    sandbox_id,
+                    resources_spec,
+                    elapsed_ms,
+                ));
+            }
+            return Err(self.attach_failure_receipt(
+                hg_err,
+                Some(sandbox_id.to_string()),
+                WorkloadMode::Command,
+                SandboxOperation::Exec,
+                resources_spec,
+            ));
+        }
+
+        Ok((response, started))
+    }
+
+    fn attach_metered_exec_failure_receipt(
+        &self,
+        err: HourglassError,
+        sandbox_id: &str,
+        resources_spec: &ResourceSpec,
+        elapsed_ms: u64,
+    ) -> HourglassError {
+        let rcpt = self.make_receipt(
+            Some(sandbox_id.to_string()),
+            WorkloadMode::Command,
+            SandboxOperation::Exec,
+            false,
+            ReceiptTimings {
+                exec_ms: Some(elapsed_ms),
+                ..ReceiptTimings::default()
+            },
+            resources_spec,
+            elapsed_ms,
+            err.to_receipt_outcome(),
+        );
+        err.with_receipt(rcpt)
     }
 
     fn resolve_credentials(
@@ -696,127 +712,50 @@ impl SandboxProvider for ModalProvider {
         req: &ExecRequest,
     ) -> Result<OutcomeEnvelope<ExecOutput>, HourglassError> {
         let resources_spec = self.ensure_command_resources(sandbox_id)?;
-        require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Exec).map_err(|err| {
-            self.attach_failure_receipt(
-                err,
-                Some(sandbox_id.to_string()),
-                WorkloadMode::Command,
-                SandboxOperation::Exec,
-                &resources_spec,
-            )
-        })?;
-        validate_exec_argv(PROVIDER_ID, &req.argv).map_err(|err| {
-            self.attach_failure_receipt(
-                err,
-                Some(sandbox_id.to_string()),
-                WorkloadMode::Command,
-                SandboxOperation::Exec,
-                &resources_spec,
-            )
-        })?;
-
-        let (base_url, api_key, _app) = self.resolve_credentials(
-            Some(sandbox_id.to_string()),
-            WorkloadMode::Command,
-            SandboxOperation::Exec,
-            &resources_spec,
-        )?;
-
-        let url = format!("{base_url}/v1/sandbox/{sandbox_id}/exec");
-        let wire_body = ModalBridgeExecRequest {
-            argv: &req.argv,
-            cwd: req.cwd.as_deref(),
-            env: req.env.expose_for_guest_injection(),
-            timeout_ms: req.timeout_ms,
-        };
-
-        let mut builder = self
-            .client
-            .post(&url)
-            .bearer_auth(&api_key)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .json(&wire_body);
-
-        if let Some(timeout_ms) = req.timeout_ms {
-            builder = builder.timeout(Duration::from_millis(
-                timeout_ms.saturating_add(DEFAULT_HTTP_TIMEOUT_PADDING_MS),
-            ));
-        }
-
-        let response = builder.send().await.map_err(|err| {
-            let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Exec);
-            self.attach_failure_receipt(
-                hg_err,
-                Some(sandbox_id.to_string()),
-                WorkloadMode::Command,
-                SandboxOperation::Exec,
-                &resources_spec,
-            )
-        })?;
-
-        if !response.status().is_success() {
-            let status_code = response.status().as_u16();
-            let _ = response.bytes().await;
-            let hg_err = map_upstream_http_status(
-                PROVIDER_ID,
-                status_code,
-                Some(sandbox_id),
-                DiagnosticStep::Exec,
-            );
-            return Err(self.attach_failure_receipt(
-                hg_err,
-                Some(sandbox_id.to_string()),
-                WorkloadMode::Command,
-                SandboxOperation::Exec,
-                &resources_spec,
-            ));
-        }
+        let (response, started) = self
+            .send_modal_exec_request(sandbox_id, req, &resources_spec, "application/json")
+            .await?;
 
         let parsed: ModalBridgeExecResponse = response.json().await.map_err(|_| {
+            let elapsed_ms = started.elapsed().as_millis() as u64;
             let err = HourglassError::provider(
                 PROVIDER_ID,
                 FailureCode::Provider5xx,
                 DiagnosticStep::Exec,
             );
-            self.attach_failure_receipt(
-                err,
-                Some(sandbox_id.to_string()),
-                WorkloadMode::Command,
-                SandboxOperation::Exec,
-                &resources_spec,
-            )
+            self.attach_metered_exec_failure_receipt(err, sandbox_id, &resources_spec, elapsed_ms)
         })?;
 
         let stdout = BASE64_STANDARD
             .decode(parsed.stdout_b64.as_bytes())
             .map_err(|_| {
+                let elapsed_ms = started.elapsed().as_millis() as u64;
                 let err = HourglassError::provider(
                     PROVIDER_ID,
                     FailureCode::Provider5xx,
                     DiagnosticStep::Exec,
                 );
-                self.attach_failure_receipt(
+                self.attach_metered_exec_failure_receipt(
                     err,
-                    Some(sandbox_id.to_string()),
-                    WorkloadMode::Command,
-                    SandboxOperation::Exec,
+                    sandbox_id,
                     &resources_spec,
+                    elapsed_ms,
                 )
             })?;
         let stderr = BASE64_STANDARD
             .decode(parsed.stderr_b64.as_bytes())
             .map_err(|_| {
+                let elapsed_ms = started.elapsed().as_millis() as u64;
                 let err = HourglassError::provider(
                     PROVIDER_ID,
                     FailureCode::Provider5xx,
                     DiagnosticStep::Exec,
                 );
-                self.attach_failure_receipt(
+                self.attach_metered_exec_failure_receipt(
                     err,
-                    Some(sandbox_id.to_string()),
-                    WorkloadMode::Command,
-                    SandboxOperation::Exec,
+                    sandbox_id,
                     &resources_spec,
+                    elapsed_ms,
                 )
             })?;
 
@@ -1960,5 +1899,37 @@ mod tests {
         assert!(!capped_provider.supports_request(&t4_req));
         let err = capped_provider.create(&t4_req).await.unwrap_err();
         assert_eq!(err.failure_code(), FailureCode::CapabilityUnsatisfied);
+
+        // Delayed HTTP 500 on non-streaming `exec` meters elapsed GPU-seconds, while pre-exec
+        // validation errors (`argv: []`) preserve 0.0 GPU-seconds.
+        Mock::given(method("POST"))
+            .and(path("/v1/sandbox/sb_modal_ceiling_h100/exec"))
+            .and(bearer_token(TEST_MODAL_API_KEY))
+            .respond_with(
+                ResponseTemplate::new(500)
+                    .set_delay(Duration::from_millis(60))
+                    .set_body_string("gpu crash"),
+            )
+            .mount(&server)
+            .await;
+
+        let val_err = capped_provider
+            .exec(
+                "sb_modal_ceiling_h100",
+                &ExecRequest::new(Vec::<String>::new()),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(val_err.receipt().unwrap().resources.gpu_seconds, Some(0.0));
+
+        let exec_500_err = capped_provider
+            .exec("sb_modal_ceiling_h100", &ExecRequest::new(["nvidia-smi"]))
+            .await
+            .unwrap_err();
+        let rcpt_500 = exec_500_err.receipt().unwrap();
+        assert!(rcpt_500.timings.exec_ms.unwrap_or(0) >= 50);
+        assert_eq!(rcpt_500.resources.gpu_model.as_deref(), Some("H100"));
+        assert!(rcpt_500.resources.gpu_seconds.unwrap_or(0.0) >= 0.05);
+        assert!(rcpt_500.cost.catalog_estimated_cost_usd > 0.0);
     }
 }
