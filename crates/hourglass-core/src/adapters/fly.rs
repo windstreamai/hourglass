@@ -1714,19 +1714,38 @@ impl SandboxProvider for FlyProvider {
         let now = Instant::now();
         let active_duration_ms = elapsed_ms_at_least_one(session.created_at, now);
         let metered_ms = self.take_incremental_uptime_ms(sandbox_id, 1);
-        let resolved_resources = machine
-            .config
-            .as_ref()
-            .and_then(|c| c.guest.as_ref())
-            .and_then(|g| match (g.cpus, g.memory_mb) {
-                (Some(cpus), Some(memory_mb)) if cpus > 0 && memory_mb > 0 => Some(ResourceSpec {
-                    vcpu: f64::from(cpus),
-                    memory_mb,
-                    disk_mb: session.resources.disk_mb,
-                }),
-                _ => None,
-            })
-            .unwrap_or_else(|| session.resources.clone());
+        let resolved_resources = {
+            let mut guard = self.sessions.write().map_err(|_| {
+                let err = HourglassError::provider(
+                    PROVIDER_ID,
+                    FailureCode::InternalError,
+                    DiagnosticStep::Status,
+                );
+                self.attach_failure_receipt(
+                    err,
+                    Some(sandbox_id.to_string()),
+                    session.mode,
+                    SandboxOperation::Status,
+                    &session.resources,
+                    ReceiptTimings::default(),
+                )
+            })?;
+            let current_disk_mb = guard
+                .get(sandbox_id)
+                .and_then(|e| e.resources.disk_mb)
+                .or(session.resources.disk_mb);
+            if let Some(obs) = extract_observed_fly_guest_resources(&machine, current_disk_mb) {
+                if let Some(entry) = guard.get_mut(sandbox_id) {
+                    entry.resources = obs.clone();
+                }
+                obs
+            } else {
+                guard
+                    .get(sandbox_id)
+                    .map(|e| e.resources.clone())
+                    .unwrap_or_else(|| session.resources.clone())
+            }
+        };
 
         let status_snapshot = SandboxStatus {
             sandbox_id: sandbox_id.to_string(),
@@ -1805,6 +1824,11 @@ impl SandboxProvider for FlyProvider {
                 snap_state_and_post_restart = Some((s_state, s_post_restart));
                 if let Ok(mut guard) = self.sessions.write() {
                     if let Some(entry) = guard.get_mut(sandbox_id) {
+                        if let Some(obs) =
+                            extract_observed_fly_guest_resources(&snap, entry.resources.disk_mb)
+                        {
+                            entry.resources = obs;
+                        }
                         entry.observed_exit_count = count_exit_events(&snap.events);
                         if let Some(s) = extract_latest_start_identity(&snap.events) {
                             entry.observed_run_start = Some(s);
@@ -1988,6 +2012,12 @@ impl SandboxProvider for FlyProvider {
         let drain_ms = elapsed_ms_at_least_one(started_at, now);
         let active_duration_ms = elapsed_ms_at_least_one(session.created_at, now);
         let metered_ms = self.take_incremental_uptime_ms(sandbox_id, drain_ms);
+        let drain_resources = self
+            .sessions
+            .read()
+            .ok()
+            .and_then(|g| g.get(sandbox_id).map(|e| e.resources.clone()))
+            .unwrap_or_else(|| session.resources.clone());
 
         let status_snapshot = SandboxStatus {
             sandbox_id: sandbox_id.to_string(),
@@ -1997,7 +2027,7 @@ impl SandboxProvider for FlyProvider {
             exit_code: None,
             active_duration_ms: Some(active_duration_ms),
             failure_code: None,
-            resources: Some(session.resources.clone()),
+            resources: Some(drain_resources.clone()),
             peak_memory_mb: None,
         };
 
@@ -2005,7 +2035,7 @@ impl SandboxProvider for FlyProvider {
             Some(sandbox_id.to_string()),
             WorkloadMode::Worker,
             SandboxOperation::Drain,
-            &session.resources,
+            &drain_resources,
             metered_ms,
             ReceiptTimings {
                 active_duration_ms: Some(active_duration_ms),
@@ -2093,7 +2123,7 @@ impl SandboxProvider for FlyProvider {
         let now = Instant::now();
         let teardown_ms = elapsed_ms_at_least_one(started_at, now);
         let active_duration_ms = elapsed_ms_at_least_one(session.created_at, now);
-        let metered_ms = {
+        let (metered_ms, destroy_resources) = {
             let mut guard = self.sessions.write().map_err(|_| {
                 HourglassError::provider(
                     PROVIDER_ID,
@@ -2102,9 +2132,12 @@ impl SandboxProvider for FlyProvider {
                 )
             })?;
             if let Some(removed) = guard.remove(sandbox_id) {
-                elapsed_ms_at_least_one(removed.last_billed_at, now).max(teardown_ms)
+                (
+                    elapsed_ms_at_least_one(removed.last_billed_at, now).max(teardown_ms),
+                    removed.resources,
+                )
             } else {
-                teardown_ms
+                (teardown_ms, session.resources.clone())
             }
         };
 
@@ -2112,7 +2145,7 @@ impl SandboxProvider for FlyProvider {
             Some(sandbox_id.to_string()),
             session.mode,
             SandboxOperation::Destroy,
-            &session.resources,
+            &destroy_resources,
             metered_ms,
             ReceiptTimings {
                 active_duration_ms: Some(active_duration_ms),
@@ -2124,6 +2157,24 @@ impl SandboxProvider for FlyProvider {
 
         Ok(OutcomeEnvelope::new((), receipt))
     }
+}
+
+fn extract_observed_fly_guest_resources(
+    machine: &FlyMachineWireResponse,
+    disk_mb: Option<u64>,
+) -> Option<ResourceSpec> {
+    machine
+        .config
+        .as_ref()
+        .and_then(|c| c.guest.as_ref())
+        .and_then(|g| match (g.cpus, g.memory_mb) {
+            (Some(cpus), Some(memory_mb)) if cpus > 0 && memory_mb > 0 => Some(ResourceSpec {
+                vcpu: f64::from(cpus),
+                memory_mb,
+                disk_mb,
+            }),
+            _ => None,
+        })
 }
 
 fn elapsed_ms_at_least_one(start: Instant, end: Instant) -> u64 {
@@ -4528,5 +4579,175 @@ mod tests {
         assert_eq!(run_b_stopped.data.exit_code, Some(143));
         assert_eq!(run_b_stopped.data.failure_code, None);
         assert!(run_b_stopped.receipt.outcome.ok);
+    }
+
+    #[tokio::test]
+    async fn fly_persists_observed_guest_allocation_across_omitted_status_exec_drain_and_destroy() {
+        let server = MockServer::start().await;
+        let guest_override: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(Some(json!({
+            "cpus": 2,
+            "memory_mb": 1024
+        }))));
+
+        struct ResizeMachineGet(Arc<Mutex<Option<Value>>>);
+        impl Respond for ResizeMachineGet {
+            fn respond(&self, _req: &Request) -> ResponseTemplate {
+                let mut body = json!({
+                    "id": "fly_resize_m1",
+                    "state": "started",
+                    "events": [{ "id": "ev1", "type": "start", "status": "started", "timestamp": 1000 }]
+                });
+                if let Some(guest) = self.0.lock().unwrap().clone() {
+                    body["config"] = json!({ "guest": guest });
+                }
+                ResponseTemplate::new(200).set_body_json(body)
+            }
+        }
+
+        use wiremock::matchers::{method, path};
+
+        Mock::given(method("POST"))
+            .and(path("/v1/apps/hg-resize-app/machines"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "fly_resize_m1",
+                "state": "started",
+                "config": { "guest": { "cpus": 2, "memory_mb": 1024 } },
+                "events": [{ "id": "ev1", "type": "start", "status": "started", "timestamp": 1000 }]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/apps/hg-resize-app/machines/fly_resize_m1/wait"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "ok": true })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/apps/hg-resize-app/machines/fly_resize_m1"))
+            .respond_with(ResizeMachineGet(Arc::clone(&guest_override)))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/apps/hg-resize-app/machines/fly_resize_m1/exec"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "exit_code": 0,
+                "stdout": "ok\n",
+                "stderr": ""
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/apps/hg-resize-app/machines/fly_resize_m1/stop"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "ok": true })))
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/v1/apps/hg-resize-app/machines/fly_resize_m1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "ok": true })))
+            .mount(&server)
+            .await;
+
+        let provider = make_fly_provider(&server.uri(), TEST_FLY_CTRL_TOKEN, Some("hg-resize-app"));
+
+        let mut cmd_req = CreateSandboxRequest::command("alpine:3.20");
+        cmd_req.resources = ResourceSpec {
+            vcpu: 2.0,
+            memory_mb: 1024,
+            disk_mb: Some(10_240),
+        };
+        let created = provider.create(&cmd_req).await.expect("create cmd machine");
+        let sbx_id = created.data.sandbox_id;
+        assert_eq!(created.receipt.resources.vcpu, 2.0);
+        assert_eq!(created.receipt.resources.memory_mb, 1024);
+        assert!(created
+            .receipt
+            .resources
+            .disk_gb_seconds
+            .is_some_and(|d| d > 0.0));
+
+        // Simulate upstream machine resize to 4 vCPU / 4096 MiB observed on `status()`.
+        *guest_override.lock().unwrap() = Some(json!({ "cpus": 4, "memory_mb": 4096 }));
+        let st_resized = provider.status(&sbx_id).await.expect("status after resize");
+        let expected_resized = ResourceSpec {
+            vcpu: 4.0,
+            memory_mb: 4096,
+            disk_mb: Some(10_240),
+        };
+        assert_eq!(st_resized.data.resources, Some(expected_resized.clone()));
+        assert_eq!(st_resized.receipt.resources.vcpu, 4.0);
+        assert_eq!(st_resized.receipt.resources.memory_mb, 4096);
+        assert!(st_resized
+            .receipt
+            .resources
+            .disk_gb_seconds
+            .is_some_and(|d| d > 0.0));
+
+        // Subsequent `status()` omitting `config.guest`, `exec()`, and `destroy()` must all retain 4 vCPU / 4096 MiB + 10_240 MiB disk.
+        *guest_override.lock().unwrap() = None;
+        let st_omitted = provider
+            .status(&sbx_id)
+            .await
+            .expect("status with omitted guest");
+        assert_eq!(st_omitted.data.resources, Some(expected_resized));
+        assert_eq!(st_omitted.receipt.resources.vcpu, 4.0);
+        assert_eq!(st_omitted.receipt.resources.memory_mb, 4096);
+
+        let exec_out = provider
+            .exec(&sbx_id, &ExecRequest::new(["/bin/sh", "-c", "echo ok"]))
+            .await
+            .expect("exec after resize");
+        assert_eq!(exec_out.receipt.resources.vcpu, 4.0);
+        assert_eq!(exec_out.receipt.resources.memory_mb, 4096);
+        assert!(exec_out
+            .receipt
+            .resources
+            .disk_gb_seconds
+            .is_some_and(|d| d > 0.0));
+
+        let destroyed = provider
+            .destroy(&sbx_id)
+            .await
+            .expect("destroy after resize");
+        assert_eq!(destroyed.receipt.resources.vcpu, 4.0);
+        assert_eq!(destroyed.receipt.resources.memory_mb, 4096);
+        assert!(destroyed
+            .receipt
+            .resources
+            .disk_gb_seconds
+            .is_some_and(|d| d > 0.0));
+
+        // Also verify Worker `drain()` updates and persists resized allocation on pre-drain GET.
+        *guest_override.lock().unwrap() = Some(json!({ "cpus": 8, "memory_mb": 8192 }));
+        let mut worker_req = CreateSandboxRequest::worker(
+            "alpine:3.20",
+            vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
+        );
+        worker_req.resources = ResourceSpec {
+            vcpu: 2.0,
+            memory_mb: 1024,
+            disk_mb: Some(10_240),
+        };
+        let spawned = provider
+            .spawn_worker(&worker_req)
+            .await
+            .expect("spawn worker");
+        let w_id = spawned.data.sandbox_id;
+        let drained = provider.drain(&w_id).await.expect("drain resized worker");
+        assert_eq!(
+            drained.data.resources,
+            Some(ResourceSpec {
+                vcpu: 8.0,
+                memory_mb: 8192,
+                disk_mb: Some(10_240),
+            })
+        );
+        assert_eq!(drained.receipt.resources.vcpu, 8.0);
+        assert_eq!(drained.receipt.resources.memory_mb, 8192);
+        *guest_override.lock().unwrap() = None;
+        let w_destroyed = provider
+            .destroy(&w_id)
+            .await
+            .expect("destroy resized worker");
+        assert_eq!(w_destroyed.receipt.resources.vcpu, 8.0);
+        assert_eq!(w_destroyed.receipt.resources.memory_mb, 8192);
     }
 }

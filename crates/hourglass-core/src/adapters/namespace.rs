@@ -691,11 +691,8 @@ fn parse_partial_namespace_resources(env: &NamespaceInstanceEnvelope) -> Partial
         vcpu: shape
             .and_then(|s| s.virtual_cpu)
             .filter(|&v| v > 0)
-            .map(|v| f64::from(v.max(MIN_MACOS_VCPU))),
-        memory_mb: shape
-            .and_then(|s| s.memory_megabytes)
-            .filter(|&m| m > 0)
-            .map(|m| m.max(MIN_MACOS_MEMORY_MB)),
+            .map(f64::from),
+        memory_mb: shape.and_then(|s| s.memory_megabytes).filter(|&m| m > 0),
         disk_mb: None,
     }
 }
@@ -2718,5 +2715,75 @@ mod tests {
         assert_eq!(exec_out.data.stdout, b"from-dedicated-cmd-endpoint");
         assert_eq!(exec_out.receipt.resources.vcpu, 8.0);
         assert_eq!(exec_out.receipt.resources.memory_mb, 16_384);
+    }
+
+    #[tokio::test]
+    async fn namespace_preserves_sub_floor_observed_shape_for_complete_and_split_partial_polls() {
+        let server = MockServer::start().await;
+        let split_shape: Arc<Mutex<serde_json::Value>> =
+            Arc::new(Mutex::new(json!({ "virtualCpu": 4 })));
+
+        struct SplitDescribeResponder(Arc<Mutex<serde_json::Value>>);
+        impl Respond for SplitDescribeResponder {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                if body["instanceId"] == "nsc_cold_sub_floor" {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "metadata": {
+                            "instanceId": "nsc_cold_sub_floor",
+                            "status": "READY",
+                            "shape": { "virtualCpu": 2, "memoryMegabytes": 8_192 }
+                        }
+                    }))
+                } else {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "metadata": {
+                            "instanceId": "nsc_split_sub_floor",
+                            "status": "READY",
+                            "shape": self.0.lock().unwrap().clone()
+                        }
+                    }))
+                }
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path(DESCRIBE_INSTANCE_PATH))
+            .and(bearer_token(TEST_NS_TOKEN))
+            .respond_with(SplitDescribeResponder(Arc::clone(&split_shape)))
+            .mount(&server)
+            .await;
+
+        let provider = build_test_provider(server.uri());
+
+        // 1. Complete sub-floor observation (`2 vCPU / 8,192 MiB`) on cold attachment is reported
+        //    verbatim without clamping up to the `6 vCPU / 14,336 MiB` outbound provisioning floor.
+        let cold_full = provider
+            .status("nsc_cold_sub_floor")
+            .await
+            .expect("cold full sub-floor status");
+        assert_eq!(
+            cold_full.data.resources,
+            Some(ResourceSpec::new(2.0, 8_192))
+        );
+        assert_eq!(cold_full.receipt.resources.vcpu, 2.0);
+        assert_eq!(cold_full.receipt.resources.memory_mb, 8_192);
+
+        // 2. Split partial sub-floor observations (`virtualCpu: 4` then `memoryMegabytes: 8_192`)
+        //    stay `None` until both dimensions arrive, then resolve to exact `4.0 vCPU / 8,192 MiB`.
+        let split_1 = provider
+            .status("nsc_split_sub_floor")
+            .await
+            .expect("split poll 1");
+        assert_eq!(split_1.data.resources, None);
+
+        *split_shape.lock().unwrap() = json!({ "memoryMegabytes": 8_192 });
+        let split_2 = provider
+            .status("nsc_split_sub_floor")
+            .await
+            .expect("split poll 2");
+        assert_eq!(split_2.data.resources, Some(ResourceSpec::new(4.0, 8_192)));
+        assert_eq!(split_2.receipt.resources.vcpu, 4.0);
+        assert_eq!(split_2.receipt.resources.memory_mb, 8_192);
     }
 }
