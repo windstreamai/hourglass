@@ -103,6 +103,16 @@ pub fn lookup_fly_persisted_target(sandbox_id: &str) -> Option<FlyPersistedTarge
         .cloned()
 }
 
+/// Returns all non-secret `(sandbox_id, FlyPersistedTarget)` entries recorded in this process.
+pub fn snapshot_fly_persisted_targets() -> Vec<(String, FlyPersistedTarget)> {
+    fly_persisted_targets()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
 /// Stages non-secret [`FlyPersistedTarget`] metadata for `sandbox_id` prior to calling
 /// [`SandboxProvider::seed_known_sandbox`] when rehydrating stateless CLI state across processes.
 pub fn stage_fly_hydration_target(
@@ -865,13 +875,25 @@ impl FlyProvider {
         resources_spec: &ResourceSpec,
         timings: ReceiptTimings,
     ) -> HourglassError {
-        let metered_ms = timings
+        let raw_ms = timings
             .provision_ms
             .or(timings.exec_ms)
             .or(timings.file_io_ms)
             .or(timings.drain_ms)
-            .or(timings.teardown_ms)
-            .unwrap_or(0);
+            .or(timings.teardown_ms);
+        let metered_ms = match (raw_ms, sandbox_id.as_deref(), operation) {
+            (
+                Some(ms),
+                Some(sid),
+                SandboxOperation::Exec
+                | SandboxOperation::WriteFile
+                | SandboxOperation::ReadFile
+                | SandboxOperation::Drain
+                | SandboxOperation::Destroy,
+            ) => self.take_incremental_uptime_ms(sid, ms),
+            (Some(ms), _, _) => ms,
+            (None, _, _) => 0,
+        };
         let receipt = self.make_receipt(
             sandbox_id,
             mode,
@@ -901,13 +923,39 @@ impl FlyProvider {
 
     fn take_incremental_uptime_ms(&self, sandbox_id: &str, fallback_ms: u64) -> u64 {
         let now = Instant::now();
+        if self
+            .destroyed_sessions
+            .read()
+            .ok()
+            .is_some_and(|d| d.contains_key(sandbox_id))
+        {
+            return 0;
+        }
         if let Ok(mut guard) = self.sessions.write() {
+            if self
+                .destroyed_sessions
+                .read()
+                .ok()
+                .is_some_and(|d| d.contains_key(sandbox_id))
+            {
+                return 0;
+            }
             if let Some(session) = guard.get_mut(sandbox_id) {
                 let carry = std::mem::take(&mut session.unbilled_carry_ms);
-                let delta = carry
-                    .saturating_add(elapsed_ms_at_least_one(session.last_billed_at, now))
-                    .max(fallback_ms);
-                session.last_billed_at = now;
+                let since_last = match session.cleanup_stopped_at {
+                    Some(stopped_at) if stopped_at <= session.last_billed_at => 0,
+                    Some(stopped_at) => {
+                        let d = elapsed_ms_at_least_one(session.last_billed_at, stopped_at);
+                        session.last_billed_at = stopped_at;
+                        d
+                    }
+                    None => {
+                        let d = elapsed_ms_at_least_one(session.last_billed_at, now);
+                        session.last_billed_at = now;
+                        d
+                    }
+                };
+                let delta = carry.saturating_add(since_last);
                 session.settled_runtime_us = session
                     .settled_runtime_us
                     .saturating_add(delta.saturating_mul(1_000));
@@ -2964,10 +3012,15 @@ impl SandboxProvider for FlyProvider {
                 };
                 (delta_ms, prior, next)
             } else {
+                let is_destroyed = self
+                    .destroyed_sessions
+                    .read()
+                    .ok()
+                    .is_some_and(|d| d.contains_key(sandbox_id));
                 let prior = session.resources.clone();
                 let next = merge_observed_fly_guest_resources(&machine, &prior)
                     .unwrap_or_else(|| prior.clone());
-                (1, prior, next)
+                (if is_destroyed { 0 } else { 1 }, prior, next)
             }
         };
 
@@ -3281,8 +3334,7 @@ impl SandboxProvider for FlyProvider {
                         }
                         None => {
                             let d = carry
-                                .saturating_add(elapsed_ms_at_least_one(entry.last_billed_at, now))
-                                .max(drain_ms);
+                                .saturating_add(elapsed_ms_at_least_one(entry.last_billed_at, now));
                             entry.last_billed_at = now;
                             d
                         }
@@ -3300,8 +3352,13 @@ impl SandboxProvider for FlyProvider {
                         .unwrap_or_else(|| prior.clone());
                     (delta_ms, prior, next)
                 } else {
+                    let is_destroyed = self
+                        .destroyed_sessions
+                        .read()
+                        .ok()
+                        .is_some_and(|d| d.contains_key(sandbox_id));
                     (
-                        drain_ms,
+                        if is_destroyed { 0 } else { drain_ms },
                         session.resources.clone(),
                         session.resources.clone(),
                     )
@@ -3467,8 +3524,7 @@ impl SandboxProvider for FlyProvider {
                     }
                     None => removed
                         .unbilled_carry_ms
-                        .saturating_add(elapsed_ms_at_least_one(removed.last_billed_at, now))
-                        .max(teardown_ms),
+                        .saturating_add(elapsed_ms_at_least_one(removed.last_billed_at, now)),
                 };
                 let final_settled_us = removed
                     .settled_runtime_us
@@ -3494,7 +3550,15 @@ impl SandboxProvider for FlyProvider {
                 }
                 (metered, removed.resources)
             } else {
-                (teardown_ms, session.resources.clone())
+                let is_destroyed = self
+                    .destroyed_sessions
+                    .read()
+                    .ok()
+                    .is_some_and(|d| d.contains_key(sandbox_id));
+                (
+                    if is_destroyed { 0 } else { teardown_ms },
+                    session.resources.clone(),
+                )
             }
         };
         fly_persisted_targets()
@@ -6525,5 +6589,144 @@ mod tests {
         );
         assert!(destroyed.receipt.resources.gpu_seconds.unwrap_or(0.0) > 0.0);
         assert!(fly.current_sandbox_resources(&orphan_id).is_none());
+    }
+
+    #[tokio::test]
+    async fn overlapping_fly_exec_status_and_concurrent_destroy_never_double_count_gpu_runtime() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use wiremock::matchers::{method, path};
+        use wiremock::Request as WireRequest;
+
+        let server = MockServer::start().await;
+        let exec_entered = Arc::new(tokio::sync::Notify::new());
+        let deleted = Arc::new(AtomicBool::new(false));
+
+        Mock::given(method("POST"))
+            .and(path("/v1/apps/hg-overlap-app/machines"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "fly_overlap_m1",
+                "state": "started",
+                "config": {
+                    "guest": {
+                        "cpus": 4,
+                        "memory_mb": 16384,
+                        "gpus": 2,
+                        "gpu_kind": "a10"
+                    }
+                },
+                "events": []
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/v1/apps/hg-overlap-app/machines/fly_overlap_m1/wait"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "ok": true })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/v1/apps/hg-overlap-app/machines/fly_overlap_m1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "fly_overlap_m1",
+                "state": "started",
+                "config": {
+                    "guest": {
+                        "cpus": 4,
+                        "memory_mb": 16384,
+                        "gpus": 2,
+                        "gpu_kind": "a10"
+                    }
+                },
+                "events": []
+            })))
+            .mount(&server)
+            .await;
+
+        let exec_notify = Arc::clone(&exec_entered);
+        Mock::given(method("POST"))
+            .and(path("/v1/apps/hg-overlap-app/machines/fly_overlap_m1/exec"))
+            .respond_with(move |_req: &WireRequest| {
+                exec_notify.notify_waiters();
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(120))
+                    .set_body_json(json!({
+                        "exit_code": 0,
+                        "stdout": "ok"
+                    }))
+            })
+            .mount(&server)
+            .await;
+
+        let del_flag = Arc::clone(&deleted);
+        Mock::given(method("DELETE"))
+            .and(path("/v1/apps/hg-overlap-app/machines/fly_overlap_m1"))
+            .respond_with(move |_req: &WireRequest| {
+                del_flag.store(true, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(json!({ "ok": true }))
+            })
+            .mount(&server)
+            .await;
+
+        let fly = Arc::new(
+            make_fly_provider(&server.uri(), TEST_FLY_CTRL_TOKEN, Some("hg-overlap-app"))
+                .with_gpu_enabled(true),
+        );
+        let mut req = CreateSandboxRequest::command("nvidia/cuda:12.6.0-base-ubuntu24.04");
+        req.egress = crate::types::EgressPolicy::Full;
+        req.resources = ResourceSpec::new(4.0, 16_384).with_gpu(GpuSpec::new("A10G", 2));
+
+        let created = fly.create(&req).await.expect("create 2x A10G");
+        let sbx_id = created.data.sandbox_id;
+        let window_started = Instant::now();
+
+        // 1. Start a 120ms `exec`, poll `status` midway at ~60ms: `exec` MUST bill only the
+        //    remaining ~60ms since `status` (NOT `max(60ms, 120ms) = 120ms`!).
+        let wait1 = exec_entered.notified();
+        let fly_exec1 = Arc::clone(&fly);
+        let sid1 = sbx_id.clone();
+        let exec1_fut = tokio::spawn(async move {
+            fly_exec1
+                .exec(&sid1, &ExecRequest::new(["echo", "1"]))
+                .await
+        });
+        wait1.await;
+        tokio::time::sleep(Duration::from_millis(55)).await;
+        let st_env = fly.status(&sbx_id).await.expect("mid-exec status");
+        let exec1_env = exec1_fut.await.unwrap().expect("exec #1");
+        let wall_secs = window_started.elapsed().as_secs_f64();
+
+        let st_gpu = st_env.receipt.resources.gpu_seconds.unwrap();
+        let ex_gpu = exec1_env.receipt.resources.gpu_seconds.unwrap();
+        assert!(st_gpu >= 0.08, "st_gpu={st_gpu}");
+        assert!(
+            ex_gpu < 0.22,
+            "exec must bill only incremental delta after status (~0.13 GPU-s), got {ex_gpu}"
+        );
+        assert!(
+            st_gpu + ex_gpu <= (2.0 * wall_secs) + 0.05,
+            "overlapping status + exec must not double-count GPU-seconds: st={st_gpu} + ex={ex_gpu} vs 2*wall={}",
+            2.0 * wall_secs
+        );
+
+        // 2. Start a second 120ms `exec`, complete `destroy` while `exec` is in flight: when `exec`
+        //    completes after `destroy`, its settlement against the destroyed tombstone MUST be 0!
+        let wait2 = exec_entered.notified();
+        let fly_exec2 = Arc::clone(&fly);
+        let sid2 = sbx_id.clone();
+        let exec2_fut = tokio::spawn(async move {
+            fly_exec2
+                .exec(&sid2, &ExecRequest::new(["echo", "2"]))
+                .await
+        });
+        wait2.await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let del_env = fly.destroy(&sbx_id).await.expect("concurrent destroy");
+        assert!(deleted.load(Ordering::SeqCst));
+        assert!(del_env.receipt.resources.gpu_seconds.unwrap() > 0.0);
+
+        let exec2_env = exec2_fut.await.unwrap().expect("in-flight exec finishes");
+        assert_eq!(exec2_env.receipt.resources.gpu_seconds, Some(0.0));
+        assert_eq!(exec2_env.receipt.resources.vcpu_seconds, 0.0);
     }
 }

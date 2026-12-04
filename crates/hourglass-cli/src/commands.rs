@@ -491,6 +491,7 @@ struct PersistedStoreOutboxOut<'a> {
 enum StoreMutation {
     None,
     Upsert(Box<PersistedSandboxRecord>),
+    UpsertMany(Vec<PersistedSandboxRecord>),
     Remove(String),
 }
 
@@ -829,10 +830,21 @@ impl CliSandboxStateStore {
 
     /// Saves or updates a non-secret [`PersistedSandboxRecord`].
     pub fn upsert(&self, record: PersistedSandboxRecord) -> Result<(), HourglassError> {
-        Self::validate_record(&record)?;
+        self.upsert_many(vec![record])
+    }
+
+    fn upsert_many(&self, records: Vec<PersistedSandboxRecord>) -> Result<(), HourglassError> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        for rec in &records {
+            Self::validate_record(rec)?;
+        }
         let _guard = self.acquire_store_lock_blocking()?;
         let mut data = self.load_unlocked_checked()?;
-        data.sandboxes.insert(record.sandbox_id.clone(), record);
+        for rec in records {
+            data.sandboxes.insert(rec.sandbox_id.clone(), rec);
+        }
         self.write_unlocked(&data)
     }
 
@@ -857,8 +869,14 @@ impl CliSandboxStateStore {
         mutation: StoreMutation,
         new_receipts: &[Receipt],
     ) -> Result<Vec<Receipt>, HourglassError> {
-        if let StoreMutation::Upsert(ref rec) = mutation {
-            Self::validate_record(rec)?;
+        match &mutation {
+            StoreMutation::Upsert(rec) => Self::validate_record(rec)?,
+            StoreMutation::UpsertMany(recs) => {
+                for rec in recs {
+                    Self::validate_record(rec)?;
+                }
+            }
+            StoreMutation::None | StoreMutation::Remove(_) => {}
         }
         let _guard = self.acquire_store_lock_blocking()?;
         let mut data = self.load_unlocked_checked()?;
@@ -869,6 +887,12 @@ impl CliSandboxStateStore {
                 let rec = *rec;
                 data.sandboxes.insert(rec.sandbox_id.clone(), rec);
                 dirty = true;
+            }
+            StoreMutation::UpsertMany(recs) => {
+                for rec in recs {
+                    data.sandboxes.insert(rec.sandbox_id.clone(), rec);
+                    dirty = true;
+                }
             }
             StoreMutation::Remove(id) => {
                 if data.sandboxes.remove(&id).is_some() {
@@ -2616,11 +2640,12 @@ async fn run_sandbox_with_router_inner(
             let envelope = match envelope_res {
                 Ok(env) => env,
                 Err(err) => {
-                    persist_failed_create_cleanup_record(
+                    let _ = persist_create_records_and_flush(
                         state_store,
                         router,
                         &req,
-                        &err,
+                        None,
+                        Some(&err),
                         deferred_sink,
                     )
                     .await;
@@ -2628,60 +2653,15 @@ async fn run_sandbox_with_router_inner(
                 }
             };
 
-            if let Some(store) = state_store {
-                let _save_lock = store.lock_sandbox(&envelope.data.sandbox_id).await?;
-                let provisioned_gpu = envelope
-                    .receipt
-                    .resources
-                    .gpu_count
-                    .filter(|&c| c > 0)
-                    .map(|count| GpuSpec {
-                        model: envelope.receipt.resources.gpu_model.clone(),
-                        count,
-                        min_vram_gb: req.resources.gpu.as_ref().and_then(|g| g.min_vram_gb),
-                    })
-                    .or_else(|| req.resources.gpu.clone());
-                let provisioned_resources = ResourceSpec {
-                    vcpu: envelope.receipt.resources.vcpu,
-                    memory_mb: envelope.receipt.resources.memory_mb,
-                    disk_mb: req.resources.disk_mb,
-                    gpu: provisioned_gpu,
-                };
-                let gpu_runtime = router.sandbox_gpu_runtime_state(&envelope.data.sandbox_id);
-                let fly_target = (envelope.data.provider_id == "fly")
-                    .then(|| {
-                        hourglass_core::adapters::fly::lookup_fly_persisted_target(
-                            &envelope.data.sandbox_id,
-                        )
-                    })
-                    .flatten();
-                let record = PersistedSandboxRecord {
-                    sandbox_id: envelope.data.sandbox_id.clone(),
-                    provider_id: envelope.data.provider_id.clone(),
-                    provider_instance_id: envelope.data.provider_instance_id.clone(),
-                    fly_target,
-                    mode: envelope.data.mode,
-                    resources: provisioned_resources,
-                    drain_grace_secs: req.drain_grace_secs,
-                    gpu_runtime,
-                    cleanup_only: false,
-                };
-                if let Some((deferred, real_sink)) = deferred_sink {
-                    let staged = deferred.take_all();
-                    let pending = store.commit_mutation_and_stage_receipts(
-                        StoreMutation::Upsert(Box::new(record)),
-                        &staged,
-                    )?;
-                    drop(_save_lock);
-                    if !pending.is_empty() {
-                        flush_store_outbox(store, real_sink).await?;
-                    }
-                } else {
-                    store.upsert(record)?;
-                }
-            } else {
-                flush_deferred_sink(None, deferred_sink).await?;
-            }
+            persist_create_records_and_flush(
+                state_store,
+                router,
+                &req,
+                Some(&envelope),
+                None,
+                deferred_sink,
+            )
+            .await?;
 
             format_outcome_envelope(&envelope, args.format)
         }
@@ -3525,93 +3505,201 @@ fn target_sandbox_id_from_action(action: &SandboxSubcommand) -> Option<&str> {
     }
 }
 
-async fn persist_failed_create_cleanup_record(
+fn build_retained_cleanup_record(
+    router: &SandboxRouter,
+    req: &CreateSandboxRequest,
+    provider_id: &str,
+    sid: &str,
+    rcpt_hint: Option<&Receipt>,
+) -> Option<PersistedSandboxRecord> {
+    if router.owner_provider_id(sid).is_some() {
+        return None;
+    }
+    let provider = router.provider(provider_id)?;
+    let retained = provider
+        .current_gpu_runtime_state(sid)
+        .is_some_and(|s| !s.destroyed)
+        || provider.current_sandbox_resources(sid).is_some();
+    if !retained {
+        return None;
+    }
+    let cleanup_resources = provider
+        .current_sandbox_resources(sid)
+        .or_else(|| {
+            let rcpt = rcpt_hint?;
+            let gpu = rcpt
+                .resources
+                .gpu_count
+                .filter(|&c| c > 0)
+                .map(|count| GpuSpec {
+                    model: rcpt.resources.gpu_model.clone(),
+                    count,
+                    min_vram_gb: req.resources.gpu.as_ref().and_then(|g| g.min_vram_gb),
+                });
+            Some(ResourceSpec {
+                vcpu: rcpt.resources.vcpu,
+                memory_mb: rcpt.resources.memory_mb,
+                disk_mb: req.resources.disk_mb,
+                gpu,
+            })
+        })
+        .unwrap_or_else(|| req.resources.clone());
+    let mode = rcpt_hint.map(|r| r.mode).unwrap_or(req.mode);
+    let fly_target = (provider_id == "fly")
+        .then(|| hourglass_core::adapters::fly::lookup_fly_persisted_target(sid))
+        .flatten();
+    if let Some(ref ft) = fly_target {
+        hourglass_core::adapters::fly::stage_fly_hydration_target(
+            sid,
+            ft.clone(),
+            req.drain_grace_secs,
+            true,
+        );
+    }
+    if !provider.seed_known_sandbox(sid, mode, &cleanup_resources) {
+        return None;
+    }
+    let provider_instance_id = fly_target
+        .as_ref()
+        .and_then(|ft| ft.machine_id.clone())
+        .or_else(|| Some(sid.to_string()));
+    Some(PersistedSandboxRecord {
+        sandbox_id: sid.to_string(),
+        provider_id: provider_id.to_string(),
+        provider_instance_id,
+        fly_target,
+        mode,
+        resources: cleanup_resources,
+        drain_grace_secs: req.drain_grace_secs,
+        gpu_runtime: provider.current_gpu_runtime_state(sid),
+        cleanup_only: true,
+    })
+}
+
+async fn persist_create_records_and_flush(
     state_store: Option<&CliSandboxStateStore>,
     router: &SandboxRouter,
     req: &CreateSandboxRequest,
-    err: &HourglassError,
+    winning_envelope: Option<&OutcomeEnvelope<SandboxHandle>>,
+    final_err: Option<&HourglassError>,
     deferred_sink: Option<(&DeferredCliReceiptSink, &Arc<dyn ReceiptSink>)>,
-) {
-    if let (Some(store), Some(rcpt)) = (state_store, err.receipt()) {
+) -> Result<(), HourglassError> {
+    let Some(store) = state_store else {
+        return flush_deferred_sink(None, deferred_sink).await;
+    };
+
+    let staged = deferred_sink
+        .map(|(deferred, _)| deferred.take_all())
+        .unwrap_or_default();
+
+    let mut records_by_id: BTreeMap<String, PersistedSandboxRecord> = BTreeMap::new();
+
+    for rcpt in staged.iter().filter(|r| !r.outcome.ok) {
         if let Some(ref sid) = rcpt.sandbox_id {
-            if let Some(provider) = router.provider(&rcpt.provider) {
-                let retained = provider
-                    .current_gpu_runtime_state(sid)
-                    .is_some_and(|s| !s.destroyed)
-                    || provider.current_sandbox_resources(sid).is_some();
-                if retained {
-                    let cleanup_resources =
-                        provider.current_sandbox_resources(sid).unwrap_or_else(|| {
-                            let gpu =
-                                rcpt.resources
-                                    .gpu_count
-                                    .filter(|&c| c > 0)
-                                    .map(|count| GpuSpec {
-                                        model: rcpt.resources.gpu_model.clone(),
-                                        count,
-                                        min_vram_gb: req
-                                            .resources
-                                            .gpu
-                                            .as_ref()
-                                            .and_then(|g| g.min_vram_gb),
-                                    });
-                            ResourceSpec {
-                                vcpu: rcpt.resources.vcpu,
-                                memory_mb: rcpt.resources.memory_mb,
-                                disk_mb: req.resources.disk_mb,
-                                gpu,
-                            }
-                        });
-                    let fly_target = (rcpt.provider == "fly")
-                        .then(|| hourglass_core::adapters::fly::lookup_fly_persisted_target(sid))
-                        .flatten();
-                    if let Some(ref ft) = fly_target {
-                        hourglass_core::adapters::fly::stage_fly_hydration_target(
-                            sid,
-                            ft.clone(),
-                            req.drain_grace_secs,
-                            true,
-                        );
-                    }
-                    if provider.seed_known_sandbox(sid, rcpt.mode, &cleanup_resources) {
-                        if let Ok(lock) = store.lock_sandbox(sid).await {
-                            let provider_instance_id = fly_target
-                                .as_ref()
-                                .and_then(|ft| ft.machine_id.clone())
-                                .or_else(|| Some(sid.clone()));
-                            let record = PersistedSandboxRecord {
-                                sandbox_id: sid.clone(),
-                                provider_id: rcpt.provider.clone(),
-                                provider_instance_id,
-                                fly_target,
-                                mode: rcpt.mode,
-                                resources: cleanup_resources,
-                                drain_grace_secs: req.drain_grace_secs,
-                                gpu_runtime: provider.current_gpu_runtime_state(sid),
-                                cleanup_only: true,
-                            };
-                            if let Some((deferred, real_sink)) = deferred_sink {
-                                let staged = deferred.take_all();
-                                if let Ok(pending) = store.commit_mutation_and_stage_receipts(
-                                    StoreMutation::Upsert(Box::new(record)),
-                                    &staged,
-                                ) {
-                                    drop(lock);
-                                    if !pending.is_empty() {
-                                        let _ = flush_store_outbox(store, real_sink).await;
-                                    }
-                                    return;
-                                }
-                            } else if store.upsert(record).is_ok() {
-                                return;
-                            }
-                        }
-                    }
+            if let Some(rec) =
+                build_retained_cleanup_record(router, req, &rcpt.provider, sid, Some(rcpt))
+            {
+                records_by_id.insert(rec.sandbox_id.clone(), rec);
+            }
+        }
+    }
+    if let Some(rcpt) = final_err.and_then(|e| e.receipt()) {
+        if let Some(ref sid) = rcpt.sandbox_id {
+            if !records_by_id.contains_key(sid) {
+                if let Some(rec) =
+                    build_retained_cleanup_record(router, req, &rcpt.provider, sid, Some(rcpt))
+                {
+                    records_by_id.insert(rec.sandbox_id.clone(), rec);
                 }
             }
         }
     }
-    let _ = flush_deferred_sink(state_store, deferred_sink).await;
+    if deferred_sink.is_none() {
+        for (sid, _) in hourglass_core::adapters::fly::snapshot_fly_persisted_targets() {
+            if !records_by_id.contains_key(&sid) {
+                if let Some(rec) = build_retained_cleanup_record(router, req, "fly", &sid, None) {
+                    records_by_id.insert(rec.sandbox_id.clone(), rec);
+                }
+            }
+        }
+        for sid in hourglass_core::adapters::daytona::snapshot_daytona_cleanup_ids() {
+            if !records_by_id.contains_key(&sid) {
+                if let Some(rec) = build_retained_cleanup_record(router, req, "daytona", &sid, None)
+                {
+                    records_by_id.insert(rec.sandbox_id.clone(), rec);
+                }
+            }
+        }
+    }
+
+    if let Some(envelope) = winning_envelope {
+        let provisioned_gpu = envelope
+            .receipt
+            .resources
+            .gpu_count
+            .filter(|&c| c > 0)
+            .map(|count| GpuSpec {
+                model: envelope.receipt.resources.gpu_model.clone(),
+                count,
+                min_vram_gb: req.resources.gpu.as_ref().and_then(|g| g.min_vram_gb),
+            })
+            .or_else(|| req.resources.gpu.clone());
+        let provisioned_resources = ResourceSpec {
+            vcpu: envelope.receipt.resources.vcpu,
+            memory_mb: envelope.receipt.resources.memory_mb,
+            disk_mb: req.resources.disk_mb,
+            gpu: provisioned_gpu,
+        };
+        let gpu_runtime = router.sandbox_gpu_runtime_state(&envelope.data.sandbox_id);
+        let fly_target = (envelope.data.provider_id == "fly")
+            .then(|| {
+                hourglass_core::adapters::fly::lookup_fly_persisted_target(
+                    &envelope.data.sandbox_id,
+                )
+            })
+            .flatten();
+        records_by_id.insert(
+            envelope.data.sandbox_id.clone(),
+            PersistedSandboxRecord {
+                sandbox_id: envelope.data.sandbox_id.clone(),
+                provider_id: envelope.data.provider_id.clone(),
+                provider_instance_id: envelope.data.provider_instance_id.clone(),
+                fly_target,
+                mode: envelope.data.mode,
+                resources: provisioned_resources,
+                drain_grace_secs: req.drain_grace_secs,
+                gpu_runtime,
+                cleanup_only: false,
+            },
+        );
+    }
+
+    // Acquire per-sandbox advisory locks in deterministic sorted key order (deadlock-free).
+    let mut locks = Vec::with_capacity(records_by_id.len());
+    for sid in records_by_id.keys() {
+        locks.push(store.lock_sandbox(sid).await?);
+    }
+
+    let mutation = if records_by_id.is_empty() {
+        StoreMutation::None
+    } else {
+        StoreMutation::UpsertMany(records_by_id.into_values().collect())
+    };
+
+    if let Some((_, real_sink)) = deferred_sink {
+        let pending = store.commit_mutation_and_stage_receipts(mutation, &staged)?;
+        drop(locks);
+        if !pending.is_empty() {
+            flush_store_outbox(store, real_sink).await?;
+        }
+        Ok(())
+    } else {
+        if let StoreMutation::UpsertMany(recs) = mutation {
+            store.upsert_many(recs)?;
+        }
+        drop(locks);
+        Ok(())
+    }
 }
 
 fn resolve_target_provider(
@@ -6035,5 +6123,274 @@ mod tests {
         assert_eq!(del_env.receipt.resources.gpu_model.as_deref(), Some("A10G"));
         assert!(del_env.receipt.resources.gpu_seconds.unwrap_or(0.0) >= 0.03);
         assert!(store.get(&orphan_id).is_none());
+    }
+
+    #[tokio::test]
+    async fn fallback_chain_create_persists_cleanup_records_for_prior_failed_attempts_on_success_and_failure(
+    ) {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        const FLY_FB_TOKEN: &str = "fly_fallback_orphan_token_123";
+        const MODAL_FB_KEY: &str = "modal_fallback_key_456";
+
+        let fly_server = MockServer::start().await;
+        let modal_server = MockServer::start().await;
+        let fly_machine_deletes = Arc::new(AtomicUsize::new(0));
+        let fly_app_deletes = Arc::new(AtomicUsize::new(0));
+        let fail_fly_deletes = Arc::new(AtomicBool::new(true));
+        let fail_modal_create = Arc::new(AtomicBool::new(false));
+        let fly_attempt = Arc::new(AtomicUsize::new(0));
+
+        Mock::given(method("POST"))
+            .and(path("/v1/apps"))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({ "ok": true })),
+            )
+            .mount(&fly_server)
+            .await;
+
+        let attempt_counter = Arc::clone(&fly_attempt);
+        Mock::given(method("POST"))
+            .and(wiremock::matchers::path_regex(
+                r"^/v1/apps/hg-sbx-[a-z0-9]+/machines$",
+            ))
+            .respond_with(move |_req: &WireRequest| {
+                let n = attempt_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": format!("fly_fb_orphan_m{n}"),
+                    "state": "created",
+                    "config": {
+                        "guest": {
+                            "cpus": 4,
+                            "memory_mb": 16384,
+                            "gpus": 2,
+                            "gpu_kind": "a10"
+                        }
+                    },
+                    "events": []
+                }))
+            })
+            .mount(&fly_server)
+            .await;
+
+        // Fly `wait?state=started` returns retryable 504 -> triggers FallbackChain to Modal!
+        Mock::given(method("GET"))
+            .and(wiremock::matchers::path_regex(
+                r"^/v1/apps/hg-sbx-[a-z0-9]+/machines/fly_fb_orphan_m[0-9]+/wait$",
+            ))
+            .respond_with(ResponseTemplate::new(504).set_body_string("wait timeout"))
+            .mount(&fly_server)
+            .await;
+
+        let fail_del_m = Arc::clone(&fail_fly_deletes);
+        let m_del_cnt = Arc::clone(&fly_machine_deletes);
+        Mock::given(method("DELETE"))
+            .and(wiremock::matchers::path_regex(
+                r"^/v1/apps/hg-sbx-[a-z0-9]+/machines/fly_fb_orphan_m[0-9]+$",
+            ))
+            .respond_with(move |_req: &WireRequest| {
+                m_del_cnt.fetch_add(1, Ordering::SeqCst);
+                if fail_del_m.load(Ordering::SeqCst) {
+                    ResponseTemplate::new(503)
+                } else {
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({ "ok": true }))
+                }
+            })
+            .mount(&fly_server)
+            .await;
+
+        let fail_del_a = Arc::clone(&fail_fly_deletes);
+        let a_del_cnt = Arc::clone(&fly_app_deletes);
+        Mock::given(method("DELETE"))
+            .and(wiremock::matchers::path_regex(
+                r"^/v1/apps/hg-sbx-[a-z0-9]+$",
+            ))
+            .respond_with(move |_req: &WireRequest| {
+                a_del_cnt.fetch_add(1, Ordering::SeqCst);
+                if fail_del_a.load(Ordering::SeqCst) {
+                    ResponseTemplate::new(503)
+                } else {
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({ "ok": true }))
+                }
+            })
+            .mount(&fly_server)
+            .await;
+
+        let modal_fail_flag = Arc::clone(&fail_modal_create);
+        Mock::given(method("POST"))
+            .and(path("/v1/sandbox"))
+            .and(bearer_token(MODAL_FB_KEY))
+            .respond_with(move |_req: &WireRequest| {
+                if modal_fail_flag.load(Ordering::SeqCst) {
+                    ResponseTemplate::new(503).set_body_string("modal down")
+                } else {
+                    ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                        "id": "sb_modal_fb_ok_01",
+                        "status": "running",
+                        "cold_start": true,
+                        "provision_ms": 15
+                    }))
+                }
+            })
+            .mount(&modal_server)
+            .await;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let ledger_path = tmp.path().join("fallback_cleanup.db");
+        let catalog = PricingCatalog::builtin().unwrap();
+        let fly_uri = fly_server.uri();
+        let modal_uri = modal_server.uri();
+
+        let run_cli = |args: SandboxCommandArgs| {
+            let ledger_path = ledger_path.clone();
+            let catalog = catalog.clone();
+            let fly_uri = fly_uri.clone();
+            let modal_uri = modal_uri.clone();
+            async move {
+                let mut cfg = HourglassConfig::default();
+                cfg.providers.fly.enabled = true;
+                cfg.providers.fly.enable_gpu = true;
+                cfg.providers.fly.org_slug = Some("test-org".to_string());
+                cfg.providers.fly.api_base_url = Some(format!("{fly_uri}/v1"));
+                cfg.providers.modal.enabled = true;
+                cfg.default_strategy = RoutingStrategySpec::FallbackChain {
+                    providers: vec!["fly".to_string(), "modal".to_string()],
+                };
+                let env_map = BTreeMap::from([
+                    ("FLY_API_TOKEN".to_string(), FLY_FB_TOKEN.to_string()),
+                    ("MODAL_SANDBOX_URL".to_string(), modal_uri),
+                    (
+                        "MODAL_SANDBOX_API_KEY".to_string(),
+                        MODAL_FB_KEY.to_string(),
+                    ),
+                ]);
+                let creds: Arc<dyn CredentialSource> = Arc::new(
+                    EnvConfigCredentialSource::with_env_map(cfg.clone(), env_map).unwrap(),
+                );
+                let fly: Arc<dyn SandboxProvider> = Arc::new(
+                    FlyProvider::new(Arc::clone(&creds), cfg.providers.fly.clone())
+                        .with_pricing_catalog(catalog.clone()),
+                );
+                let modal: Arc<dyn SandboxProvider> =
+                    Arc::new(ModalProvider::new(creds).with_pricing_catalog(catalog.clone()));
+                let real_sink: Arc<dyn ReceiptSink> =
+                    Arc::new(LocalLedgerSink::open(&ledger_path).unwrap());
+                let store = CliSandboxStateStore::from_ledger_path(&ledger_path).unwrap();
+                let deferred = Arc::new(DeferredCliReceiptSink::default());
+                let router = SandboxRouter::builder()
+                    .providers([fly, modal])
+                    .receipt_sink(Arc::clone(&deferred) as Arc<dyn ReceiptSink>)
+                    .pricing_catalog(catalog)
+                    .default_strategy(cfg.default_strategy)
+                    .build();
+                run_sandbox_with_router_inner(
+                    &args,
+                    &router,
+                    Some(&store),
+                    Some((&deferred, &real_sink)),
+                )
+                .await
+            }
+        };
+
+        let create_args = SandboxCommandArgs {
+            format: EnvelopeOutputFormat::Json,
+            ledger: None,
+            action: SandboxSubcommand::Create(SandboxCreateArgs {
+                provider: None,
+                mode: CliWorkloadMode::Command,
+                image: "nvidia/cuda:12.6.0-base-ubuntu24.04".to_string(),
+                entrypoint: Vec::new(),
+                env_vars: Vec::new(),
+                egress: CliEgressMode::Full,
+                egress_allowlist: Vec::new(),
+                vcpu: 4.0,
+                memory_mb: 16_384,
+                ttl_secs: 300,
+                drain_grace_secs: None,
+                min_isolation: None,
+                os: None,
+                gpu: Some("A10G:2".to_string()),
+                min_vram_gb: None,
+            }),
+        };
+
+        // Scenario A: Fly fails `wait` (504) + fails inline `DELETE` (503), then FallbackChain
+        // SUCCEEDS on Modal -> BOTH `sb_modal_fb_ok_01` AND the orphaned Fly `cleanup_only`
+        // allocation MUST be persisted in `cli_sandboxes.json`!
+        let created_json = run_cli(create_args.clone())
+            .await
+            .expect("fallback to modal succeeds");
+        let created_env: OutcomeEnvelope<SandboxHandle> =
+            serde_json::from_str(&created_json).unwrap();
+        assert_eq!(created_env.data.sandbox_id, "sb_modal_fb_ok_01");
+
+        let store = CliSandboxStateStore::from_ledger_path(&ledger_path).unwrap();
+        let all_after_ok = store.load_all_checked().unwrap();
+        assert_eq!(
+            all_after_ok.len(),
+            2,
+            "winning Modal sandbox + orphaned Fly fallback attempt must both be persisted"
+        );
+        let fly_orphan_1 = all_after_ok
+            .values()
+            .find(|r| r.provider_id == "fly" && r.cleanup_only)
+            .expect("orphaned Fly cleanup_only record persisted alongside winning Modal sandbox")
+            .clone();
+        assert_eq!(
+            fly_orphan_1
+                .fly_target
+                .as_ref()
+                .and_then(|t| t.machine_id.as_deref()),
+            Some("fly_fb_orphan_m1")
+        );
+
+        fail_fly_deletes.store(false, Ordering::SeqCst);
+        run_cli(SandboxCommandArgs {
+            format: EnvelopeOutputFormat::Json,
+            ledger: None,
+            action: SandboxSubcommand::Destroy(SandboxTargetArgs {
+                sandbox_id: fly_orphan_1.sandbox_id.clone(),
+                provider: None,
+            }),
+        })
+        .await
+        .expect("CLI destroy tears down orphaned Fly fallback machine #1");
+        assert!(store.get(&fly_orphan_1.sandbox_id).is_none());
+
+        // Scenario B: Fly fails `wait` (504) + fails inline `DELETE` (503), AND Modal also fails (503)
+        // with `sandbox_id == None` -> final error is Modal's, YET Attempt 1's Fly orphan is persisted!
+        fail_fly_deletes.store(true, Ordering::SeqCst);
+        fail_modal_create.store(true, Ordering::SeqCst);
+        let _ = run_cli(create_args)
+            .await
+            .expect_err("both fallback candidates fail");
+
+        let all_after_err = store.load_all_checked().unwrap();
+        let fly_orphan_2 = all_after_err
+            .values()
+            .find(|r| r.provider_id == "fly" && r.cleanup_only)
+            .expect("orphaned Fly cleanup_only record persisted even when final fallback provider returned sandbox_id=None")
+            .clone();
+        assert_eq!(
+            fly_orphan_2
+                .fly_target
+                .as_ref()
+                .and_then(|t| t.machine_id.as_deref()),
+            Some("fly_fb_orphan_m2")
+        );
+
+        fail_fly_deletes.store(false, Ordering::SeqCst);
+        run_cli(SandboxCommandArgs {
+            format: EnvelopeOutputFormat::Json,
+            ledger: None,
+            action: SandboxSubcommand::Destroy(SandboxTargetArgs {
+                sandbox_id: fly_orphan_2.sandbox_id.clone(),
+                provider: None,
+            }),
+        })
+        .await
+        .expect("CLI destroy tears down orphaned Fly fallback machine #2");
+        assert!(store.get(&fly_orphan_2.sandbox_id).is_none());
     }
 }

@@ -11,8 +11,8 @@
 //! - Guest `SecretEnvMap` values are injected exclusively into guest `env`; `DAYTONA_API_KEY`
 //!   never enters guest payloads, and non-2xx upstream response bodies are discarded immediately.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, RwLock};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -47,6 +47,21 @@ const DEFAULT_TEARDOWN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_CLEANUP_ONLY_SESSIONS: usize = 1024;
 const CREATE_CLEANUP_INLINE_ATTEMPTS: usize = 3;
 const CREATE_CLEANUP_BG_ATTEMPTS: usize = 6;
+
+fn daytona_cleanup_ids() -> &'static Mutex<BTreeSet<String>> {
+    static SET: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
+    SET.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
+
+/// Returns candidate Daytona `sandbox_id`s retained for unconfirmed create-time cleanup in this process.
+pub fn snapshot_daytona_cleanup_ids() -> Vec<String> {
+    daytona_cleanup_ids()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .cloned()
+        .collect()
+}
 
 #[derive(Debug, Default, Clone)]
 struct PartialDaytonaResources {
@@ -905,6 +920,10 @@ impl DaytonaProvider {
         };
         self.seeded_fallbacks
             .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(sandbox_id);
+        daytona_cleanup_ids()
+            .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(sandbox_id);
         (settled_spec, current_us, prior_segments)
@@ -1931,7 +1950,23 @@ impl SandboxProvider for DaytonaProvider {
                                 .map(|(k, _)| k.clone());
                             if let Some(evict) = evict_key {
                                 sessions.remove(&evict);
+                                daytona_cleanup_ids()
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .remove(&evict);
                             }
+                        }
+                        {
+                            let mut set = daytona_cleanup_ids()
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            if set.len() >= MAX_CLEANUP_ONLY_SESSIONS && !set.contains(&created.id)
+                            {
+                                if let Some(oldest) = set.iter().next().cloned() {
+                                    set.remove(&oldest);
+                                }
+                            }
+                            set.insert(created.id.clone());
                         }
                         self.seeded_runtime_states
                             .write()
