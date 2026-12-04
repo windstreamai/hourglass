@@ -2,6 +2,23 @@ import crypto from "node:crypto";
 import http from "node:http";
 
 const SANDBOX_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
+const MODAL_GPU_SPEC_PATTERN = /^(T4|L4|A10G|L40S|A100-40GB|A100-80GB|H100|H200|B200)(?::([1-8]))?$/i;
+
+export function normalizeModalGpuSpec(raw) {
+  if (raw === undefined || raw === null || raw === "") {
+    return undefined;
+  }
+  if (typeof raw !== "string") {
+    throw new BridgeHttpError(400, "capability_unsatisfied", "capability_gate");
+  }
+  const match = MODAL_GPU_SPEC_PATTERN.exec(raw.trim());
+  if (!match) {
+    throw new BridgeHttpError(400, "capability_unsatisfied", "capability_gate");
+  }
+  const sku = match[1].toUpperCase();
+  const count = match[2] ? Number(match[2]) : 1;
+  return count > 1 ? `${sku}:${count}` : sku;
+}
 
 export class BridgeHttpError extends Error {
   constructor(status, code, step) {
@@ -104,6 +121,7 @@ export function createModalBridgeDriver({
     const env =
       body.env && typeof body.env === "object" && !Array.isArray(body.env) ? body.env : {};
 
+    const gpu = normalizeModalGpuSpec(body.gpu);
     const app = await modalClient.apps.fromName(appName, { createIfMissing: true });
     const image = modalClient.images.fromRegistry(imageRef);
     const requestedVcpu = Number(body.vcpu);
@@ -114,6 +132,7 @@ export function createModalBridgeDriver({
       cpu: vcpu / 2, // Modal reserves physical cores, with two vCPUs per core.
       memoryMiB: Number(body.memory_mb) > 0 ? Number(body.memory_mb) : 512,
       env,
+      ...(gpu ? { gpu } : {}),
     };
     const entrypoint =
       Array.isArray(body.entrypoint) && body.entrypoint.length > 0

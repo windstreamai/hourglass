@@ -35,11 +35,12 @@ use hourglass_core::telemetry::{
     NoopReceiptSink,
 };
 use hourglass_core::{
-    BillingModel, CapabilityDescriptor, ConfigErrorKind, CreateSandboxRequest, CredentialSource,
-    DiagnosticStep, EgressPolicy, EnvConfigCredentialSource, ExecOutput, ExecRequest, FailureCode,
-    FileReadResponse, FileWriteRequest, HourglassConfig, HourglassError, IsolationTier,
-    OsEnvironment, OutcomeEnvelope, PricingCatalog, ProviderCredentials, ProviderRateCard, Receipt,
-    ReceiptCost, ReceiptOutcome, ReceiptResources, ReceiptSink, ReceiptTimings, RequestAuthContext,
+    canonicalize_gpu_model, BillingModel, CapabilityDescriptor, ConfigErrorKind,
+    CreateSandboxRequest, CredentialSource, DiagnosticStep, DockerProviderConfig, EgressPolicy,
+    EnvConfigCredentialSource, ExecOutput, ExecRequest, FailureCode, FileReadResponse,
+    FileWriteRequest, GpuSpec, HourglassConfig, HourglassError, IsolationTier, OsEnvironment,
+    OutcomeEnvelope, PricingCatalog, ProviderCredentials, ProviderRateCard, Receipt, ReceiptCost,
+    ReceiptOutcome, ReceiptResources, ReceiptSink, ReceiptTimings, RequestAuthContext,
     ResourceSpec, RoutingStrategySpec, SandboxHandle, SandboxOperation, SandboxProvider,
     SandboxState, SandboxStatus, SecretEnvMap, TelemetrySinkKind, WorkloadMode,
     DEFAULT_PRICING_CATALOG_VERSION,
@@ -240,6 +241,14 @@ pub struct SandboxCreateArgs {
     /// Optional guest OS environment required by the Capability Gate (`linux`, `macos`, `windows`, `isolate-runtime`).
     #[arg(long, value_enum, value_name = "OS")]
     pub os: Option<CliOsEnvironment>,
+
+    /// Optional GPU accelerator request (`<MODEL>`, `<MODEL>:<COUNT>`, `:<COUNT>`, `any:<COUNT>`, or `<COUNT>`, e.g. `H100`, `A10G:2`).
+    #[arg(long, value_name = "SPEC")]
+    pub gpu: Option<String>,
+
+    /// Optional per-GPU minimum VRAM floor in GiB (implies 1 GPU when `--gpu` is omitted).
+    #[arg(long, value_name = "GIB")]
+    pub min_vram_gb: Option<u64>,
 }
 
 /// Arguments for `hourglass sandbox exec`.
@@ -525,7 +534,102 @@ pub fn parse_secret_env_pairs(pairs: &[String]) -> Result<SecretEnvMap, Hourglas
     Ok(map)
 }
 
-/// Builds the full 4-provider roster report (`docker`, `fly`, `e2b`, `cloudflare`) for `hourglass providers`.
+/// Parses `--gpu <SPEC>` and `--min-vram-gb <GIB>` CLI flags into a validated [`GpuSpec`].
+///
+/// Supported `--gpu` forms:
+/// - `H100` -> `GpuSpec { model: Some("H100"), count: 1, min_vram_gb }`
+/// - `H100:2` -> `GpuSpec { model: Some("H100"), count: 2, min_vram_gb }`
+/// - `:2`, `any:2`, or `2` -> `GpuSpec { model: None, count: 2, min_vram_gb }`
+/// - `any` -> `GpuSpec { model: None, count: 1, min_vram_gb }`
+///
+/// Passing `--min-vram-gb 80` without `--gpu` requests 1 GPU of any SKU with `>= 80` GiB VRAM.
+pub fn parse_cli_gpu_flags(
+    gpu: Option<&str>,
+    min_vram_gb: Option<u64>,
+) -> Result<Option<GpuSpec>, HourglassError> {
+    if min_vram_gb == Some(0) {
+        return Err(HourglassError::routing(
+            FailureCode::CapabilityUnsatisfied,
+            DiagnosticStep::CapabilityGate,
+        ));
+    }
+
+    let spec = match gpu {
+        None => match min_vram_gb {
+            Some(vram) => GpuSpec::any(1).with_min_vram_gb(vram),
+            None => return Ok(None),
+        },
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(HourglassError::routing(
+                    FailureCode::CapabilityUnsatisfied,
+                    DiagnosticStep::CapabilityGate,
+                ));
+            }
+            let (model, count) = if let Some((left, right)) = trimmed.split_once(':') {
+                if right.is_empty() || right.contains(':') {
+                    return Err(HourglassError::routing(
+                        FailureCode::CapabilityUnsatisfied,
+                        DiagnosticStep::CapabilityGate,
+                    ));
+                }
+                let count = right.parse::<u32>().map_err(|_| {
+                    HourglassError::routing(
+                        FailureCode::CapabilityUnsatisfied,
+                        DiagnosticStep::CapabilityGate,
+                    )
+                })?;
+                let model = if left.is_empty() || left.eq_ignore_ascii_case("any") {
+                    None
+                } else {
+                    Some(left.to_string())
+                };
+                (model, count)
+            } else if trimmed.eq_ignore_ascii_case("any") {
+                (None, 1)
+            } else if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                let count = trimmed.parse::<u32>().map_err(|_| {
+                    HourglassError::routing(
+                        FailureCode::CapabilityUnsatisfied,
+                        DiagnosticStep::CapabilityGate,
+                    )
+                })?;
+                (None, count)
+            } else {
+                (Some(trimmed.to_string()), 1)
+            };
+
+            let candidate = GpuSpec {
+                model,
+                count,
+                min_vram_gb,
+            };
+            if !candidate.is_valid() {
+                return Err(HourglassError::routing(
+                    FailureCode::CapabilityUnsatisfied,
+                    DiagnosticStep::CapabilityGate,
+                ));
+            }
+            GpuSpec {
+                model: candidate.model.as_deref().map(canonicalize_gpu_model),
+                count: candidate.count,
+                min_vram_gb: candidate.min_vram_gb,
+            }
+        }
+    };
+
+    if !spec.is_valid() {
+        return Err(HourglassError::routing(
+            FailureCode::CapabilityUnsatisfied,
+            DiagnosticStep::CapabilityGate,
+        ));
+    }
+
+    Ok(Some(spec))
+}
+
+/// Builds the full 13-provider roster report for `hourglass providers`.
 ///
 /// Optional `env_overrides` allows deterministic unit tests without mutating process env vars.
 pub fn build_providers_report(
@@ -557,9 +661,21 @@ pub fn build_providers_report(
         None => EnvConfigCredentialSource::from_config(probe_cfg)?,
     };
 
+    let docker_caps = DockerProvider::new(Arc::new(EnvConfigCredentialSource::from_config(
+        HourglassConfig::default(),
+    )?))
+    .with_docker_config(&config.providers.docker)
+    .capabilities()
+    .clone();
+    let fly_caps = if config.providers.fly.enable_gpu {
+        FlyProvider::gpu_capabilities()
+    } else {
+        FlyProvider::default_capabilities()
+    };
+
     let descriptors = [
-        DockerProvider::default_capabilities(),
-        FlyProvider::default_capabilities(),
+        docker_caps,
+        fly_caps,
         E2bProvider::default_capabilities(),
         CloudflareProvider::default_capabilities(),
         ModalProvider::default_capabilities(),
@@ -590,6 +706,8 @@ pub fn build_providers_report(
                 vcpu_per_second_usd: 0.0,
                 memory_gb_per_second_usd: 0.0,
                 disk_gb_per_second_usd: 0.0,
+                gpu_per_second_usd: 0.0,
+                gpu_rates: BTreeMap::new(),
                 base_invocation_usd: 0.0,
             });
         let display_name = rate_card.display_name.clone().unwrap_or_else(|| id.clone());
@@ -665,6 +783,12 @@ impl StatelessCliDockerProvider {
             catalog,
             state_store,
         }
+    }
+
+    /// Applies opt-in `[providers.docker]` GPU settings (`enable_gpu`, `gpu_models`, `max_gpus`, `gpu_vram_gb`).
+    pub fn with_docker_config(mut self, config: &DockerProviderConfig) -> Self {
+        self.inner = self.inner.with_docker_config(config);
+        self
     }
 
     fn resolve_docker_host(
@@ -878,6 +1002,14 @@ type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 impl SandboxProvider for StatelessCliDockerProvider {
     fn capabilities(&self) -> &CapabilityDescriptor {
         self.inner.capabilities()
+    }
+
+    fn gpu_vram_hint_gb(&self) -> Option<u64> {
+        self.inner.gpu_vram_hint_gb()
+    }
+
+    fn supports_request(&self, req: &CreateSandboxRequest) -> bool {
+        self.inner.supports_request(req)
     }
 
     fn create<'life0, 'life1, 'async_trait>(
@@ -1524,11 +1656,10 @@ pub fn build_cli_providers(
     let mut providers: Vec<Arc<dyn SandboxProvider>> = Vec::new();
 
     if effective_cfg.providers.docker.enabled {
-        providers.push(Arc::new(StatelessCliDockerProvider::new(
-            Arc::clone(&creds),
-            Some(catalog.clone()),
-            state_store,
-        )));
+        providers.push(Arc::new(
+            StatelessCliDockerProvider::new(Arc::clone(&creds), Some(catalog.clone()), state_store)
+                .with_docker_config(&effective_cfg.providers.docker),
+        ));
     }
     if effective_cfg.providers.fly.enabled {
         providers.push(Arc::new(
@@ -1673,7 +1804,12 @@ pub async fn run_sandbox_with_router(
 ) -> Result<String, HourglassError> {
     if let Some(store) = state_store {
         for rec in store.load_all().into_values() {
-            router.register_sandbox(rec.sandbox_id, rec.provider_id, rec.mode);
+            router.register_sandbox_with_resources(
+                rec.sandbox_id,
+                rec.provider_id,
+                rec.mode,
+                rec.resources,
+            );
         }
     }
 
@@ -1703,7 +1839,14 @@ pub async fn run_sandbox_with_router(
                     CliEgressMode::Full => EgressPolicy::Full,
                 }
             };
-            req.resources = ResourceSpec::new(create_args.vcpu, create_args.memory_mb);
+            let requested_gpu =
+                parse_cli_gpu_flags(create_args.gpu.as_deref(), create_args.min_vram_gb)?;
+            req.resources = ResourceSpec {
+                vcpu: create_args.vcpu,
+                memory_mb: create_args.memory_mb,
+                disk_mb: None,
+                gpu: requested_gpu,
+            };
             req.ttl_secs = create_args.ttl_secs;
             if let Some(grace) = create_args.drain_grace_secs {
                 req.drain_grace_secs = Some(grace);
@@ -1729,10 +1872,22 @@ pub async fn run_sandbox_with_router(
             };
 
             if let Some(store) = state_store {
+                let provisioned_gpu = envelope
+                    .receipt
+                    .resources
+                    .gpu_count
+                    .filter(|&c| c > 0)
+                    .map(|count| GpuSpec {
+                        model: envelope.receipt.resources.gpu_model.clone(),
+                        count,
+                        min_vram_gb: req.resources.gpu.as_ref().and_then(|g| g.min_vram_gb),
+                    })
+                    .or_else(|| req.resources.gpu.clone());
                 let provisioned_resources = ResourceSpec {
                     vcpu: envelope.receipt.resources.vcpu,
                     memory_mb: envelope.receipt.resources.memory_mb,
                     disk_mb: req.resources.disk_mb,
+                    gpu: provisioned_gpu,
                 };
                 let _ = store.upsert(PersistedSandboxRecord {
                     sandbox_id: envelope.data.sandbox_id.clone(),
@@ -2146,6 +2301,8 @@ mod tests {
                     drain_grace_secs: None,
                     min_isolation: None,
                     os: Some(CliOsEnvironment::Macos),
+                    gpu: None,
+                    min_vram_gb: None,
                 }),
             },
             &build_fresh_cli_router(),
@@ -2284,6 +2441,8 @@ mod tests {
                     drain_grace_secs: None,
                     min_isolation: None,
                     os: Some(CliOsEnvironment::Macos),
+                    gpu: None,
+                    min_vram_gb: None,
                 }),
                 "exec" => {
                     let sbx_id =

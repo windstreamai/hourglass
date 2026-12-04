@@ -40,14 +40,23 @@ ledger_path = ".hourglass/receipts.db"
 
 [providers.docker]
 # Local Docker Engine (`Command` + `Worker` modes, `container` isolation tier, `local` $0 billing).
+# GPU passthrough (`docker run --gpus count=<N>,capabilities=gpu`) defaults to `enable_gpu = false`
+# so macOS and CPU-only hosts never match GPU requests unless NVIDIA Container Toolkit is enabled.
 enabled = true
+# enable_gpu = true
+# gpu_models = ["RTX-4090"]
+# max_gpus = 1
+# gpu_vram_gb = 24
 
 [providers.fly]
 # Fly Machines Firecracker microVMs (`Command` + `Worker` modes, `micro_vm` isolation, `uptime` billing).
 # Set `enabled = true` and export `FLY_API_TOKEN` in the server environment to enable.
+# `enable_gpu` defaults to `false` (public Fly GPU Machines were retired July 31, 2026); set
+# `enable_gpu = true` only for private/legacy Fly GPU clusters.
 enabled = false
 org_slug = "personal"
 region = "sjc"
+# enable_gpu = false
 # app_name = "hourglass-sandboxes"
 # api_base_url = "https://api.machines.dev/v1"
 
@@ -90,7 +99,7 @@ enabled = false
 # api_base_url = "https://api.blaxel.ai/v0"
 
 [providers.tensorlake]
-# Tensorlake Sandboxes (`Command` mode, Firecracker/Cloud Hypervisor `micro_vm`, `active_cpu` billing).
+# Tensorlake Sandboxes (`Command` mode, `micro_vm` CPU isolation / `gvisor` GPU ceiling, `active_cpu` billing).
 # Set `enabled = true` and export `TENSORLAKE_API_KEY`.
 enabled = false
 # api_base_url = "https://api.tensorlake.ai"

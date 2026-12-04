@@ -7,8 +7,8 @@
 
 use std::sync::Arc;
 
-use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
 use clap::Args;
 use hourglass_core::telemetry::ReceiptFilter;
 use hourglass_core::{
@@ -18,7 +18,7 @@ use hourglass_core::{
 };
 use hourglass_server::{ApiErrorResponse, CreateSandboxApiRequest, GatewayService};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 use crate::commands::load_runtime_config;
@@ -259,10 +259,9 @@ where
     let mut line = String::new();
     loop {
         line.clear();
-        let bytes_read = reader
-            .read_line(&mut line)
-            .await
-            .map_err(|_| HourglassError::routing(FailureCode::InternalError, DiagnosticStep::Config))?;
+        let bytes_read = reader.read_line(&mut line).await.map_err(|_| {
+            HourglassError::routing(FailureCode::InternalError, DiagnosticStep::Config)
+        })?;
         if bytes_read == 0 {
             break;
         }
@@ -276,18 +275,15 @@ where
             let encoded = serde_json::to_string(&resp).map_err(|_| {
                 HourglassError::routing(FailureCode::InternalError, DiagnosticStep::Telemetry)
             })?;
-            writer
-                .write_all(encoded.as_bytes())
-                .await
-                .map_err(|_| HourglassError::routing(FailureCode::InternalError, DiagnosticStep::Telemetry))?;
-            writer
-                .write_all(b"\n")
-                .await
-                .map_err(|_| HourglassError::routing(FailureCode::InternalError, DiagnosticStep::Telemetry))?;
-            writer
-                .flush()
-                .await
-                .map_err(|_| HourglassError::routing(FailureCode::InternalError, DiagnosticStep::Telemetry))?;
+            writer.write_all(encoded.as_bytes()).await.map_err(|_| {
+                HourglassError::routing(FailureCode::InternalError, DiagnosticStep::Telemetry)
+            })?;
+            writer.write_all(b"\n").await.map_err(|_| {
+                HourglassError::routing(FailureCode::InternalError, DiagnosticStep::Telemetry)
+            })?;
+            writer.flush().await.map_err(|_| {
+                HourglassError::routing(FailureCode::InternalError, DiagnosticStep::Telemetry)
+            })?;
         }
     }
 
@@ -729,7 +725,10 @@ async fn dispatch_tool_call(
         }
         "exec_sandbox" => {
             if ctx.has_byok_override {
-                if let Err(err) = service.ensure_no_byok(ctx, None, SandboxOperation::Exec).await {
+                if let Err(err) = service
+                    .ensure_no_byok(ctx, None, SandboxOperation::Exec)
+                    .await
+                {
                     return McpCallToolResult::from_hourglass_error(&err);
                 }
             }
@@ -942,10 +941,10 @@ mod tests {
     use std::collections::BTreeSet;
     use std::sync::Arc;
 
-    use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+    use base64::Engine as _;
     use hourglass_core::conformance::{
-        DEFAULT_CANARY_SECRET, FakeFailureInjection, FakeSandboxProvider, assert_no_canary_leak,
+        assert_no_canary_leak, FakeFailureInjection, FakeSandboxProvider, DEFAULT_CANARY_SECRET,
     };
     use hourglass_core::telemetry::LocalLedgerSink;
     use hourglass_core::{
@@ -954,13 +953,13 @@ mod tests {
         SandboxState, SandboxStatus, WorkloadMode,
     };
     use hourglass_server::{
-        ApiErrorResponse, DestroyAck, FileReadApiResponse, FileWriteAck, GatewayService,
-        ProvidersListResponse, StatsResponse, build_openapi_document,
+        build_openapi_document, ApiErrorResponse, DestroyAck, FileReadApiResponse, FileWriteAck,
+        GatewayService, ProvidersListResponse, StatsResponse,
     };
-    use serde_json::{Value, json};
+    use serde_json::{json, Value};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-    use super::{MCP_TOOL_NAMES, McpCallToolResult, build_mcp_tool_descriptors, serve_mcp_io};
+    use super::{build_mcp_tool_descriptors, serve_mcp_io, McpCallToolResult, MCP_TOOL_NAMES};
 
     fn camel_to_snake(input: &str) -> String {
         let mut out = String::with_capacity(input.len() + 4);
@@ -1022,7 +1021,8 @@ mod tests {
     fn mcp_tools_map_one_to_one_onto_openapi_v1_operations_with_zero_divergence() {
         let committed_raw =
             std::fs::read_to_string("../../openapi.json").expect("read root openapi.json");
-        let committed_doc: Value = serde_json::from_str(&committed_raw).expect("parse openapi.json");
+        let committed_doc: Value =
+            serde_json::from_str(&committed_raw).expect("parse openapi.json");
         let built_doc = build_openapi_document();
         assert_eq!(committed_doc, built_doc);
 
@@ -1068,6 +1068,16 @@ mod tests {
                 desc.name
             );
         }
+
+        let create_tool = descriptors
+            .iter()
+            .find(|d| d.name == "create_sandbox")
+            .expect("create_sandbox MCP tool");
+        let gpu_props =
+            &create_tool.input_schema["properties"]["resources"]["properties"]["gpu"]["properties"];
+        assert_eq!(gpu_props["model"]["type"], "string");
+        assert_eq!(gpu_props["count"]["minimum"], 1);
+        assert_eq!(gpu_props["min_vram_gb"]["minimum"], 1);
     }
 
     #[tokio::test]
@@ -1167,10 +1177,7 @@ mod tests {
         // 7 lines sent, 1 was a notification -> exactly 6 JSON-RPC responses!
         assert_eq!(phase1_resps.len(), 6);
         assert_eq!(phase1_resps[0]["id"], 1);
-        assert_eq!(
-            phase1_resps[0]["result"]["protocolVersion"],
-            "2025-03-26"
-        );
+        assert_eq!(phase1_resps[0]["result"]["protocolVersion"], "2025-03-26");
         assert_eq!(phase1_resps[0]["result"]["serverInfo"]["name"], "hourglass");
         assert_eq!(phase1_resps[1]["id"], 2);
         assert_eq!(phase1_resps[1]["result"], json!({}));
@@ -1352,8 +1359,7 @@ mod tests {
 
         let stats_res: McpCallToolResult =
             serde_json::from_value(phase2_resps[7]["result"].clone()).unwrap();
-        let stats_parsed: StatsResponse =
-            serde_json::from_str(&stats_res.content[0].text).unwrap();
+        let stats_parsed: StatsResponse = serde_json::from_str(&stats_res.content[0].text).unwrap();
         assert!(stats_parsed.ledger_active);
         // Both (docker, command, in_path) and (docker, worker, out_of_band) cohorts strictly separated!
         assert_eq!(stats_parsed.summaries.len(), 2);
@@ -1392,13 +1398,8 @@ mod tests {
             ..HourglassConfig::default()
         };
         let service = Arc::new(
-            GatewayService::with_ledger_and_providers(
-                cfg,
-                catalog,
-                vec![failing_provider],
-                ledger,
-            )
-            .unwrap(),
+            GatewayService::with_ledger_and_providers(cfg, catalog, vec![failing_provider], ledger)
+                .unwrap(),
         );
 
         let hostile_reqs = vec![
@@ -1464,8 +1465,7 @@ mod tests {
         let byok_call: McpCallToolResult =
             serde_json::from_value(resps[1]["result"].clone()).unwrap();
         assert!(byok_call.is_error);
-        let byok_body: ApiErrorResponse =
-            serde_json::from_str(&byok_call.content[0].text).unwrap();
+        let byok_body: ApiErrorResponse = serde_json::from_str(&byok_call.content[0].text).unwrap();
         assert_eq!(byok_body.failure_code, FailureCode::AuthFailed);
 
         // Response #3: JSON-RPC parse error -32700 without echoing malformed line

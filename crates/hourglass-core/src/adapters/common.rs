@@ -10,8 +10,9 @@ use base64::Engine as _;
 use crate::config::{PricingCatalog, DEFAULT_PRICING_CATALOG_VERSION};
 use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError};
 use crate::types::{
-    BillingModel, Receipt, ReceiptCost, ReceiptOutcome, ReceiptResources, ReceiptTimings,
-    ResourceSpec, SandboxOperation, WorkloadMode,
+    resolve_requested_gpu, BillingModel, CapabilityDescriptor, CreateSandboxRequest, GpuSpec,
+    Receipt, ReceiptCost, ReceiptOutcome, ReceiptResources, ReceiptTimings, ResourceSpec,
+    SandboxOperation, WorkloadMode,
 };
 
 /// Returns elapsed wall-clock milliseconds (clamped to `u64`).
@@ -1219,6 +1220,95 @@ pub(crate) fn build_provider_receipt_with_peak_memory(
         cost,
         outcome,
     )
+}
+
+/// Resolves and validates the GPU allocation for `req` against `capabilities` (and optional
+/// `fallback_vram_gb` ceiling for custom/local GPUs).
+///
+/// - Returns `Ok(None)` when `req` does not request a GPU (`req.resources.gpu` and
+///   `req.capabilities.min_resources.gpu` are both `None`).
+/// - Returns `Ok(Some(allocated_gpu))` with canonicalized/selected `model` when `capabilities`
+///   satisfies the request.
+/// - Returns `Err(HourglassError)` (`FailureCode::CapabilityUnsatisfied` at
+///   `DiagnosticStep::CapabilityGate` with a scrubbed failure [`Receipt`] attached) when the
+///   provider cannot satisfy the GPU requirement or the GPU spec is malformed/contradictory.
+pub(crate) fn resolve_provider_gpu_allocation(
+    capabilities: &CapabilityDescriptor,
+    fallback_billing: BillingModel,
+    catalog: Option<&PricingCatalog>,
+    req: &CreateSandboxRequest,
+    operation: SandboxOperation,
+    fallback_vram_gb: Option<u64>,
+) -> Result<Option<GpuSpec>, HourglassError> {
+    let provider_id = capabilities.provider_id.as_str();
+    let requested = match resolve_requested_gpu(req) {
+        Ok(None) => return Ok(None),
+        Ok(Some(gpu)) => gpu,
+        Err(_) => {
+            let err = HourglassError::provider(
+                provider_id,
+                FailureCode::CapabilityUnsatisfied,
+                DiagnosticStep::CapabilityGate,
+            );
+            let receipt = build_provider_receipt(
+                provider_id,
+                fallback_billing,
+                catalog,
+                None,
+                req.mode,
+                operation,
+                false,
+                &req.resources,
+                0,
+                ReceiptTimings::default(),
+                err.to_receipt_outcome(),
+            );
+            return Err(err.with_receipt(receipt));
+        }
+    };
+
+    let mut receipt_spec = req.resources.clone();
+    receipt_spec.gpu = Some(requested.clone());
+
+    if !capabilities.satisfies_gpu_with_vram_hint(&requested, fallback_vram_gb) {
+        let err = HourglassError::provider(
+            provider_id,
+            FailureCode::CapabilityUnsatisfied,
+            DiagnosticStep::CapabilityGate,
+        );
+        let receipt = build_provider_receipt(
+            provider_id,
+            fallback_billing,
+            catalog,
+            None,
+            req.mode,
+            operation,
+            false,
+            &receipt_spec,
+            0,
+            ReceiptTimings::default(),
+            err.to_receipt_outcome(),
+        );
+        return Err(err.with_receipt(receipt));
+    }
+
+    let selected_model = capabilities.select_gpu_model_with_vram_hint(&requested, fallback_vram_gb);
+    Ok(Some(GpuSpec {
+        model: selected_model,
+        count: requested.count,
+        min_vram_gb: requested.min_vram_gb,
+    }))
+}
+
+/// Formats a canonical [`GpuSpec`] (whose `model` has been resolved) as `<MODEL>` when `count == 1`
+/// or `<MODEL>:<COUNT>` when `count > 1` (used by Modal and Tensorlake control-plane payloads).
+pub(crate) fn format_colon_gpu_spec(gpu: &GpuSpec) -> Option<String> {
+    let model = gpu.model.as_deref()?;
+    if gpu.count <= 1 {
+        Some(model.to_string())
+    } else {
+        Some(format!("{model}:{}", gpu.count))
+    }
 }
 
 /// Maps a client-side wall-clock deadline expiration to a scrubbed [`HourglassError`].

@@ -5,24 +5,24 @@ use std::sync::Arc;
 
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Extension, FromRequest, FromRequestParts, Path, Query, Request, State};
-use axum::http::{HeaderMap, StatusCode, header, request::Parts};
+use axum::http::{header, request::Parts, HeaderMap, StatusCode};
 use axum::middleware;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
 use futures::stream::StreamExt;
 use hourglass_core::telemetry::ReceiptFilter;
 use hourglass_core::{
     DiagnosticStep, ExecRequest, FailureCode, FileWriteRequest, RequestAuthContext,
     SandboxOperation, SecretEnvMap,
 };
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::Deserialize;
 
-use crate::auth::{GatewayAuthConfig, require_v1_auth};
+use crate::auth::{require_v1_auth, GatewayAuthConfig};
 use crate::error::ApiError;
 use crate::openapi::openapi_json_string;
 use crate::service::{

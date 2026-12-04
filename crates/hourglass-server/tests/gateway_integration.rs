@@ -236,10 +236,30 @@ async fn openapi_parity_and_live_schema_validation() {
             snapshot_pause_supported: false,
             command_mode: true,
             worker_mode: true,
+            gpu_models: Vec::new(),
+            max_gpus: 0,
         },
         BillingModel::ActiveCpu,
     ));
-    let (service, ledger) = make_test_service_with_providers(vec![docker_fake, cf_fake]);
+    let modal_fake: Arc<dyn SandboxProvider> = Arc::new(FakeSandboxProvider::with_capabilities(
+        CapabilityDescriptor {
+            provider_id: "modal".to_string(),
+            os_environment: OsEnvironment::Linux,
+            isolation_tier: IsolationTier::GVisor,
+            egress_modes: vec![EgressCapability::None, EgressCapability::Full],
+            secret_proxy_supported: false,
+            zero_ambient_credentials: true,
+            warm_pool_supported: true,
+            snapshot_pause_supported: true,
+            command_mode: true,
+            worker_mode: true,
+            gpu_models: vec!["A10G".to_string(), "H100".to_string(), "B200".to_string()],
+            max_gpus: 8,
+        },
+        BillingModel::ActiveCpu,
+    ));
+    let (service, ledger) =
+        make_test_service_with_providers(vec![docker_fake, cf_fake, modal_fake]);
     let (base_url, server_task) =
         spawn_test_gateway(service, GatewayAuthConfig::unauthenticated()).await;
     let client = reqwest::Client::new();
@@ -290,8 +310,20 @@ async fn openapi_parity_and_live_schema_validation() {
     );
     let typed_providers: ProvidersListResponse =
         serde_json::from_value(providers_val).expect("deserialize ProvidersListResponse");
-    assert_eq!(typed_providers.providers.len(), 2);
-    assert_eq!(typed_providers.pricing_catalog_version, "2026.12.2");
+    assert_eq!(typed_providers.providers.len(), 3);
+    assert_eq!(typed_providers.pricing_catalog_version, "2026.12.3");
+    let modal_info = typed_providers
+        .providers
+        .iter()
+        .find(|p| p.provider_id == "modal")
+        .expect("modal provider entry");
+    assert_eq!(modal_info.capabilities.max_gpus, 8);
+    assert!(modal_info
+        .rate_card
+        .as_ref()
+        .expect("modal rate card")
+        .gpu_rates
+        .contains_key("H100"));
 
     let create_resp = client
         .post(format!("{base_url}/v1/sandboxes"))
@@ -375,6 +407,71 @@ async fn openapi_parity_and_live_schema_validation() {
         "SandboxStatusEnvelope (resources + peak_memory_mb Some)",
     );
 
+    // Validate GPU `POST /v1/sandboxes` (Capability Gate skipping CPU-only docker/cloudflare to select modal),
+    // GPU `ReceiptResources` (`gpu_model`, `gpu_count`, `gpu_seconds`), and `SandboxStatus.resources.gpu`!
+    let gpu_create_resp = client
+        .post(format!("{base_url}/v1/sandboxes"))
+        .json(&json!({
+            "mode": "command",
+            "image": "nvidia/cuda:12.6.0-base-ubuntu24.04",
+            "resources": {
+                "vcpu": 4.0,
+                "memory_mb": 16384,
+                "gpu": { "model": "H100", "count": 2, "min_vram_gb": 80 }
+            },
+            "strategy": {
+                "type": "fallback_chain",
+                "providers": ["docker", "cloudflare", "modal"]
+            }
+        }))
+        .send()
+        .await
+        .expect("POST /v1/sandboxes with GPU");
+    assert_eq!(gpu_create_resp.status(), 201);
+    let gpu_create_val: Value = gpu_create_resp.json().await.unwrap();
+    assert_matches_openapi_schema(
+        &parsed_doc,
+        &json!({ "$ref": "#/components/schemas/SandboxHandleEnvelope" }),
+        &gpu_create_val,
+        "POST /v1/sandboxes (GPU)",
+    );
+    assert_eq!(gpu_create_val["data"]["provider_id"], "modal");
+    assert_eq!(gpu_create_val["receipt"]["resources"]["gpu_model"], "H100");
+    assert_eq!(gpu_create_val["receipt"]["resources"]["gpu_count"], 2);
+    assert!(
+        gpu_create_val["receipt"]["resources"]["gpu_seconds"]
+            .as_f64()
+            .unwrap()
+            > 0.0
+    );
+
+    let gpu_sbx_id = gpu_create_val["data"]["sandbox_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let gpu_status_val: Value = client
+        .get(format!("{base_url}/v1/sandboxes/{gpu_sbx_id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_matches_openapi_schema(
+        &parsed_doc,
+        &json!({ "$ref": "#/components/schemas/SandboxStatusEnvelope" }),
+        &gpu_status_val,
+        "GET /v1/sandboxes/{id} (GPU)",
+    );
+    assert_eq!(
+        gpu_status_val["data"]["resources"]["gpu"]["model"],
+        json!("H100")
+    );
+    assert_eq!(
+        gpu_status_val["data"]["resources"]["gpu"]["count"],
+        json!(2)
+    );
+
     let stats_val: Value = client
         .get(format!("{base_url}/v1/stats"))
         .send()
@@ -390,6 +487,13 @@ async fn openapi_parity_and_live_schema_validation() {
         "GET /v1/stats",
     );
     assert_eq!(stats_val["summaries"][0]["max_peak_memory_mb"], json!(384));
+    let modal_stats = stats_val["summaries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["provider"] == "modal")
+        .expect("modal stats summary");
+    assert!(modal_stats["total_gpu_seconds"].as_f64().unwrap() > 0.0);
 
     server_task.abort();
 }

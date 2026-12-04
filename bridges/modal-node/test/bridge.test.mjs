@@ -133,22 +133,29 @@ function makeBridgeClient(driverOpts) {
   };
 }
 
-test("sandbox creation converts requested vCPUs to Modal physical cores", async (t) => {
+test("sandbox creation converts requested vCPUs to Modal physical cores and forwards validated GPU specs", async (t) => {
   const modalClient = createFakeModalClient();
   const create = t.mock.method(modalClient.sandboxes, "create");
   const driver = createModalBridgeDriver({ modalClient });
 
-  for (const [request, expectedCores] of [
-    [{}, 0.5],
-    [{ vcpu: 1 }, 0.5],
-    [{ vcpu: 0.5 }, 0.25],
-    [{ mode: "worker", vcpu: 4 }, 2],
-    [{ vcpu: 0 }, 0.5],
+  for (const [request, expectedCores, expectedGpu] of [
+    [{}, 0.5, undefined],
+    [{ vcpu: 1 }, 0.5, undefined],
+    [{ vcpu: 0.5 }, 0.25, undefined],
+    [{ mode: "worker", vcpu: 4, gpu: "h100:2" }, 2, "H100:2"],
+    [{ vcpu: 2, gpu: "a100-80gb:1" }, 1, "A100-80GB"],
+    [{ vcpu: 0 }, 0.5, undefined],
   ]) {
     await driver.createSandbox(request);
     const options = create.mock.calls.at(-1).arguments[2];
     assert.equal(options.cpu, expectedCores, JSON.stringify(request));
+    assert.equal(options.gpu, expectedGpu, JSON.stringify(request));
   }
+
+  await assert.rejects(
+    () => driver.createSandbox({ vcpu: 2, gpu: "UNKNOWN-GPU:99" }),
+    (err) => err.status === 400 && err.code === "capability_unsatisfied",
+  );
 });
 
 test("Modal bridge enforces Bearer auth, /workspace confinement, SSE exec, and async gVisor null->137 teardown convergence", async () => {

@@ -1,6 +1,6 @@
 # Hourglass OSS Provider Rate Card
 # Used to compute deterministic catalog_estimated_cost_usd alongside provider_reported_cost_usd.
-pricing_catalog_version = "2026.12.2"
+pricing_catalog_version = "2026.12.3"
 
 [providers.docker]
 display_name = "Docker Engine (Local)"
@@ -16,7 +16,14 @@ billing_model = "uptime"
 vcpu_per_second_usd = 0.00000075
 memory_gb_per_second_usd = 0.00000193
 disk_gb_per_second_usd = 0.00000006
+gpu_per_second_usd = 0.00041700
 base_invocation_usd = 0.0
+
+[providers.fly.gpu_rates]
+"A10G" = 0.00041700
+"L40S" = 0.00034700
+"A100-40GB" = 0.00069400
+"A100-80GB" = 0.00097200
 
 [providers.e2b]
 display_name = "E2B Sandboxes"
@@ -40,7 +47,19 @@ billing_model = "active_cpu"
 vcpu_per_second_usd = 0.00001310
 memory_gb_per_second_usd = 0.00000222
 disk_gb_per_second_usd = 0.0
+gpu_per_second_usd = 0.00030600
 base_invocation_usd = 0.0
+
+[providers.modal.gpu_rates]
+"T4" = 0.00016400
+"L4" = 0.00022200
+"A10G" = 0.00030600
+"L40S" = 0.00054200
+"A100-40GB" = 0.00058300
+"A100-80GB" = 0.00069400
+"H100" = 0.00109700
+"H200" = 0.00126100
+"B200" = 0.00173600
 
 [providers.daytona]
 display_name = "Daytona Sandboxes"
@@ -48,7 +67,19 @@ billing_model = "uptime"
 vcpu_per_second_usd = 0.00001400
 memory_gb_per_second_usd = 0.00000450
 disk_gb_per_second_usd = 0.00000003
+gpu_per_second_usd = 0.00033300
 base_invocation_usd = 0.0
+
+[providers.daytona.gpu_rates]
+"T4" = 0.00018000
+"L4" = 0.00025000
+"A10G" = 0.00033300
+"RTX-4090" = 0.00027800
+"L40S" = 0.00055600
+"A100-40GB" = 0.00063900
+"A100-80GB" = 0.00077800
+"H100" = 0.00116700
+"RTX-PRO-6000" = 0.00069400
 
 [providers.blaxel]
 display_name = "Blaxel Sandboxes"
@@ -64,7 +95,17 @@ billing_model = "active_cpu"
 vcpu_per_second_usd = 0.00001100
 memory_gb_per_second_usd = 0.00000280
 disk_gb_per_second_usd = 0.00000005
+gpu_per_second_usd = 0.00031900
 base_invocation_usd = 0.0
+
+[providers.tensorlake.gpu_rates]
+"T4" = 0.00016700
+"L4" = 0.00022800
+"A10G" = 0.00031900
+"L40S" = 0.00054200
+"A100-40GB" = 0.00059700
+"A100-80GB" = 0.00072200
+"H100" = 0.00111100
 
 [providers.boat]
 display_name = "Boat.dev Sandboxes"

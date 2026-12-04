@@ -16,14 +16,16 @@ use base64::Engine as _;
 use reqwest::{Client, Method, Response};
 use serde::{Deserialize, Serialize};
 
+use crate::adapters::common::resolve_provider_gpu_allocation;
 use crate::config::{FlyProviderConfig, PricingCatalog, DEFAULT_PRICING_CATALOG_VERSION};
 use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError};
 use crate::traits::{CredentialSource, ProviderCredentials, RequestAuthContext, SandboxProvider};
 use crate::types::{
-    BillingModel, CapabilityDescriptor, CreateSandboxRequest, EgressCapability, ExecOutput,
-    ExecRequest, FileReadResponse, FileWriteRequest, IsolationTier, OsEnvironment, OutcomeEnvelope,
-    Receipt, ReceiptCost, ReceiptOutcome, ReceiptResources, ReceiptTimings, ResourceSpec,
-    SandboxHandle, SandboxOperation, SandboxState, SandboxStatus, WorkloadMode,
+    canonicalize_gpu_model, BillingModel, CapabilityDescriptor, CreateSandboxRequest,
+    EgressCapability, ExecOutput, ExecRequest, FileReadResponse, FileWriteRequest, GpuSpec,
+    IsolationTier, OsEnvironment, OutcomeEnvelope, Receipt, ReceiptCost, ReceiptOutcome,
+    ReceiptResources, ReceiptTimings, ResourceSpec, SandboxHandle, SandboxOperation, SandboxState,
+    SandboxStatus, WorkloadMode,
 };
 
 /// Canonical provider identifier for the Fly Machines adapter.
@@ -67,13 +69,37 @@ pub struct FlyGuestSpec {
     pub cpu_kind: String,
     pub cpus: u32,
     pub memory_mb: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpus: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_kind: Option<String>,
+}
+
+fn canonical_to_fly_gpu_kind(model: &str) -> Option<&'static str> {
+    match canonicalize_gpu_model(model).as_str() {
+        "A10G" => Some("a10"),
+        "L40S" => Some("l40s"),
+        "A100-40GB" => Some("a100-pcie-40gb"),
+        "A100-80GB" => Some("a100-sxm4-80gb"),
+        _ => None,
+    }
+}
+
+fn fly_gpu_kind_to_canonical(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "a10" | "a10g" => Some("A10G"),
+        "l40s" => Some("L40S"),
+        "a100-pcie-40gb" | "a100-40gb" => Some("A100-40GB"),
+        "a100-sxm4-80gb" | "a100-80gb" => Some("A100-80GB"),
+        _ => None,
+    }
 }
 
 /// Normalizes a generic [`ResourceSpec`] to valid Fly Machines Firecracker guest dimensions.
 ///
 /// - Shared vCPUs support `{1, 2, 4, 8}` with memory in `256 MiB` increments (`>= 256 MiB`).
 /// - Performance vCPUs support `{1, 2, 4, 8, 16}` with memory in `1024 MiB` increments (`>= 1024 MiB`).
-/// - Requests above `8` vCPUs automatically promote to `performance` class.
+/// - Requests above `8` vCPUs or carrying a GPU automatically promote to `performance` class.
 pub fn normalize_fly_guest(spec: &ResourceSpec, preferred_kind: FlyCpuKind) -> FlyGuestSpec {
     let raw_cpus = if spec.vcpu.is_finite() && spec.vcpu > 0.0 {
         spec.vcpu.ceil() as u32
@@ -81,7 +107,8 @@ pub fn normalize_fly_guest(spec: &ResourceSpec, preferred_kind: FlyCpuKind) -> F
         1
     };
 
-    let effective_kind = if raw_cpus > 8 {
+    let has_gpu = spec.gpu.as_ref().is_some_and(|g| g.count > 0);
+    let effective_kind = if raw_cpus > 8 || has_gpu {
         FlyCpuKind::Performance
     } else {
         preferred_kind
@@ -112,10 +139,23 @@ pub fn normalize_fly_guest(spec: &ResourceSpec, preferred_kind: FlyCpuKind) -> F
         }
     };
 
+    let (gpus, gpu_kind) = match &spec.gpu {
+        Some(gpu) if gpu.count > 0 => (
+            Some(gpu.count),
+            gpu.model
+                .as_deref()
+                .and_then(canonical_to_fly_gpu_kind)
+                .map(str::to_string),
+        ),
+        _ => (None, None),
+    };
+
     FlyGuestSpec {
         cpu_kind: effective_kind.as_str().to_string(),
         cpus,
         memory_mb,
+        gpus,
+        gpu_kind,
     }
 }
 
@@ -298,6 +338,10 @@ struct FlyMachineGuestWire {
     cpus: Option<u32>,
     #[serde(default)]
     memory_mb: Option<u64>,
+    #[serde(default)]
+    gpus: Option<u32>,
+    #[serde(default)]
+    gpu_kind: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -374,11 +418,16 @@ impl FlyProvider {
             .timeout(Duration::from_secs(90))
             .build()
             .unwrap_or_else(|_| Client::new());
+        let capabilities = if config.enable_gpu {
+            Self::gpu_capabilities()
+        } else {
+            Self::default_capabilities()
+        };
 
         Self {
             credential_source,
             config,
-            capabilities: Self::default_capabilities(),
+            capabilities,
             pricing_catalog: PricingCatalog::builtin().ok(),
             client,
             cpu_kind: FlyCpuKind::Shared,
@@ -393,7 +442,8 @@ impl FlyProvider {
         Self::new(credential_source, FlyProviderConfig::default())
     }
 
-    /// Canonical default [`CapabilityDescriptor`] for Fly Machines Firecracker microVMs.
+    /// Canonical default [`CapabilityDescriptor`] for public Fly Machines Firecracker microVMs
+    /// (`gpu_models: []`, `max_gpus: 0` because public Fly GPU infrastructure shut down on July 31, 2026).
     pub fn default_capabilities() -> CapabilityDescriptor {
         CapabilityDescriptor {
             provider_id: PROVIDER_ID.to_string(),
@@ -406,7 +456,36 @@ impl FlyProvider {
             snapshot_pause_supported: true,
             command_mode: true,
             worker_mode: true,
+            gpu_models: Vec::new(),
+            max_gpus: 0,
         }
+    }
+
+    /// [`CapabilityDescriptor`] when `providers.fly.enable_gpu = true` (opt-in dedicated Fly GPU hosts).
+    pub fn gpu_capabilities() -> CapabilityDescriptor {
+        CapabilityDescriptor {
+            gpu_models: vec![
+                "A10G".to_string(),
+                "L40S".to_string(),
+                "A100-40GB".to_string(),
+                "A100-80GB".to_string(),
+            ],
+            max_gpus: 8,
+            ..Self::default_capabilities()
+        }
+    }
+
+    /// Enables or disables opt-in Fly GPU Machine advertisement and `guest.gpus`/`guest.gpu_kind` wiring.
+    pub fn with_gpu_enabled(mut self, enabled: bool) -> Self {
+        self.config.enable_gpu = enabled;
+        let egress_modes = self.capabilities.egress_modes.clone();
+        self.capabilities = if enabled {
+            Self::gpu_capabilities()
+        } else {
+            Self::default_capabilities()
+        };
+        self.capabilities.egress_modes = egress_modes;
+        self
     }
 
     /// Overrides the [`PricingCatalog`] used to stamp `catalog_estimated_cost_usd` on receipts.
@@ -822,6 +901,46 @@ impl SandboxProvider for FlyProvider {
             WorkloadMode::Worker => DiagnosticStep::WorkerBoot,
         };
 
+        let vram_hint = self
+            .max_resources
+            .as_ref()
+            .and_then(|c| c.gpu.as_ref())
+            .and_then(|g| g.min_vram_gb);
+        let allocated_gpu = resolve_provider_gpu_allocation(
+            &self.capabilities,
+            BillingModel::Uptime,
+            self.pricing_catalog.as_ref(),
+            req,
+            op,
+            vram_hint,
+        )?;
+        let mut effective_req_resources = req.resources.clone();
+        effective_req_resources.gpu = allocated_gpu.clone();
+
+        if let Some(ceiling) = &self.max_resources {
+            if !effective_req_resources.fits_within(ceiling)
+                || req
+                    .capabilities
+                    .min_resources
+                    .as_ref()
+                    .is_some_and(|m| !m.fits_within(ceiling))
+            {
+                let err = HourglassError::provider(
+                    PROVIDER_ID,
+                    FailureCode::CapabilityUnsatisfied,
+                    DiagnosticStep::CapabilityGate,
+                );
+                return Err(self.attach_failure_receipt(
+                    err,
+                    None,
+                    req.mode,
+                    op,
+                    &effective_req_resources,
+                    ReceiptTimings::default(),
+                ));
+            }
+        }
+
         if req.image.trim().is_empty() {
             let err =
                 HourglassError::provider(PROVIDER_ID, FailureCode::ImagePullFailed, provision_step);
@@ -830,7 +949,7 @@ impl SandboxProvider for FlyProvider {
                 None,
                 req.mode,
                 op,
-                &req.resources,
+                &effective_req_resources,
                 ReceiptTimings::default(),
             ));
         }
@@ -856,7 +975,7 @@ impl SandboxProvider for FlyProvider {
                         None,
                         req.mode,
                         op,
-                        &req.resources,
+                        &effective_req_resources,
                         ReceiptTimings::default(),
                     ));
                 }
@@ -867,11 +986,12 @@ impl SandboxProvider for FlyProvider {
             }
         };
 
-        let guest = normalize_fly_guest(&req.resources, self.cpu_kind);
-        let provisioned_resources = ResourceSpec {
+        let guest = normalize_fly_guest(&effective_req_resources, self.cpu_kind);
+        let mut provisioned_resources = ResourceSpec {
             vcpu: f64::from(guest.cpus),
             memory_mb: guest.memory_mb,
             disk_mb: req.resources.disk_mb,
+            gpu: allocated_gpu.clone(),
         };
 
         let target = self.resolve_target(None, req.mode, op, &provisioned_resources)?;
@@ -1078,6 +1198,13 @@ impl SandboxProvider for FlyProvider {
             ));
         }
 
+        if let Some(obs) = extract_observed_fly_guest_resources(
+            &created_machine,
+            req.resources.disk_mb,
+            allocated_gpu.as_ref(),
+        ) {
+            provisioned_resources = obs;
+        }
         let ready_at = Instant::now();
         let provision_ms = elapsed_ms_at_least_one(started_at, ready_at);
         let initial_exit_count = count_exit_events(&created_machine.events);
@@ -1734,7 +1861,15 @@ impl SandboxProvider for FlyProvider {
                 .get(sandbox_id)
                 .and_then(|e| e.resources.disk_mb)
                 .or(session.resources.disk_mb);
-            if let Some(obs) = extract_observed_fly_guest_resources(&machine, current_disk_mb) {
+            let current_gpu = guard
+                .get(sandbox_id)
+                .and_then(|e| e.resources.gpu.clone())
+                .or_else(|| session.resources.gpu.clone());
+            if let Some(obs) = extract_observed_fly_guest_resources(
+                &machine,
+                current_disk_mb,
+                current_gpu.as_ref(),
+            ) {
                 if let Some(entry) = guard.get_mut(sandbox_id) {
                     entry.resources = obs.clone();
                 }
@@ -1824,9 +1959,11 @@ impl SandboxProvider for FlyProvider {
                 snap_state_and_post_restart = Some((s_state, s_post_restart));
                 if let Ok(mut guard) = self.sessions.write() {
                     if let Some(entry) = guard.get_mut(sandbox_id) {
-                        if let Some(obs) =
-                            extract_observed_fly_guest_resources(&snap, entry.resources.disk_mb)
-                        {
+                        if let Some(obs) = extract_observed_fly_guest_resources(
+                            &snap,
+                            entry.resources.disk_mb,
+                            entry.resources.gpu.as_ref(),
+                        ) {
                             entry.resources = obs;
                         }
                         entry.observed_exit_count = count_exit_events(&snap.events);
@@ -2162,17 +2299,40 @@ impl SandboxProvider for FlyProvider {
 fn extract_observed_fly_guest_resources(
     machine: &FlyMachineWireResponse,
     disk_mb: Option<u64>,
+    fallback_gpu: Option<&GpuSpec>,
 ) -> Option<ResourceSpec> {
     machine
         .config
         .as_ref()
         .and_then(|c| c.guest.as_ref())
         .and_then(|g| match (g.cpus, g.memory_mb) {
-            (Some(cpus), Some(memory_mb)) if cpus > 0 && memory_mb > 0 => Some(ResourceSpec {
-                vcpu: f64::from(cpus),
-                memory_mb,
-                disk_mb,
-            }),
+            (Some(cpus), Some(memory_mb)) if cpus > 0 && memory_mb > 0 => {
+                let observed_model = g
+                    .gpu_kind
+                    .as_deref()
+                    .and_then(fly_gpu_kind_to_canonical)
+                    .map(str::to_string);
+                let gpu = match (g.gpus.filter(|&c| c > 0), observed_model, fallback_gpu) {
+                    (Some(count), model_opt, fb) => Some(GpuSpec {
+                        model: model_opt.or_else(|| fb.and_then(|fg| fg.model.clone())),
+                        count,
+                        min_vram_gb: fb.and_then(|fg| fg.min_vram_gb),
+                    }),
+                    (None, Some(model), fb) => Some(GpuSpec {
+                        model: Some(model),
+                        count: fb.map(|fg| fg.count).unwrap_or(1),
+                        min_vram_gb: fb.and_then(|fg| fg.min_vram_gb),
+                    }),
+                    (None, None, Some(fb)) => Some(fb.clone()),
+                    (None, None, None) => None,
+                };
+                Some(ResourceSpec {
+                    vcpu: f64::from(cpus),
+                    memory_mb,
+                    disk_mb,
+                    gpu,
+                })
+            }
             _ => None,
         })
 }
@@ -2995,7 +3155,7 @@ mod tests {
         for rcpt in &receipts {
             assert_eq!(rcpt.provider, "fly");
             assert_eq!(rcpt.cost.billing_model, BillingModel::Uptime);
-            assert_eq!(rcpt.cost.pricing_catalog_version, "2026.12.2");
+            assert_eq!(rcpt.cost.pricing_catalog_version, "2026.12.3");
             assert!(rcpt.cost.catalog_estimated_cost_usd > 0.0);
             assert!(rcpt.resources.vcpu_seconds > 0.0);
             assert!(rcpt.resources.memory_gb_seconds > 0.0);
@@ -3309,6 +3469,8 @@ mod tests {
                 cpu_kind: "shared".to_string(),
                 cpus: 1,
                 memory_mb: 256,
+                gpus: None,
+                gpu_kind: None,
             }
         );
         assert_eq!(
@@ -3317,6 +3479,8 @@ mod tests {
                 cpu_kind: "shared".to_string(),
                 cpus: 4,
                 memory_mb: 768,
+                gpus: None,
+                gpu_kind: None,
             }
         );
         assert_eq!(
@@ -3325,6 +3489,8 @@ mod tests {
                 cpu_kind: "performance".to_string(),
                 cpus: 16,
                 memory_mb: 16384,
+                gpus: None,
+                gpu_kind: None,
             }
         );
 
@@ -4653,6 +4819,7 @@ mod tests {
             vcpu: 2.0,
             memory_mb: 1024,
             disk_mb: Some(10_240),
+            gpu: None,
         };
         let created = provider.create(&cmd_req).await.expect("create cmd machine");
         let sbx_id = created.data.sandbox_id;
@@ -4671,6 +4838,7 @@ mod tests {
             vcpu: 4.0,
             memory_mb: 4096,
             disk_mb: Some(10_240),
+            gpu: None,
         };
         assert_eq!(st_resized.data.resources, Some(expected_resized.clone()));
         assert_eq!(st_resized.receipt.resources.vcpu, 4.0);
@@ -4725,6 +4893,7 @@ mod tests {
             vcpu: 2.0,
             memory_mb: 1024,
             disk_mb: Some(10_240),
+            gpu: None,
         };
         let spawned = provider
             .spawn_worker(&worker_req)
@@ -4738,6 +4907,7 @@ mod tests {
                 vcpu: 8.0,
                 memory_mb: 8192,
                 disk_mb: Some(10_240),
+                gpu: None,
             })
         );
         assert_eq!(drained.receipt.resources.vcpu, 8.0);
@@ -4749,5 +4919,85 @@ mod tests {
             .expect("destroy resized worker");
         assert_eq!(w_destroyed.receipt.resources.vcpu, 8.0);
         assert_eq!(w_destroyed.receipt.resources.memory_mb, 8192);
+    }
+
+    #[tokio::test]
+    async fn fly_provider_disables_gpu_by_default_and_maps_opt_in_gpu_guest_fields() {
+        use wiremock::matchers::{method, path};
+        use wiremock::Request as WireRequest;
+
+        let server = MockServer::start().await;
+
+        struct FlyGpuCreateResponder;
+        impl Respond for FlyGpuCreateResponder {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let guest = &body["config"]["guest"];
+                assert_eq!(guest["cpu_kind"], json!("performance"));
+                assert_eq!(guest["gpus"], json!(2));
+                assert_eq!(guest["gpu_kind"], json!("a100-sxm4-80gb"));
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "id": "fly_gpu_m1",
+                    "state": "started",
+                    "config": {
+                        "guest": {
+                            "cpus": 4,
+                            "memory_mb": 16384,
+                            "gpus": 2,
+                            "gpu_kind": "a100-sxm4-80gb"
+                        }
+                    },
+                    "events": []
+                }))
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path("/v1/apps/hg-gpu-app/machines"))
+            .respond_with(FlyGpuCreateResponder)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/apps/hg-gpu-app/machines/fly_gpu_m1/wait"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "ok": true })))
+            .mount(&server)
+            .await;
+
+        // 1. Default FlyProvider (`enable_gpu = false`) fails closed on GPU requests.
+        let default_provider =
+            make_fly_provider(&server.uri(), TEST_FLY_CTRL_TOKEN, Some("hg-gpu-app"));
+        assert_eq!(default_provider.capabilities().max_gpus, 0);
+        assert!(default_provider.capabilities().gpu_models.is_empty());
+
+        let mut gpu_req = CreateSandboxRequest::command("nvidia/cuda:12.6.0-base-ubuntu24.04");
+        gpu_req.egress = crate::types::EgressPolicy::Full;
+        gpu_req.resources = ResourceSpec::new(4.0, 16_384).with_gpu(GpuSpec::new("A100-80GB", 2));
+        assert!(!default_provider.supports_request(&gpu_req));
+        let disabled_err = default_provider.create(&gpu_req).await.unwrap_err();
+        assert_eq!(
+            disabled_err.failure_code(),
+            FailureCode::CapabilityUnsatisfied
+        );
+        assert_eq!(
+            disabled_err.diagnostic_step(),
+            DiagnosticStep::CapabilityGate
+        );
+
+        // 2. Opt-in `with_gpu_enabled(true)` advertises GPU SKUs, promotes `cpu_kind` to `performance`,
+        //    wires `gpus` + `gpu_kind`, and prices A100-80GB GPU-seconds.
+        let gpu_provider = default_provider.with_gpu_enabled(true);
+        assert_eq!(gpu_provider.capabilities().max_gpus, 8);
+        assert!(gpu_provider.supports_request(&gpu_req));
+        let created = gpu_provider
+            .create(&gpu_req)
+            .await
+            .expect("create opt-in Fly GPU machine");
+        assert_eq!(
+            created.receipt.resources.gpu_model.as_deref(),
+            Some("A100-80GB")
+        );
+        assert_eq!(created.receipt.resources.gpu_count, Some(2));
+        assert!(created.receipt.resources.gpu_seconds.unwrap() > 0.0);
+        assert!(created.receipt.cost.catalog_estimated_cost_usd > 0.0);
     }
 }

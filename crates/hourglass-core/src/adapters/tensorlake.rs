@@ -16,18 +16,19 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::adapters::common::{
-    build_provider_receipt, elapsed_ms, is_valid_sandbox_id, map_reqwest_transport_error,
-    map_upstream_http_status, normalize_workspace_path, percent_encode_component,
-    require_valid_sandbox_id, validate_exec_argv,
+    build_provider_receipt, elapsed_ms, format_colon_gpu_spec, is_valid_sandbox_id,
+    map_reqwest_transport_error, map_upstream_http_status, normalize_workspace_path,
+    percent_encode_component, require_valid_sandbox_id, resolve_provider_gpu_allocation,
+    validate_exec_argv,
 };
 use crate::config::{PricingCatalog, TensorlakeProviderConfig};
 use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError};
 use crate::traits::{CredentialSource, ProviderCredentials, RequestAuthContext, SandboxProvider};
 use crate::types::{
-    BillingModel, CapabilityDescriptor, CreateSandboxRequest, EgressCapability, EgressPolicy,
-    ExecOutput, ExecRequest, FileReadResponse, FileWriteRequest, IsolationTier, OsEnvironment,
-    OutcomeEnvelope, Receipt, ReceiptOutcome, ReceiptTimings, ResourceSpec, SandboxHandle,
-    SandboxOperation, SandboxState, SandboxStatus, WorkloadMode,
+    resolve_requested_gpu, BillingModel, CapabilityDescriptor, CreateSandboxRequest,
+    EgressCapability, EgressPolicy, ExecOutput, ExecRequest, FileReadResponse, FileWriteRequest,
+    IsolationTier, OsEnvironment, OutcomeEnvelope, Receipt, ReceiptOutcome, ReceiptTimings,
+    ResourceSpec, SandboxHandle, SandboxOperation, SandboxState, SandboxStatus, WorkloadMode,
 };
 
 /// Canonical provider identifier for Tensorlake Sandboxes.
@@ -68,6 +69,11 @@ impl std::fmt::Debug for TensorlakeProvider {
 
 impl TensorlakeProvider {
     /// Returns the static capability posture for Tensorlake Sandboxes.
+    ///
+    /// CPU-only sandboxes run on Firecracker/Cloud Hypervisor (`IsolationTier::MicroVm`), while
+    /// GPU sandboxes execute under gVisor (`IsolationTier::GVisor`); [`Self::supports_request`]
+    /// and [`Self::create`] enforce that `min_isolation_tier` cannot exceed `GVisor` when a GPU
+    /// is requested.
     pub fn default_capabilities() -> CapabilityDescriptor {
         CapabilityDescriptor {
             provider_id: PROVIDER_ID.to_string(),
@@ -84,6 +90,16 @@ impl TensorlakeProvider {
             snapshot_pause_supported: true,
             command_mode: true,
             worker_mode: false,
+            gpu_models: vec![
+                "T4".to_string(),
+                "L4".to_string(),
+                "A10G".to_string(),
+                "L40S".to_string(),
+                "A100-40GB".to_string(),
+                "A100-80GB".to_string(),
+                "H100".to_string(),
+            ],
+            max_gpus: 8,
         }
     }
 
@@ -369,6 +385,8 @@ struct TensorlakeCreateRequest<'a> {
     image: Option<&'a str>,
     cpus: f64,
     memory_mb: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gpu: Option<&'a str>,
     timeout_secs: u64,
     network: TensorlakeNetworkSpec<'a>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -446,6 +464,26 @@ impl SandboxProvider for TensorlakeProvider {
         &self.capabilities
     }
 
+    fn supports_request(&self, req: &CreateSandboxRequest) -> bool {
+        let requested_gpu = match resolve_requested_gpu(req) {
+            Ok(gpu) => gpu,
+            Err(_) => return false,
+        };
+        if let Some(ref gpu) = requested_gpu {
+            if req
+                .capabilities
+                .min_isolation_tier
+                .is_some_and(|min_tier| min_tier > IsolationTier::GVisor)
+            {
+                return false;
+            }
+            if !self.capabilities.satisfies_gpu(gpu) {
+                return false;
+            }
+        }
+        true
+    }
+
     async fn create(
         &self,
         req: &CreateSandboxRequest,
@@ -464,8 +502,57 @@ impl SandboxProvider for TensorlakeProvider {
             ));
         }
 
+        if !self
+            .capabilities
+            .satisfies(&req.capabilities, req.mode, &req.egress)
+        {
+            let err = HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::CapabilityUnsatisfied,
+                DiagnosticStep::CapabilityGate,
+            );
+            return Err(self.attach_failure_receipt(
+                err,
+                None,
+                WorkloadMode::Command,
+                SandboxOperation::Create,
+                &req.resources,
+            ));
+        }
+
+        let allocated_gpu = resolve_provider_gpu_allocation(
+            &self.capabilities,
+            BillingModel::ActiveCpu,
+            self.pricing_catalog.as_ref(),
+            req,
+            SandboxOperation::Create,
+            None,
+        )?;
+        let mut provisional_resources = req.resources.clone();
+        provisional_resources.gpu = allocated_gpu.clone();
+
+        if allocated_gpu.is_some()
+            && req
+                .capabilities
+                .min_isolation_tier
+                .is_some_and(|min_tier| min_tier > IsolationTier::GVisor)
+        {
+            let err = HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::CapabilityUnsatisfied,
+                DiagnosticStep::CapabilityGate,
+            );
+            return Err(self.attach_failure_receipt(
+                err,
+                None,
+                WorkloadMode::Command,
+                SandboxOperation::Create,
+                &provisional_resources,
+            ));
+        }
+
         let (api_key, api_base, sandbox_domain) =
-            self.resolve_creds(None, SandboxOperation::Create, &req.resources)?;
+            self.resolve_creds(None, SandboxOperation::Create, &provisional_resources)?;
 
         let (allow_internet_access, allow_out) = match &req.egress {
             EgressPolicy::None => (false, None),
@@ -474,17 +561,26 @@ impl SandboxProvider for TensorlakeProvider {
         };
         let trimmed_img = req.image.trim();
         let image = (!trimmed_img.is_empty()).then_some(trimmed_img);
+        let gpu_wire = allocated_gpu.as_ref().and_then(format_colon_gpu_spec);
 
         let payload = TensorlakeCreateRequest {
             image,
             cpus: req.resources.vcpu.max(1.0),
             memory_mb: req.resources.memory_mb.max(1024),
+            gpu: gpu_wire.as_deref(),
             timeout_secs: req.ttl_secs.max(1),
             network: TensorlakeNetworkSpec {
                 allow_internet_access,
                 allow_out,
             },
             env: req.env.expose_for_guest_injection(),
+        };
+
+        let allocated_resources = ResourceSpec {
+            vcpu: payload.cpus,
+            memory_mb: payload.memory_mb,
+            disk_mb: None,
+            gpu: allocated_gpu,
         };
 
         let url = format!("{api_base}/sandboxes");
@@ -504,7 +600,7 @@ impl SandboxProvider for TensorlakeProvider {
                     None,
                     WorkloadMode::Command,
                     SandboxOperation::Create,
-                    &req.resources,
+                    &allocated_resources,
                 )
             })?;
 
@@ -518,7 +614,7 @@ impl SandboxProvider for TensorlakeProvider {
                 None,
                 WorkloadMode::Command,
                 SandboxOperation::Create,
-                &req.resources,
+                &allocated_resources,
             ));
         }
 
@@ -533,7 +629,7 @@ impl SandboxProvider for TensorlakeProvider {
                 None,
                 WorkloadMode::Command,
                 SandboxOperation::Create,
-                &req.resources,
+                &allocated_resources,
             )
         })?;
         if !is_valid_sandbox_id(&created.id) {
@@ -547,7 +643,7 @@ impl SandboxProvider for TensorlakeProvider {
                 None,
                 WorkloadMode::Command,
                 SandboxOperation::Create,
-                &req.resources,
+                &allocated_resources,
             ));
         }
 
@@ -563,11 +659,6 @@ impl SandboxProvider for TensorlakeProvider {
             })
             .unwrap_or_else(|| format!("https://{}.{sandbox_domain}", created.id));
 
-        let allocated_resources = ResourceSpec {
-            vcpu: payload.cpus,
-            memory_mb: payload.memory_mb,
-            disk_mb: None,
-        };
         let provision_ms = elapsed_ms(started).max(1);
         self.sessions
             .write()
@@ -1843,5 +1934,59 @@ mod tests {
             .expect("read_file uses recovered proxy URL");
         assert_eq!(read_out.data.contents, b"\x00\xfftl");
         assert_eq!(describe_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn tensorlake_gpu_wires_colon_spec_and_enforces_gvisor_isolation_ceiling() {
+        let control_server = MockServer::start().await;
+
+        struct GpuCreateResponder;
+        impl Respond for GpuCreateResponder {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                assert_eq!(body["gpu"], json!("H100:2"));
+                ResponseTemplate::new(201).set_body_json(json!({
+                    "id": "tl_gpu_01",
+                    "status": "running"
+                }))
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path("/sandboxes"))
+            .and(bearer_token(TEST_TL_KEY))
+            .respond_with(GpuCreateResponder)
+            .mount(&control_server)
+            .await;
+
+        let provider = tensorlake_for(&control_server.uri());
+
+        // 1. CPU-only request satisfies `MicroVm` floor.
+        let mut cpu_microvm = CreateSandboxRequest::command("ubuntu:24.04");
+        cpu_microvm.capabilities.min_isolation_tier = Some(IsolationTier::MicroVm);
+        assert!(provider.supports_request(&cpu_microvm));
+
+        // 2. GPU request with `min_isolation_tier = MicroVm` MUST fail closed because Tensorlake GPU
+        //    sandboxes run on `IsolationTier::GVisor`!
+        let mut gpu_microvm = CreateSandboxRequest::command("nvidia/cuda:12.6.0-base-ubuntu24.04");
+        gpu_microvm.resources =
+            ResourceSpec::new(8.0, 32_768).with_gpu(crate::types::GpuSpec::new("H100", 2));
+        gpu_microvm.capabilities.min_isolation_tier = Some(IsolationTier::MicroVm);
+        assert!(!provider.supports_request(&gpu_microvm));
+        let iso_err = provider.create(&gpu_microvm).await.unwrap_err();
+        assert_eq!(iso_err.failure_code(), FailureCode::CapabilityUnsatisfied);
+        assert_eq!(iso_err.diagnostic_step(), DiagnosticStep::CapabilityGate);
+
+        // 3. GPU request with `min_isolation_tier = GVisor` succeeds and records GPU receipts.
+        let mut gpu_gvisor = gpu_microvm;
+        gpu_gvisor.capabilities.min_isolation_tier = Some(IsolationTier::GVisor);
+        assert!(provider.supports_request(&gpu_gvisor));
+        let created = provider
+            .create(&gpu_gvisor)
+            .await
+            .expect("create GPU on tensorlake");
+        assert_eq!(created.receipt.resources.gpu_model.as_deref(), Some("H100"));
+        assert_eq!(created.receipt.resources.gpu_count, Some(2));
+        assert!(created.receipt.cost.catalog_estimated_cost_usd > 0.0);
     }
 }

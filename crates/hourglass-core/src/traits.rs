@@ -8,9 +8,9 @@ use async_trait::async_trait;
 use crate::config::HourglassConfig;
 use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError};
 use crate::types::{
-    CapabilityDescriptor, CreateSandboxRequest, ExecOutput, ExecRequest, FileReadResponse,
-    FileWriteRequest, OutcomeEnvelope, Receipt, ResourceSpec, SandboxHandle, SandboxStatus,
-    WorkloadMode,
+    resolve_requested_gpu, CapabilityDescriptor, CreateSandboxRequest, ExecOutput, ExecRequest,
+    FileReadResponse, FileWriteRequest, OutcomeEnvelope, Receipt, ResourceSpec, SandboxHandle,
+    SandboxStatus, WorkloadMode,
 };
 
 /// Provider adapter contract supporting imperative `Command` mode and outbound `Worker` mode.
@@ -33,6 +33,14 @@ pub trait SandboxProvider: Send + Sync {
         None
     }
 
+    /// Optional per-device GPU VRAM hint in GiB used by the Capability Gate when a provider
+    /// exposes generic local GPUs or custom GPU SKUs not in the built-in VRAM table.
+    fn gpu_vram_hint_gb(&self) -> Option<u64> {
+        self.max_resources()
+            .and_then(|c| c.gpu)
+            .and_then(|g| g.min_vram_gb)
+    }
+
     /// Request-aware eligibility check invoked by [`crate::router::filter_eligible_providers`].
     ///
     /// By default, enforces [`Self::max_resources`] against `req.resources` and
@@ -41,6 +49,18 @@ pub trait SandboxProvider: Send + Sync {
     /// can override this method so Stage 1 filtering neither over-clamps explicit overrides nor
     /// admits generic requests that exceed built-in tiers.
     fn supports_request(&self, req: &CreateSandboxRequest) -> bool {
+        let requested_gpu = match resolve_requested_gpu(req) {
+            Ok(gpu) => gpu,
+            Err(_) => return false,
+        };
+        if let Some(ref gpu) = requested_gpu {
+            if !self
+                .capabilities()
+                .satisfies_gpu_with_vram_hint(gpu, self.gpu_vram_hint_gb())
+            {
+                return false;
+            }
+        }
         if let Some(ceiling) = self.max_resources() {
             if !req.resources.fits_within(&ceiling) {
                 return false;

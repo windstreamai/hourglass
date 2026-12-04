@@ -23,10 +23,11 @@ pub use traits::{
     RequestAuthContext, RoutingStrategy, SandboxProvider,
 };
 pub use types::{
+    canonicalize_gpu_model, is_safe_gpu_model_id, known_gpu_model_vram_gb, resolve_requested_gpu,
     BillingModel, CapabilityDescriptor, CapabilityRequirements, CreateSandboxRequest,
     EgressCapability, EgressPolicy, ExecOutput, ExecRequest, ExecStreamEvent, FileReadResponse,
-    FileWriteRequest, IsolationTier, MeasurementVantage, OsEnvironment, OutcomeEnvelope, Receipt,
-    ReceiptCost, ReceiptOutcome, ReceiptResources, ReceiptTimings, ResourceSpec,
-    RoutingStrategySpec, SandboxHandle, SandboxOperation, SandboxState, SandboxStatus,
-    SecretEnvMap, WorkloadMode,
+    FileWriteRequest, GpuSpec, InvalidGpuSpec, IsolationTier, MeasurementVantage, OsEnvironment,
+    OutcomeEnvelope, Receipt, ReceiptCost, ReceiptOutcome, ReceiptResources, ReceiptTimings,
+    ResourceSpec, RoutingStrategySpec, SandboxHandle, SandboxOperation, SandboxState,
+    SandboxStatus, SecretEnvMap, WorkloadMode,
 };

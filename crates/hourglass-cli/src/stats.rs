@@ -9,7 +9,7 @@ use clap::Args;
 use hourglass_core::telemetry::{LocalLedgerSink, ReceiptFilter};
 use hourglass_core::{HourglassConfig, HourglassError, PricingCatalog, WorkloadMode};
 
-use crate::format::{CliWorkloadMode, TableOutputFormat, format_benchmark_summaries};
+use crate::format::{format_benchmark_summaries, CliWorkloadMode, TableOutputFormat};
 
 /// Arguments for `hourglass stats`.
 #[derive(Debug, Clone, Args, Default, PartialEq, Eq)]

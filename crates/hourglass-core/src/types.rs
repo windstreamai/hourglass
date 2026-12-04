@@ -105,6 +105,10 @@ pub struct CapabilityDescriptor {
     pub snapshot_pause_supported: bool,
     pub command_mode: bool,
     pub worker_mode: bool,
+    #[serde(default)]
+    pub gpu_models: Vec<String>,
+    #[serde(default)]
+    pub max_gpus: u32,
 }
 
 impl CapabilityDescriptor {
@@ -119,6 +123,130 @@ impl CapabilityDescriptor {
     /// Returns `true` if this provider supports the requested [`EgressCapability`].
     pub fn supports_egress(&self, capability: EgressCapability) -> bool {
         self.egress_modes.contains(&capability)
+    }
+
+    /// Returns `true` if this provider advertises the requested GPU model SKU.
+    pub fn supports_gpu_model(&self, model: &str) -> bool {
+        if !is_safe_gpu_model_id(model.trim()) {
+            return false;
+        }
+        let wanted = canonicalize_gpu_model(model);
+        self.gpu_models
+            .iter()
+            .any(|candidate| canonicalize_gpu_model(candidate) == wanted)
+    }
+
+    /// Evaluates whether this provider's advertised GPU fleet satisfies `gpu`.
+    pub fn satisfies_gpu(&self, gpu: &GpuSpec) -> bool {
+        self.satisfies_gpu_with_vram_hint(gpu, None)
+    }
+
+    /// Evaluates whether this provider satisfies `gpu`, consulting `fallback_vram_gb` when an
+    /// advertised custom GPU SKU (or generic local Docker GPU host) is not in the built-in VRAM table.
+    pub fn satisfies_gpu_with_vram_hint(
+        &self,
+        gpu: &GpuSpec,
+        fallback_vram_gb: Option<u64>,
+    ) -> bool {
+        if !gpu.is_valid() || self.max_gpus == 0 || gpu.count > self.max_gpus {
+            return false;
+        }
+
+        let effective_model_vram = |canonical_model: &str| match (
+            known_gpu_model_vram_gb(canonical_model),
+            fallback_vram_gb,
+        ) {
+            (Some(kv), Some(hv)) => Some(kv.min(hv)),
+            (Some(kv), None) => Some(kv),
+            (None, Some(hv)) => Some(hv),
+            (None, None) => None,
+        };
+
+        if let Some(ref raw_model) = gpu.model {
+            let wanted = canonicalize_gpu_model(raw_model);
+            if !self
+                .gpu_models
+                .iter()
+                .any(|m| canonicalize_gpu_model(m) == wanted)
+            {
+                return false;
+            }
+            if let Some(req_vram) = gpu.min_vram_gb {
+                match effective_model_vram(&wanted) {
+                    Some(vram) if vram >= req_vram => {}
+                    _ => return false,
+                }
+            }
+            return true;
+        }
+
+        if self.gpu_models.is_empty() {
+            return match gpu.min_vram_gb {
+                Some(req_vram) => fallback_vram_gb.is_some_and(|hv| hv >= req_vram),
+                None => true,
+            };
+        }
+
+        match gpu.min_vram_gb {
+            Some(req_vram) => self.gpu_models.iter().any(|m| {
+                let canon = canonicalize_gpu_model(m);
+                effective_model_vram(&canon).is_some_and(|vram| vram >= req_vram)
+            }),
+            None => true,
+        }
+    }
+
+    /// Selects the concrete canonical GPU SKU to allocate for `gpu` (`None` if unsatisfied or if
+    /// the provider exposes generic unnamed local GPUs).
+    pub fn select_gpu_model(&self, gpu: &GpuSpec) -> Option<String> {
+        self.select_gpu_model_with_vram_hint(gpu, None)
+    }
+
+    /// Variant of [`Self::select_gpu_model`] consulting `fallback_vram_gb` for custom/local GPUs.
+    pub fn select_gpu_model_with_vram_hint(
+        &self,
+        gpu: &GpuSpec,
+        fallback_vram_gb: Option<u64>,
+    ) -> Option<String> {
+        if !self.satisfies_gpu_with_vram_hint(gpu, fallback_vram_gb) {
+            return None;
+        }
+        if let Some(ref raw_model) = gpu.model {
+            return Some(canonicalize_gpu_model(raw_model));
+        }
+        if self.gpu_models.is_empty() {
+            return None;
+        }
+
+        let effective_model_vram = |canonical_model: &str| match (
+            known_gpu_model_vram_gb(canonical_model),
+            fallback_vram_gb,
+        ) {
+            (Some(kv), Some(hv)) => Some(kv.min(hv)),
+            (Some(kv), None) => Some(kv),
+            (None, Some(hv)) => Some(hv),
+            (None, None) => None,
+        };
+
+        let mut best: Option<(u64, usize, String)> = None;
+        for (idx, candidate) in self.gpu_models.iter().enumerate() {
+            let canon = canonicalize_gpu_model(candidate);
+            let vram = effective_model_vram(&canon);
+            if let Some(req_vram) = gpu.min_vram_gb {
+                if !vram.is_some_and(|v| v >= req_vram) {
+                    continue;
+                }
+            }
+            let sort_vram = vram.unwrap_or(u64::MAX - 1);
+            let replace = match &best {
+                None => true,
+                Some((best_vram, best_idx, _)) => (sort_vram, idx) < (*best_vram, *best_idx),
+            };
+            if replace {
+                best = Some((sort_vram, idx, canon));
+            }
+        }
+        best.map(|(_, _, model)| model)
     }
 
     /// Evaluates whether this descriptor satisfies the requested mode, egress policy, and capability floor.
@@ -156,8 +284,272 @@ impl CapabilityDescriptor {
         if reqs.require_snapshot_pause && !self.snapshot_pause_supported {
             return false;
         }
+        if let Some(min_res) = &reqs.min_resources {
+            if !min_res.vcpu.is_finite() || min_res.vcpu <= 0.0 || min_res.memory_mb == 0 {
+                return false;
+            }
+            if let Some(ref min_gpu) = min_res.gpu {
+                if !min_gpu.is_valid() || self.max_gpus == 0 || min_gpu.count > self.max_gpus {
+                    return false;
+                }
+                if let Some(ref wanted_raw) = min_gpu.model {
+                    let wanted = canonicalize_gpu_model(wanted_raw);
+                    if !self
+                        .gpu_models
+                        .iter()
+                        .any(|m| canonicalize_gpu_model(m) == wanted)
+                    {
+                        return false;
+                    }
+                    if let (Some(req_vram), Some(known_vram)) =
+                        (min_gpu.min_vram_gb, known_gpu_model_vram_gb(&wanted))
+                    {
+                        if known_vram < req_vram {
+                            return false;
+                        }
+                    }
+                } else if let Some(req_vram) = min_gpu.min_vram_gb {
+                    if !self.gpu_models.is_empty()
+                        && self
+                            .gpu_models
+                            .iter()
+                            .all(|m| known_gpu_model_vram_gb(m).is_some_and(|kv| kv < req_vram))
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
         true
     }
+}
+
+fn default_gpu_count() -> u32 {
+    1
+}
+
+/// Returns `true` if `value` is a bounded, safe GPU SKU identifier (`1..=64` ASCII bytes starting
+/// with `[A-Za-z0-9]` and containing only `[A-Za-z0-9._-]`).
+pub fn is_safe_gpu_model_id(value: &str) -> bool {
+    if value.is_empty() || value.len() > 64 {
+        return false;
+    }
+    let mut bytes = value.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Normalizes common GPU model aliases to Hourglass canonical SKU identifiers.
+///
+/// Unsafe or malformed strings are returned unchanged so [`GpuSpec::is_valid`] rejects them fail-closed.
+pub fn canonicalize_gpu_model(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !is_safe_gpu_model_id(trimmed) {
+        return raw.to_string();
+    }
+    let upper = trimmed.to_ascii_uppercase().replace('_', "-");
+    match upper.as_str() {
+        "T4" | "NVIDIA-T4" | "TESLA-T4" => "T4".to_string(),
+        "L4" | "NVIDIA-L4" => "L4".to_string(),
+        "A10" | "A10G" | "NVIDIA-A10G" => "A10G".to_string(),
+        "RTX3090" | "RTX-3090" | "NVIDIA-RTX-3090" => "RTX-3090".to_string(),
+        "RTX4090" | "RTX-4090" | "NVIDIA-RTX-4090" => "RTX-4090".to_string(),
+        "V100" | "V100-16GB" | "TESLA-V100-16GB" => "V100-16GB".to_string(),
+        "V100-32GB" | "TESLA-V100-32GB" => "V100-32GB".to_string(),
+        "A100" | "A100-40GB" | "A100-PCIE-40GB" | "NVIDIA-A100-40GB" => "A100-40GB".to_string(),
+        "A40" | "NVIDIA-A40" => "A40".to_string(),
+        "L40" | "NVIDIA-L40" => "L40".to_string(),
+        "L40S" | "NVIDIA-L40S" => "L40S".to_string(),
+        "RTX-6000-ADA" | "RTX6000ADA" => "RTX-6000-ADA".to_string(),
+        "A100-80GB" | "A100-SXM4-80GB" | "A100-SXM-80GB" | "NVIDIA-A100-80GB" => {
+            "A100-80GB".to_string()
+        }
+        "H100" | "H100-80GB" | "H100-SXM" | "H100-PCIE" | "NVIDIA-H100" => "H100".to_string(),
+        "RTX-PRO-6000" | "RTXPRO6000" | "NVIDIA-RTX-PRO-6000" => "RTX-PRO-6000".to_string(),
+        "H200" | "H200-141GB" | "NVIDIA-H200" => "H200".to_string(),
+        "MI300X" | "AMD-MI300X" => "MI300X".to_string(),
+        "B200" | "B200-192GB" | "NVIDIA-B200" => "B200".to_string(),
+        _ => trimmed.to_ascii_uppercase(),
+    }
+}
+
+/// Returns per-device VRAM in GiB for known datacenter and workstation GPU models.
+pub fn known_gpu_model_vram_gb(model: &str) -> Option<u64> {
+    if !is_safe_gpu_model_id(model.trim()) {
+        return None;
+    }
+    match canonicalize_gpu_model(model).as_str() {
+        "T4" | "V100-16GB" => Some(16),
+        "L4" | "A10G" | "RTX-3090" | "RTX-4090" => Some(24),
+        "V100-32GB" => Some(32),
+        "A100-40GB" => Some(40),
+        "A40" | "L40" | "L40S" | "RTX-6000-ADA" => Some(48),
+        "A100-80GB" | "H100" => Some(80),
+        "RTX-PRO-6000" => Some(96),
+        "H200" => Some(141),
+        "MI300X" | "B200" => Some(192),
+        _ => None,
+    }
+}
+
+/// Accelerator allocation or floor specification for GPU-capable sandboxes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuSpec {
+    /// Canonical GPU SKU identifier (e.g. `"T4"`, `"L4"`, `"A10G"`, `"L40S"`, `"A100-40GB"`,
+    /// `"A100-80GB"`, `"H100"`, `"H200"`, `"B200"`). When `None`, any provider GPU meeting
+    /// `count` and `min_vram_gb` is eligible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Number of accelerator devices requested (`>= 1`, defaults to `1`).
+    #[serde(default = "default_gpu_count")]
+    pub count: u32,
+    /// Optional per-GPU minimum VRAM floor in GiB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_vram_gb: Option<u64>,
+}
+
+impl Default for GpuSpec {
+    fn default() -> Self {
+        Self {
+            model: None,
+            count: 1,
+            min_vram_gb: None,
+        }
+    }
+}
+
+impl GpuSpec {
+    /// Creates a [`GpuSpec`] requesting `count` devices of `model`.
+    pub fn new(model: impl Into<String>, count: u32) -> Self {
+        let raw = model.into();
+        Self {
+            model: Some(canonicalize_gpu_model(&raw)),
+            count,
+            min_vram_gb: None,
+        }
+    }
+
+    /// Creates a single-device [`GpuSpec`] (`count = 1`) for `model`.
+    pub fn model(model: impl Into<String>) -> Self {
+        Self::new(model, 1)
+    }
+
+    /// Creates a model-agnostic [`GpuSpec`] requesting `count` devices of any eligible GPU SKU.
+    pub const fn any(count: u32) -> Self {
+        Self {
+            model: None,
+            count,
+            min_vram_gb: None,
+        }
+    }
+
+    /// Attaches a per-device minimum VRAM floor in GiB.
+    pub const fn with_min_vram_gb(mut self, min_vram_gb: u64) -> Self {
+        self.min_vram_gb = Some(min_vram_gb);
+        self
+    }
+
+    /// Returns `true` if `count >= 1`, `min_vram_gb != Some(0)`, and `model` (if present) is a
+    /// safe bounded SKU identifier without whitespace, control bytes, or URL characters.
+    pub fn is_valid(&self) -> bool {
+        if self.count == 0 {
+            return false;
+        }
+        if self.min_vram_gb == Some(0) {
+            return false;
+        }
+        if let Some(ref model) = self.model {
+            let trimmed = model.trim();
+            if trimmed != model || !is_safe_gpu_model_id(trimmed) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Returns a copy with `model` normalized via [`canonicalize_gpu_model`].
+    pub fn canonicalized(&self) -> Self {
+        Self {
+            model: self.model.as_deref().map(canonicalize_gpu_model),
+            count: self.count,
+            min_vram_gb: self.min_vram_gb,
+        }
+    }
+}
+
+/// Bounded unit error returned when a [`CreateSandboxRequest`] carries a malformed or
+/// contradictory GPU specification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidGpuSpec;
+
+impl fmt::Display for InvalidGpuSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("invalid or contradictory GPU specification")
+    }
+}
+
+impl std::error::Error for InvalidGpuSpec {}
+
+/// Reconciles `req.resources.gpu` and `req.capabilities.min_resources` GPU floors into a single
+/// validated [`GpuSpec`] (`Ok(None)` for CPU-only requests, `Err(InvalidGpuSpec)` for malformed or
+/// contradictory GPU specifications).
+pub fn resolve_requested_gpu(
+    req: &CreateSandboxRequest,
+) -> Result<Option<GpuSpec>, InvalidGpuSpec> {
+    let res_gpu = req.resources.gpu.as_ref();
+    let min_gpu = req
+        .capabilities
+        .min_resources
+        .as_ref()
+        .and_then(|m| m.gpu.as_ref());
+
+    let merged = match (res_gpu, min_gpu) {
+        (None, None) => return Ok(None),
+        (Some(g), None) | (None, Some(g)) => {
+            if !g.is_valid() {
+                return Err(InvalidGpuSpec);
+            }
+            g.canonicalized()
+        }
+        (Some(rg), Some(mg)) => {
+            if !rg.is_valid() || !mg.is_valid() {
+                return Err(InvalidGpuSpec);
+            }
+            let rc = rg.canonicalized();
+            let mc = mg.canonicalized();
+            let model = match (rc.model, mc.model) {
+                (Some(a), Some(b)) if a == b => Some(a),
+                (Some(_), Some(_)) => return Err(InvalidGpuSpec),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            };
+            let min_vram_gb = match (rc.min_vram_gb, mc.min_vram_gb) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            };
+            GpuSpec {
+                model,
+                count: rc.count.max(mc.count),
+                min_vram_gb,
+            }
+        }
+    };
+
+    if let (Some(ref model), Some(req_vram)) = (&merged.model, merged.min_vram_gb) {
+        if let Some(known_vram) = known_gpu_model_vram_gb(model) {
+            if known_vram < req_vram {
+                return Err(InvalidGpuSpec);
+            }
+        }
+    }
+
+    Ok(Some(merged))
 }
 
 /// Requested or ceiling compute resources for a sandbox instance.
@@ -167,6 +559,8 @@ pub struct ResourceSpec {
     pub memory_mb: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<GpuSpec>,
 }
 
 impl Default for ResourceSpec {
@@ -175,6 +569,7 @@ impl Default for ResourceSpec {
             vcpu: 1.0,
             memory_mb: 512,
             disk_mb: None,
+            gpu: None,
         }
     }
 }
@@ -186,7 +581,14 @@ impl ResourceSpec {
             vcpu,
             memory_mb,
             disk_mb: None,
+            gpu: None,
         }
+    }
+
+    /// Attaches a [`GpuSpec`] accelerator requirement to this [`ResourceSpec`].
+    pub fn with_gpu(mut self, gpu: GpuSpec) -> Self {
+        self.gpu = Some(gpu);
+        self
     }
 
     /// Returns `true` if `self` fits within the given `ceiling` specification.
@@ -200,6 +602,46 @@ impl ResourceSpec {
         if let (Some(req_disk), Some(max_disk)) = (self.disk_mb, ceiling.disk_mb) {
             if req_disk > max_disk {
                 return false;
+            }
+        }
+        if let Some(ref req_gpu) = self.gpu {
+            if !req_gpu.is_valid() {
+                return false;
+            }
+            if let (Some(ref model), Some(req_vram)) = (&req_gpu.model, req_gpu.min_vram_gb) {
+                if let Some(known_vram) = known_gpu_model_vram_gb(model) {
+                    if known_vram < req_vram {
+                        return false;
+                    }
+                }
+            }
+            if let Some(ref max_gpu) = ceiling.gpu {
+                if !max_gpu.is_valid() || req_gpu.count > max_gpu.count {
+                    return false;
+                }
+                if let (Some(ref req_model), Some(ref max_model)) = (&req_gpu.model, &max_gpu.model)
+                {
+                    if canonicalize_gpu_model(req_model) != canonicalize_gpu_model(max_model) {
+                        return false;
+                    }
+                }
+                let ceiling_vram = max_gpu
+                    .min_vram_gb
+                    .or_else(|| max_gpu.model.as_deref().and_then(known_gpu_model_vram_gb));
+                if let Some(max_vram) = ceiling_vram {
+                    if let Some(req_vram) = req_gpu.min_vram_gb {
+                        if req_vram > max_vram {
+                            return false;
+                        }
+                    }
+                    if let Some(req_model_vram) =
+                        req_gpu.model.as_deref().and_then(known_gpu_model_vram_gb)
+                    {
+                        if req_model_vram > max_vram {
+                            return false;
+                        }
+                    }
+                }
             }
         }
         true
@@ -603,6 +1045,12 @@ pub struct ReceiptResources {
     pub disk_gb_seconds: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peak_memory_mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_seconds: Option<f64>,
 }
 
 impl ReceiptResources {
@@ -611,6 +1059,14 @@ impl ReceiptResources {
         let secs = (duration_ms as f64) / 1000.0;
         let memory_gb = (spec.memory_mb as f64) / 1024.0;
         let disk_gb_seconds = spec.disk_mb.map(|mb| ((mb as f64) / 1024.0) * secs);
+        let (gpu_model, gpu_count, gpu_seconds) = match &spec.gpu {
+            Some(gpu) if gpu.is_valid() => (
+                gpu.model.as_deref().map(canonicalize_gpu_model),
+                Some(gpu.count),
+                Some((gpu.count as f64) * secs),
+            ),
+            _ => (None, None, None),
+        };
         Self {
             vcpu: spec.vcpu,
             memory_mb: spec.memory_mb,
@@ -618,6 +1074,9 @@ impl ReceiptResources {
             memory_gb_seconds: memory_gb * secs,
             disk_gb_seconds,
             peak_memory_mb: None,
+            gpu_model,
+            gpu_count,
+            gpu_seconds,
         }
     }
 
@@ -637,6 +1096,9 @@ impl Default for ReceiptResources {
             memory_gb_seconds: 0.0,
             disk_gb_seconds: None,
             peak_memory_mb: None,
+            gpu_model: None,
+            gpu_count: None,
+            gpu_seconds: None,
         }
     }
 }
@@ -837,6 +1299,7 @@ mod tests {
                 vcpu: 2.5,
                 memory_mb: 2048,
                 disk_mb: Some(10240),
+                gpu: Some(GpuSpec::new("H100", 2).with_min_vram_gb(80)),
             }),
             peak_memory_mb: Some(412),
             ..minimal_status
@@ -852,16 +1315,122 @@ mod tests {
             .as_object()
             .unwrap()
             .contains_key("peak_memory_mb"));
+        assert!(!base_res_val.as_object().unwrap().contains_key("gpu_model"));
+        assert!(!base_res_val.as_object().unwrap().contains_key("gpu_count"));
+        assert!(!base_res_val
+            .as_object()
+            .unwrap()
+            .contains_key("gpu_seconds"));
 
         let legacy_res: ReceiptResources = serde_json::from_str(
             r#"{"vcpu":1.0,"memory_mb":512,"vcpu_seconds":2.0,"memory_gb_seconds":1.0}"#,
         )
         .expect("deserialize v0.2 ReceiptResources without peak_memory_mb");
         assert_eq!(legacy_res.peak_memory_mb, None);
+        assert_eq!(legacy_res.gpu_model, None);
+        assert_eq!(legacy_res.gpu_count, None);
+        assert_eq!(legacy_res.gpu_seconds, None);
 
         let with_peak = base_res.with_peak_memory_mb(Some(384));
         let with_peak_val: serde_json::Value = serde_json::to_value(&with_peak).unwrap();
         assert_eq!(with_peak_val["peak_memory_mb"], serde_json::json!(384));
+
+        let gpu_res = ReceiptResources::from_spec_and_duration_ms(
+            &ResourceSpec::new(4.0, 16384).with_gpu(GpuSpec::new("h100", 2)),
+            2_500,
+        );
+        assert_eq!(gpu_res.gpu_model.as_deref(), Some("H100"));
+        assert_eq!(gpu_res.gpu_count, Some(2));
+        assert_eq!(gpu_res.gpu_seconds, Some(5.0));
+    }
+
+    #[test]
+    fn gpu_spec_capability_selection_and_vram_floor_reconciliation() {
+        let modal_caps = CapabilityDescriptor {
+            provider_id: "modal".to_string(),
+            os_environment: OsEnvironment::Linux,
+            isolation_tier: IsolationTier::GVisor,
+            egress_modes: vec![EgressCapability::None, EgressCapability::Full],
+            secret_proxy_supported: false,
+            zero_ambient_credentials: true,
+            warm_pool_supported: true,
+            snapshot_pause_supported: false,
+            command_mode: true,
+            worker_mode: true,
+            gpu_models: vec![
+                "T4".into(),
+                "L4".into(),
+                "A10G".into(),
+                "L40S".into(),
+                "A100-40GB".into(),
+                "A100-80GB".into(),
+                "H100".into(),
+                "H200".into(),
+                "B200".into(),
+            ],
+            max_gpus: 8,
+        };
+        let cpu_caps = CapabilityDescriptor {
+            provider_id: "e2b".to_string(),
+            gpu_models: Vec::new(),
+            max_gpus: 0,
+            ..modal_caps.clone()
+        };
+
+        assert!(!cpu_caps.satisfies_gpu(&GpuSpec::any(1)));
+        assert!(modal_caps.satisfies_gpu(&GpuSpec::model("a100-80gb")));
+        assert!(!modal_caps.satisfies_gpu(&GpuSpec::new("H100", 16)));
+        assert!(!modal_caps.satisfies_gpu(&GpuSpec::model("T4").with_min_vram_gb(80)));
+
+        // Smallest-VRAM eligible model selection when `model` is omitted:
+        assert_eq!(
+            modal_caps.select_gpu_model(&GpuSpec::any(1)).as_deref(),
+            Some("T4")
+        );
+        assert_eq!(
+            modal_caps
+                .select_gpu_model(&GpuSpec::any(1).with_min_vram_gb(40))
+                .as_deref(),
+            Some("A100-40GB")
+        );
+        assert_eq!(
+            modal_caps
+                .select_gpu_model(&GpuSpec::any(2).with_min_vram_gb(80))
+                .as_deref(),
+            Some("A100-80GB")
+        );
+        assert_eq!(
+            modal_caps
+                .select_gpu_model(&GpuSpec::any(1).with_min_vram_gb(150))
+                .as_deref(),
+            Some("B200")
+        );
+        assert_eq!(
+            modal_caps.select_gpu_model(&GpuSpec::any(1).with_min_vram_gb(256)),
+            None
+        );
+
+        // Reconcile `req.resources.gpu` + `req.capabilities.min_resources.gpu`:
+        let mut req = CreateSandboxRequest::command("nvidia/cuda:12.6.0-base-ubuntu24.04");
+        assert_eq!(resolve_requested_gpu(&req), Ok(None));
+
+        req.capabilities.min_resources =
+            Some(ResourceSpec::new(4.0, 16_384).with_gpu(GpuSpec::any(2).with_min_vram_gb(80)));
+        assert_eq!(
+            resolve_requested_gpu(&req),
+            Ok(Some(GpuSpec {
+                model: None,
+                count: 2,
+                min_vram_gb: Some(80),
+            }))
+        );
+
+        req.resources.gpu = Some(GpuSpec::model("T4"));
+        assert_eq!(
+            resolve_requested_gpu(&req),
+            Err(InvalidGpuSpec),
+            "T4 (16 GiB) conflicts with 80 GiB min_resources floor"
+        );
     }
 
     #[test]
@@ -900,6 +1469,8 @@ mod tests {
             snapshot_pause_supported: true,
             command_mode: true,
             worker_mode: true,
+            gpu_models: Vec::new(),
+            max_gpus: 0,
         };
         let linux_caps = CapabilityDescriptor {
             provider_id: "docker".to_string(),

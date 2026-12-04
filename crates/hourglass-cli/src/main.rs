@@ -937,6 +937,8 @@ mod tests {
                 snapshot_pause_supported: false,
                 command_mode: true,
                 worker_mode: true,
+                gpu_models: Vec::new(),
+                max_gpus: 0,
             },
             BillingModel::Local,
             45,
@@ -962,6 +964,8 @@ mod tests {
                 snapshot_pause_supported: false,
                 command_mode: true,
                 worker_mode: true,
+                gpu_models: Vec::new(),
+                max_gpus: 0,
             },
             BillingModel::ActiveCpu,
             280,
@@ -987,6 +991,8 @@ mod tests {
                 snapshot_pause_supported: true,
                 command_mode: true,
                 worker_mode: true,
+                gpu_models: Vec::new(),
+                max_gpus: 0,
             },
             BillingModel::Uptime,
             620,
@@ -1013,6 +1019,8 @@ mod tests {
                 ledger: None,
                 format: TableOutputFormat::Markdown,
                 output: Some(md_out_path.clone()),
+                gpu: None,
+                min_vram_gb: None,
             },
             &catalog,
             Arc::clone(&ledger),
@@ -1034,6 +1042,8 @@ mod tests {
                 ledger: None,
                 format: TableOutputFormat::Json,
                 output: None,
+                gpu: None,
+                min_vram_gb: None,
             },
             &catalog,
             Arc::clone(&ledger),
@@ -1117,7 +1127,7 @@ mod tests {
 
         let parsed_report: BenchmarkReportJson =
             serde_json::from_str(&all_json).expect("parse BenchmarkReportJson");
-        assert_eq!(parsed_report.pricing_catalog_version, "2026.12.2");
+        assert_eq!(parsed_report.pricing_catalog_version, "2026.12.3");
         assert_eq!(parsed_report.summaries.len(), 5);
 
         // Verify strict `(provider, mode, measurement_vantage)` separation on `cloudflare`:
@@ -1750,6 +1760,8 @@ mod tests {
                     snapshot_pause_supported: true,
                     command_mode: true,
                     worker_mode: true,
+                    gpu_models: Vec::new(),
+                    max_gpus: 0,
                 },
                 BillingModel::Uptime,
             ),
@@ -1771,6 +1783,8 @@ mod tests {
                 ledger: None,
                 format: TableOutputFormat::Json,
                 output: None,
+                gpu: None,
+                min_vram_gb: None,
             },
             &catalog,
             Arc::clone(&ledger),
@@ -1798,6 +1812,8 @@ mod tests {
                 ledger: None,
                 format: TableOutputFormat::Json,
                 output: None,
+                gpu: None,
+                min_vram_gb: None,
             },
             &catalog,
             Arc::clone(&ledger),
@@ -2257,5 +2273,157 @@ mod tests {
             dtn_creates[2]["snapshot"], "windows-medium",
             "Explicit --image override must take precedence over default_snapshot"
         );
+    }
+
+    #[tokio::test]
+    async fn cli_gpu_flags_parse_gate_and_meter_gpu_seconds_across_sandbox_and_bench() {
+        use crate::commands::parse_cli_gpu_flags;
+        use hourglass_core::conformance::FakeSandboxProvider;
+        use hourglass_core::{GpuSpec, RoutingStrategySpec};
+
+        // 1. Validate all supported `--gpu` and `--min-vram-gb` flag forms + fail-closed rejections.
+        assert_eq!(parse_cli_gpu_flags(None, None).unwrap(), None);
+        assert_eq!(
+            parse_cli_gpu_flags(Some("h100"), None).unwrap(),
+            Some(GpuSpec::model("H100"))
+        );
+        assert_eq!(
+            parse_cli_gpu_flags(Some("a100_80gb:2"), Some(80)).unwrap(),
+            Some(GpuSpec::new("A100-80GB", 2).with_min_vram_gb(80))
+        );
+        assert_eq!(
+            parse_cli_gpu_flags(Some(":4"), Some(24)).unwrap(),
+            Some(GpuSpec::any(4).with_min_vram_gb(24))
+        );
+        assert_eq!(
+            parse_cli_gpu_flags(Some("any:2"), None).unwrap(),
+            Some(GpuSpec::any(2))
+        );
+        assert_eq!(
+            parse_cli_gpu_flags(Some("3"), None).unwrap(),
+            Some(GpuSpec::any(3))
+        );
+        assert_eq!(
+            parse_cli_gpu_flags(None, Some(80)).unwrap(),
+            Some(GpuSpec::any(1).with_min_vram_gb(80))
+        );
+
+        for bad_gpu in ["", "H100:0", "0", ":0", "H100:abc", "H100:1:2", "bad gpu!"] {
+            let err = parse_cli_gpu_flags(Some(bad_gpu), None).unwrap_err();
+            assert_eq!(err.failure_code(), FailureCode::CapabilityUnsatisfied);
+        }
+        assert_eq!(
+            parse_cli_gpu_flags(Some("H100"), Some(0))
+                .unwrap_err()
+                .failure_code(),
+            FailureCode::CapabilityUnsatisfied
+        );
+
+        // 2. End-to-end `hourglass sandbox create --gpu H100:2 --min-vram-gb 80` + cross-process
+        //    `exec` via `cli_sandboxes.json` preserving `gpu_model`, `gpu_count`, and `gpu_seconds`.
+        let tmp = TempDir::new().unwrap();
+        let ledger_path = tmp.path().join("gpu_cli.db");
+        let state_store = CliSandboxStateStore::from_ledger_path(&ledger_path).unwrap();
+        let catalog = PricingCatalog::builtin().unwrap();
+
+        let cpu_docker: Arc<dyn SandboxProvider> = Arc::new(FakeSandboxProvider::new("docker"));
+        let gpu_modal: Arc<dyn SandboxProvider> = Arc::new(FakeSandboxProvider::with_capabilities(
+            CapabilityDescriptor {
+                provider_id: "modal".to_string(),
+                os_environment: OsEnvironment::Linux,
+                isolation_tier: IsolationTier::GVisor,
+                egress_modes: vec![EgressCapability::None, EgressCapability::Full],
+                secret_proxy_supported: false,
+                zero_ambient_credentials: true,
+                warm_pool_supported: true,
+                snapshot_pause_supported: true,
+                command_mode: true,
+                worker_mode: true,
+                gpu_models: vec!["A10G".to_string(), "H100".to_string()],
+                max_gpus: 8,
+            },
+            BillingModel::ActiveCpu,
+        ));
+
+        let build_router = || {
+            let sink: Arc<dyn ReceiptSink> = Arc::new(LocalLedgerSink::open(&ledger_path).unwrap());
+            SandboxRouter::builder()
+                .providers(vec![Arc::clone(&cpu_docker), Arc::clone(&gpu_modal)])
+                .receipt_sink(sink)
+                .pricing_catalog(catalog.clone())
+                .default_strategy(RoutingStrategySpec::FallbackChain {
+                    providers: vec!["docker".to_string(), "modal".to_string()],
+                })
+                .build()
+        };
+
+        let Some(Commands::Sandbox(create_args)) = Cli::try_parse_from([
+            "hourglass",
+            "sandbox",
+            "--format",
+            "json",
+            "create",
+            "--image",
+            "nvidia/cuda:12.6.0-base-ubuntu24.04",
+            "--gpu",
+            "H100:2",
+            "--min-vram-gb",
+            "80",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected sandbox create");
+        };
+
+        let create_out = run_sandbox_with_router(&create_args, &build_router(), Some(&state_store))
+            .await
+            .expect("GPU create routes to modal skipping CPU-only docker");
+        let created_env: OutcomeEnvelope<SandboxHandle> =
+            serde_json::from_str(&create_out).unwrap();
+        assert_eq!(created_env.data.provider_id, "modal");
+        assert_eq!(
+            created_env.receipt.resources.gpu_model.as_deref(),
+            Some("H100")
+        );
+        assert_eq!(created_env.receipt.resources.gpu_count, Some(2));
+        assert!(created_env.receipt.resources.gpu_seconds.unwrap() > 0.0);
+
+        // Fresh router invocation (`cli_sandboxes.json` recovery) preserves GPU resources!
+        let sbx_id = created_env.data.sandbox_id;
+        let persisted = state_store.get(&sbx_id).expect("persisted GPU sandbox");
+        assert_eq!(
+            persisted.resources.gpu,
+            Some(GpuSpec::new("H100", 2).with_min_vram_gb(80))
+        );
+
+        // 3. `hourglass bench --providers modal --gpu H100:2` aggregates `total_gpu_seconds` & GPU cost.
+        let bench_ledger = Arc::new(LocalLedgerSink::in_memory().unwrap());
+        let bench_json = run_bench_with_providers(
+            &BenchCommandArgs {
+                providers: Some(vec!["modal".into()]),
+                iterations: 2,
+                mode: CliWorkloadMode::Command,
+                image: "nvidia/cuda:12.6.0-base-ubuntu24.04".into(),
+                ledger: None,
+                format: TableOutputFormat::Json,
+                output: None,
+                gpu: Some("H100:2".into()),
+                min_vram_gb: Some(80),
+            },
+            &catalog,
+            Arc::clone(&bench_ledger),
+            vec![gpu_modal],
+        )
+        .await
+        .expect("GPU benchmark on modal");
+
+        let parsed_bench: BenchmarkReportJson = serde_json::from_str(&bench_json).unwrap();
+        assert_eq!(parsed_bench.summaries.len(), 1);
+        let modal_summary = &parsed_bench.summaries[0];
+        assert_eq!(modal_summary.summary.provider, "modal");
+        assert_eq!(modal_summary.summary.failed_ops, 0);
+        assert!(modal_summary.summary.total_gpu_seconds.unwrap() > 0.0);
+        assert!(modal_summary.catalog_estimated_cost_usd > 0.0);
     }
 }

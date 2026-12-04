@@ -1,11 +1,11 @@
 //! Scrubbed HTTP error responses mapping `HourglassError` to bounded JSON payloads and status codes.
 
-use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use axum::Json;
 use hourglass_core::{
-    ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError, Receipt,
-    telemetry::scrub_and_validate_receipt,
+    telemetry::scrub_and_validate_receipt, ConfigErrorKind, DiagnosticStep, FailureCode,
+    HourglassError, Receipt,
 };
 use serde::{Deserialize, Serialize};
 
@@ -36,11 +36,7 @@ impl ApiErrorResponse {
     }
 
     /// Builds a bounded bad-request error without reflecting any caller input.
-    pub fn bad_request(
-        message: &'static str,
-        code: FailureCode,
-        step: DiagnosticStep,
-    ) -> Self {
+    pub fn bad_request(message: &'static str, code: FailureCode, step: DiagnosticStep) -> Self {
         Self {
             error: message.to_string(),
             failure_code: code,
@@ -93,9 +89,7 @@ pub const fn scrubbed_message_for_error(err: &HourglassError) -> &'static str {
             ConfigErrorKind::MissingEnvVar { .. } => {
                 "server-side provider credential is not configured"
             }
-            ConfigErrorKind::ProviderDisabled { .. } => {
-                "requested sandbox provider is disabled"
-            }
+            ConfigErrorKind::ProviderDisabled { .. } => "requested sandbox provider is disabled",
             ConfigErrorKind::UnknownProvider { .. } => "unknown sandbox provider",
             ConfigErrorKind::InvalidStrategyConfig { .. } => {
                 "invalid routing strategy configuration"
@@ -143,11 +137,7 @@ pub struct ApiError {
 
 impl ApiError {
     /// Creates an [`ApiError`] with an explicit HTTP status and bounded static message.
-    pub fn bad_request(
-        message: &'static str,
-        code: FailureCode,
-        step: DiagnosticStep,
-    ) -> Self {
+    pub fn bad_request(message: &'static str, code: FailureCode, step: DiagnosticStep) -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
             body: Box::new(ApiErrorResponse::bad_request(message, code, step)),

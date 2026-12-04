@@ -115,6 +115,7 @@ impl PartialNamespaceResources {
             vcpu: self.vcpu?,
             memory_mb: self.memory_mb?,
             disk_mb: None,
+            gpu: None,
         })
     }
 }
@@ -192,6 +193,8 @@ impl NamespaceWindowsProvider {
             snapshot_pause_supported: true,
             command_mode: true,
             worker_mode: true,
+            gpu_models: Vec::new(),
+            max_gpus: 0,
         }
     }
 
@@ -1459,6 +1462,7 @@ fn max_namespace_windows_resources() -> ResourceSpec {
         vcpu: f64::from(MAX_WINDOWS_VCPU),
         memory_mb: MAX_WINDOWS_MEMORY_MB,
         disk_mb: None,
+        gpu: None,
     }
 }
 
@@ -1486,6 +1490,7 @@ fn provisioned_namespace_windows_resources(
         vcpu: f64::from(vcpu),
         memory_mb,
         disk_mb: None,
+        gpu: None,
     }
 }
 
@@ -1523,6 +1528,7 @@ fn extract_resources_from_envelope(
         vcpu: fallback.vcpu,
         memory_mb: fallback.memory_mb,
         disk_mb: None,
+        gpu: None,
     })
 }
 
@@ -1755,6 +1761,9 @@ impl SandboxProvider for NamespaceWindowsProvider {
     }
 
     fn supports_request(&self, req: &CreateSandboxRequest) -> bool {
+        if crate::types::resolve_requested_gpu(req) != Ok(None) {
+            return false;
+        }
         if req.ttl_secs > MAX_WINDOWS_TTL_SECS {
             return false;
         }
@@ -1785,6 +1794,31 @@ impl SandboxProvider for NamespaceWindowsProvider {
             WorkloadMode::Command => SandboxOperation::Create,
             WorkloadMode::Worker => SandboxOperation::SpawnWorker,
         };
+        if !self
+            .capabilities
+            .satisfies(&req.capabilities, req.mode, &req.egress)
+        {
+            let err = HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::CapabilityUnsatisfied,
+                DiagnosticStep::CapabilityGate,
+            );
+            return Err(self.attach_failure_receipt(
+                err,
+                None,
+                req.mode,
+                operation,
+                &req.resources,
+            ));
+        }
+        crate::adapters::common::resolve_provider_gpu_allocation(
+            &self.capabilities,
+            BillingModel::Uptime,
+            self.pricing_catalog.as_ref(),
+            req,
+            operation,
+            None,
+        )?;
         let ceiling = max_namespace_windows_resources();
         let requested_resources = provisioned_namespace_windows_resources(
             &req.resources,
@@ -5056,6 +5090,7 @@ mod tests {
                 vcpu: 32.0,
                 memory_mb: 131_072,
                 disk_mb: None,
+                gpu: None,
             })
         );
 
@@ -5065,6 +5100,7 @@ mod tests {
             vcpu: 2.0,
             memory_mb: 4_096,
             disk_mb: Some(102_400),
+            gpu: None,
         };
         let disk_err = provider.create(&disk_req).await.unwrap_err();
         assert_eq!(disk_err.failure_code(), FailureCode::CapabilityUnsatisfied);
@@ -5080,6 +5116,7 @@ mod tests {
                 vcpu: 2.0,
                 memory_mb: 4_096,
                 disk_mb: Some(51_200),
+                gpu: None,
             }),
             ..CapabilityRequirements::default()
         };
@@ -5139,6 +5176,7 @@ mod tests {
                 vcpu: 4.0,
                 memory_mb: 8_192,
                 disk_mb: None,
+                gpu: None,
             })
         );
     }
@@ -5272,6 +5310,7 @@ mod tests {
                 vcpu: 1.0,
                 memory_mb: 1_024,
                 disk_mb: None,
+                gpu: None,
             })
         );
         assert_eq!(st.receipt.resources.memory_mb, 1_024);
@@ -6575,6 +6614,7 @@ mod tests {
             vcpu: 2.0,
             memory_mb: 4_096,
             disk_mb: Some(20_480),
+            gpu: None,
         };
         let out1 = router.create(&disk_res_req, None).await.expect(
             "disk_mb floor on resources must route past namespace_windows to daytona_windows",
@@ -6589,6 +6629,7 @@ mod tests {
                 vcpu: 2.0,
                 memory_mb: 4_096,
                 disk_mb: Some(20_480),
+                gpu: None,
             }),
             ..CapabilityRequirements::default()
         };
@@ -6813,6 +6854,7 @@ mod tests {
             vcpu: 8.0,
             memory_mb: 16_384,
             disk_mb: None,
+            gpu: None,
         };
         assert_eq!(st_mem_only.data.resources, Some(expected.clone()));
         assert_eq!(st_mem_only.receipt.resources.vcpu, 8.0);

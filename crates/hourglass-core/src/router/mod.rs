@@ -10,14 +10,14 @@ pub use strategies::{
 };
 
 use crate::traits::SandboxProvider;
-use crate::types::CreateSandboxRequest;
+use crate::types::{resolve_requested_gpu, CreateSandboxRequest};
 
 /// Pure first-stage Capability Gate filtering providers that satisfy `req.mode`, `req.egress`,
-/// `req.capabilities`, and resource ceilings.
+/// `req.capabilities`, accelerator requirements, and resource ceilings.
 ///
 /// `RoutingStrategy` implementations only operate over the returned slice so routing policies
-/// can never downgrade isolation tier, OS environment, workload mode, egress posture, or
-/// resource ceilings.
+/// can never downgrade isolation tier, OS environment, workload mode, egress posture, GPU posture,
+/// or resource ceilings.
 pub fn filter_eligible_providers<'a>(
     providers: &[&'a dyn SandboxProvider],
     req: &CreateSandboxRequest,
@@ -31,6 +31,10 @@ pub fn filter_eligible_providers<'a>(
             return Vec::new();
         }
     }
+    let requested_gpu = match resolve_requested_gpu(req) {
+        Ok(gpu) => gpu,
+        Err(_) => return Vec::new(),
+    };
 
     providers
         .iter()
@@ -39,6 +43,11 @@ pub fn filter_eligible_providers<'a>(
             let caps = provider.capabilities();
             if !caps.satisfies(&req.capabilities, req.mode, &req.egress) {
                 return false;
+            }
+            if let Some(ref gpu) = requested_gpu {
+                if !caps.satisfies_gpu_with_vram_hint(gpu, provider.gpu_vram_hint_gb()) {
+                    return false;
+                }
             }
             provider.supports_request(req)
         })
@@ -63,7 +72,7 @@ mod tests {
     use crate::traits::{ReceiptSink, RoutingStrategy, SandboxProvider};
     use crate::types::{
         BillingModel, CapabilityDescriptor, CreateSandboxRequest, EgressCapability, EgressPolicy,
-        ExecOutput, ExecRequest, FileReadResponse, FileWriteRequest, IsolationTier,
+        ExecOutput, ExecRequest, FileReadResponse, FileWriteRequest, GpuSpec, IsolationTier,
         MeasurementVantage, OsEnvironment, OutcomeEnvelope, Receipt, ResourceSpec,
         RoutingStrategySpec, SandboxHandle, SandboxOperation, SandboxState, SandboxStatus,
         WorkloadMode,
@@ -228,6 +237,33 @@ mod tests {
             snapshot_pause_supported: false,
             command_mode,
             worker_mode,
+            gpu_models: Vec::new(),
+            max_gpus: 0,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_gpu_caps(
+        provider_id: &str,
+        os_environment: OsEnvironment,
+        isolation_tier: IsolationTier,
+        egress_modes: Vec<EgressCapability>,
+        command_mode: bool,
+        worker_mode: bool,
+        gpu_models: Vec<&str>,
+        max_gpus: u32,
+    ) -> CapabilityDescriptor {
+        CapabilityDescriptor {
+            gpu_models: gpu_models.into_iter().map(str::to_string).collect(),
+            max_gpus,
+            ..make_caps(
+                provider_id,
+                os_environment,
+                isolation_tier,
+                egress_modes,
+                command_mode,
+                worker_mode,
+            )
         }
     }
 
@@ -250,6 +286,7 @@ mod tests {
                 vcpu: 2.0,
                 memory_mb: 2048,
                 disk_mb: Some(4096),
+                gpu: None,
             }),
         );
 
@@ -285,6 +322,7 @@ mod tests {
                 vcpu: 2.0,
                 memory_mb: 4096,
                 disk_mb: Some(8192),
+                gpu: None,
             }),
         );
 
@@ -309,6 +347,7 @@ mod tests {
                 vcpu: 8.0,
                 memory_mb: 16384,
                 disk_mb: Some(32768),
+                gpu: None,
             }),
         );
 
@@ -370,6 +409,7 @@ mod tests {
             vcpu: 4.0,
             memory_mb: 8192,
             disk_mb: Some(16384),
+            gpu: None,
         };
         let res_ids: Vec<&str> = router
             .eligible_providers(&res_req)
@@ -1180,5 +1220,180 @@ mod tests {
             FailureCode::CapabilityUnsatisfied
         );
         assert!(unknown_err.receipt().is_some());
+    }
+
+    #[tokio::test]
+    async fn gpu_capability_gate_skips_cpu_only_providers_and_fails_over_across_gpu_fleets() {
+        let catalog = PricingCatalog::builtin().expect("builtin pricing catalog");
+
+        let docker_cpu = Arc::new(InstrumentedProvider::new(
+            FakeSandboxProvider::with_capabilities(
+                make_caps(
+                    "docker",
+                    OsEnvironment::Linux,
+                    IsolationTier::Container,
+                    vec![EgressCapability::None, EgressCapability::Full],
+                    true,
+                    true,
+                ),
+                BillingModel::Local,
+            ),
+        ));
+        let e2b_cpu = Arc::new(InstrumentedProvider::new(
+            FakeSandboxProvider::with_capabilities(
+                make_caps(
+                    "e2b",
+                    OsEnvironment::Linux,
+                    IsolationTier::MicroVm,
+                    vec![EgressCapability::None, EgressCapability::Full],
+                    true,
+                    false,
+                ),
+                BillingModel::Uptime,
+            ),
+        ));
+        let modal_scarce = Arc::new(InstrumentedProvider::new(
+            FakeSandboxProvider::with_capabilities(
+                make_gpu_caps(
+                    "modal",
+                    OsEnvironment::Linux,
+                    IsolationTier::GVisor,
+                    vec![EgressCapability::None, EgressCapability::Full],
+                    true,
+                    true,
+                    vec!["T4", "L4", "A10G", "A100-40GB", "A100-80GB", "H100", "B200"],
+                    8,
+                ),
+                BillingModel::ActiveCpu,
+            )
+            .with_failure_injection(FakeFailureInjection {
+                status_code: 429,
+                step: DiagnosticStep::Provision,
+                raw_upstream_body: format!("H100 pool exhausted {DEFAULT_CANARY_SECRET}"),
+            }),
+        ));
+        let tensorlake_gpu = Arc::new(InstrumentedProvider::new(
+            FakeSandboxProvider::with_capabilities(
+                make_gpu_caps(
+                    "tensorlake",
+                    OsEnvironment::Linux,
+                    IsolationTier::GVisor,
+                    vec![EgressCapability::None, EgressCapability::Full],
+                    true,
+                    true,
+                    vec!["T4", "L4", "A10G", "A100-40GB", "A100-80GB", "H100"],
+                    8,
+                ),
+                BillingModel::ActiveCpu,
+            ),
+        ));
+        let daytona_mid_gpu = Arc::new(InstrumentedProvider::new(
+            FakeSandboxProvider::with_capabilities(
+                make_gpu_caps(
+                    "daytona",
+                    OsEnvironment::Linux,
+                    IsolationTier::Container,
+                    vec![EgressCapability::None, EgressCapability::Full],
+                    true,
+                    true,
+                    vec!["T4", "L4", "A10G"],
+                    2,
+                ),
+                BillingModel::Uptime,
+            ),
+        ));
+
+        let sink = Arc::new(RecordingReceiptSink::default());
+        let router = SandboxRouter::builder()
+            .providers([
+                Arc::clone(&docker_cpu) as Arc<dyn SandboxProvider>,
+                Arc::clone(&e2b_cpu) as Arc<dyn SandboxProvider>,
+                Arc::clone(&modal_scarce) as Arc<dyn SandboxProvider>,
+                Arc::clone(&tensorlake_gpu) as Arc<dyn SandboxProvider>,
+                Arc::clone(&daytona_mid_gpu) as Arc<dyn SandboxProvider>,
+            ])
+            .receipt_sink(Arc::clone(&sink) as Arc<dyn ReceiptSink>)
+            .pricing_catalog(catalog)
+            .build();
+
+        // 1. Requesting 2x H100 (or min_vram_gb = 80) excludes CPU-only (`docker`, `e2b`) and
+        //    24 GiB-max `daytona`, leaving only `modal` and `tensorlake`.
+        let mut h100_req = CreateSandboxRequest::command("nvidia/cuda:12.6.0-base-ubuntu24.04");
+        h100_req.resources = ResourceSpec::new(8.0, 32_768).with_gpu(GpuSpec::new("h100", 2));
+        let eligible_ids: Vec<&str> = router
+            .eligible_providers(&h100_req)
+            .into_iter()
+            .map(|p| p.provider_id())
+            .collect();
+        assert_eq!(eligible_ids, vec!["modal", "tensorlake"]);
+
+        // 2. Explicit targeting CPU-only `e2b` fails at RouteSelect with zero calls to `e2b`.
+        let cpu_err = router
+            .create(
+                &h100_req,
+                Some(&RoutingStrategySpec::Explicit {
+                    provider: "e2b".into(),
+                }),
+            )
+            .await
+            .expect_err("CPU-only provider must never receive GPU request");
+        assert_eq!(cpu_err.failure_code(), FailureCode::CapabilityUnsatisfied);
+        assert_eq!(cpu_err.diagnostic_step(), DiagnosticStep::RouteSelect);
+        assert_eq!(e2b_cpu.total_provision_calls(), 0);
+
+        // 3. FallbackChain `[docker, e2b, daytona, modal, tensorlake]` skips `docker`, `e2b`,
+        //    and `daytona` at Capability Gate, hits `modal` (429 scarcity), and fails over to `tensorlake`!
+        let chain = RoutingStrategySpec::FallbackChain {
+            providers: vec![
+                "docker".into(),
+                "e2b".into(),
+                "daytona".into(),
+                "modal".into(),
+                "tensorlake".into(),
+            ],
+        };
+        let created = router
+            .create(&h100_req, Some(&chain))
+            .await
+            .expect("H100 scarcity on modal must fail over to tensorlake");
+        assert_eq!(created.data.provider_id, "tensorlake");
+        assert_eq!(docker_cpu.total_provision_calls(), 0);
+        assert_eq!(e2b_cpu.total_provision_calls(), 0);
+        assert_eq!(daytona_mid_gpu.total_provision_calls(), 0);
+        assert_eq!(modal_scarce.total_provision_calls(), 1);
+        assert_eq!(tensorlake_gpu.total_provision_calls(), 1);
+        assert_eq!(created.receipt.resources.gpu_model.as_deref(), Some("H100"));
+        assert_eq!(created.receipt.resources.gpu_count, Some(2));
+        assert!(created.receipt.resources.gpu_seconds.unwrap() > 0.0);
+        assert!(created.receipt.cost.catalog_estimated_cost_usd > 0.0);
+
+        // 4. Requesting B200 with min_vram_gb = 192 only matches `modal`; requesting 16x B200 (> max_gpus=8)
+        //    fails at Stage 1 CapabilityGate.
+        let mut impossible_gpu_req = h100_req.clone();
+        impossible_gpu_req.resources.gpu = Some(GpuSpec::new("B200", 16));
+        let gate_err = router
+            .create(&impossible_gpu_req, Some(&chain))
+            .await
+            .expect_err("16 GPUs > max_gpus=8 must fail at CapabilityGate");
+        assert_eq!(gate_err.failure_code(), FailureCode::CapabilityUnsatisfied);
+        assert_eq!(gate_err.diagnostic_step(), DiagnosticStep::CapabilityGate);
+        let gate_rcpt = gate_err.receipt().expect("attached RouteGate receipt");
+        assert_eq!(gate_rcpt.resources.gpu_model.as_deref(), Some("B200"));
+        assert_eq!(gate_rcpt.resources.gpu_count, Some(16));
+        assert_eq!(gate_rcpt.resources.gpu_seconds, Some(0.0));
+
+        // 5. Malformed GPU spec (`count == 0` or unsafe model) fails closed at CapabilityGate and scrubs model.
+        let mut bad_gpu_req = CreateSandboxRequest::command("alpine:3.20");
+        bad_gpu_req.resources.gpu = Some(GpuSpec {
+            model: Some(format!("https://evil.example?leak={DEFAULT_CANARY_SECRET}")),
+            count: 1,
+            min_vram_gb: None,
+        });
+        let bad_err = router
+            .create(&bad_gpu_req, Some(&chain))
+            .await
+            .expect_err("poisoned GPU model must fail closed");
+        assert_error_no_canary_leak(&bad_err, DEFAULT_CANARY_SECRET, "poisoned GPU model gate");
+        assert_eq!(bad_err.receipt().unwrap().resources.gpu_model, None);
     }
 }

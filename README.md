@@ -7,7 +7,7 @@
 [![CI](https://github.com/windstreamai/hourglass/actions/workflows/ci.yml/badge.svg)](https://github.com/windstreamai/hourglass/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
 
-Hourglass is Wind Stream’s open-source sandbox router for software factories and AI agents. It gives agents a common interface to run commands, manage files, and start workers across Docker and cloud sandbox providers. Route by operating system, isolation, and network policy. Each operation produces a receipt with timing and estimated cost.
+Hourglass is Wind Stream’s open-source sandbox router for software factories and AI agents. It gives agents a common interface to run commands, manage files, and start workers across Docker and cloud sandbox providers. Route by operating system, GPU accelerator SKU or VRAM floor, isolation, and network policy. Each operation produces a receipt with timing and estimated CPU, memory, and GPU cost.
 
 We built Hourglass for Wind Stream’s Product Factory, where agents need a consistent way to run builds and tests across sandbox environments, including Apple Silicon macOS. We’re sharing the router, benchmarks, and provider findings so teams building agent infrastructure can evaluate their options and contribute their own results. [Wind Stream](https://windstream.ai)
 
@@ -15,23 +15,23 @@ We built Hourglass for Wind Stream’s Product Factory, where agents need a cons
 
 A Linux test suite, an isolated worker, and a macOS build have different requirements. Hourglass checks those requirements against the providers you enable before dispatching work.
 
-| Provider | OS | Isolation | Workloads | Outbound networking |
-| --- | --- | --- | --- | --- |
-| Docker Engine (`docker`) | Linux | Container | Commands, workers | On or off |
-| Fly Machines (`fly`) | Linux | MicroVM | Commands, workers | On |
-| E2B Sandboxes (`e2b`) | Linux | MicroVM | Commands | On |
-| Cloudflare Containers (`cloudflare`) | Linux | MicroVM | Commands, workers | On or off |
-| Modal Sandboxes (`modal`) | Linux | gVisor | Commands, workers | On or off |
-| Daytona Sandboxes (`daytona`) | Linux | Container | Commands, workers | On or off |
-| Blaxel Sandboxes (`blaxel`) | Linux | MicroVM | Commands, workers | On |
-| Tensorlake Sandboxes (`tensorlake`) | Linux | MicroVM | Commands | On, allowlist, or off |
-| Boat.dev Sandboxes (`boat`) | Linux | MicroVM | Commands, workers | On |
-| Smol Machines (`smolmachines`) | Linux | MicroVM | Commands, workers | On, allowlist, or off |
-| Namespace Cloud (`namespace`) | macOS | MicroVM | Commands, workers | On or off |
-| Namespace Cloud (`namespace_windows`) | Windows | MicroVM | Commands, workers | On or off |
-| Daytona Sandboxes (`daytona_windows`) | Windows | MicroVM | Commands, workers | On or off |
+| Provider | OS | Isolation | GPUs | Workloads | Outbound networking |
+| --- | --- | --- | --- | --- | --- |
+| Docker Engine (`docker`) | Linux | Container | Opt-in (`--gpus`) | Commands, workers | On or off |
+| Fly Machines (`fly`) | Linux | MicroVM | Opt-in (`A10G`–`A100`) | Commands, workers | On |
+| E2B Sandboxes (`e2b`) | Linux | MicroVM | — | Commands | On |
+| Cloudflare Containers (`cloudflare`) | Linux | MicroVM | — | Commands, workers | On or off |
+| Modal Sandboxes (`modal`) | Linux | gVisor | `T4`–`B200` (up to 8) | Commands, workers | On or off |
+| Daytona Sandboxes (`daytona`) | Linux | Container | `T4`–`RTX-PRO-6000` (up to 8) | Commands, workers | On or off |
+| Blaxel Sandboxes (`blaxel`) | Linux | MicroVM | — | Commands, workers | On |
+| Tensorlake Sandboxes (`tensorlake`) | Linux | MicroVM (CPU) / gVisor (GPU) | `T4`–`H100` (up to 8) | Commands | On, allowlist, or off |
+| Boat.dev Sandboxes (`boat`) | Linux | MicroVM | — | Commands, workers | On |
+| Smol Machines (`smolmachines`) | Linux | MicroVM | — | Commands, workers | On, allowlist, or off |
+| Namespace Cloud (`namespace`) | macOS | MicroVM | — | Commands, workers | On or off |
+| Namespace Cloud (`namespace_windows`) | Windows | MicroVM | — | Commands, workers | On or off |
+| Daytona Sandboxes (`daytona_windows`) | Windows | MicroVM | — | Commands, workers | On or off |
 
-For example, a Linux worker requiring microVM isolation and disabled outbound networking can route to Cloudflare Containers. A workload requiring `--os macos` can route to Namespace Cloud on Apple Silicon, and a workload requiring `--os windows` can route to Namespace Cloud or Daytona Windows VMs.
+For example, a Linux worker requiring microVM isolation and disabled outbound networking can route to Cloudflare Containers. A CUDA job requesting `--gpu H100` or `--min-vram-gb 80` skips CPU-only providers at the Capability Gate and routes across Modal, Daytona, or Tensorlake. A workload requiring `--os macos` can route to Namespace Cloud on Apple Silicon, and a workload requiring `--os windows` can route to Namespace Cloud or Daytona Windows VMs.
 
 Cost estimates use a versioned rate card. Billing minimums, start fees, and standby storage also affect provider bills. [Hourglass rate card](./providers.toml) · [Provider billing notes](./benchmarks/reuse/README.md#what-costs-money-between-tool-calls)
 
@@ -131,6 +131,12 @@ WIN_SBX=$(./target/release/hourglass sandbox --format json create \
   --os windows --egress none | jq -r '.data.sandbox_id')
 ./target/release/hourglass sandbox exec "$WIN_SBX" -- cmd.exe /c ver
 ./target/release/hourglass sandbox destroy "$WIN_SBX"
+
+# Route a GPU workload by SKU or minimum VRAM floor (records gpu_seconds & per-SKU cost)
+GPU_SBX=$(./target/release/hourglass sandbox --format json create \
+  --image nvidia/cuda:12.6.0-base-ubuntu24.04 --gpu H100:1 --min-vram-gb 80 | jq -r '.data.sandbox_id')
+./target/release/hourglass sandbox exec "$GPU_SBX" -- nvidia-smi
+./target/release/hourglass sandbox destroy "$GPU_SBX"
 
 # Start the HTTP/SSE gateway or stdio JSON-RPC MCP server
 ./target/release/hourglass --config hourglass.toml serve --bind 127.0.0.1:8080

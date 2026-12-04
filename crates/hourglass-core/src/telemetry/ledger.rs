@@ -38,6 +38,9 @@ CREATE TABLE IF NOT EXISTS receipts (
     vcpu_seconds REAL NOT NULL,
     memory_gb_seconds REAL NOT NULL,
     peak_memory_mb INTEGER,
+    gpu_model TEXT,
+    gpu_count INTEGER,
+    gpu_seconds REAL,
     catalog_estimated_cost_usd REAL NOT NULL,
     provider_reported_cost_usd REAL,
     timestamp_rfc3339 TEXT NOT NULL,
@@ -213,6 +216,9 @@ pub struct ProviderBenchmarkSummary {
     pub teardown_ms: LatencyStats,
     pub total_vcpu_seconds: f64,
     pub total_memory_gb_seconds: f64,
+    /// Sum of metered `receipt.resources.gpu_seconds` across GPU receipts in this cohort (`None` if none reported).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_gpu_seconds: Option<f64>,
     /// Maximum observed `receipt.resources.peak_memory_mb` across receipts in this cohort (`None` if none reported).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_peak_memory_mb: Option<u64>,
@@ -250,6 +256,8 @@ pub fn summarize_receipts(receipts: &[Receipt]) -> Vec<ProviderBenchmarkSummary>
         teardown: Vec<u64>,
         total_vcpu_seconds: f64,
         total_memory_gb_seconds: f64,
+        total_gpu_seconds: f64,
+        gpu_receipt_count: usize,
         max_peak_memory_mb: Option<u64>,
         total_catalog_cost: f64,
         total_reported_cost: f64,
@@ -308,6 +316,10 @@ pub fn summarize_receipts(receipts: &[Receipt]) -> Vec<ProviderBenchmarkSummary>
 
         acc.total_vcpu_seconds += rcpt.resources.vcpu_seconds;
         acc.total_memory_gb_seconds += rcpt.resources.memory_gb_seconds;
+        if let Some(gpu_secs) = rcpt.resources.gpu_seconds {
+            acc.total_gpu_seconds += gpu_secs;
+            acc.gpu_receipt_count += 1;
+        }
         if let Some(peak_mb) = rcpt.resources.peak_memory_mb {
             acc.max_peak_memory_mb = Some(
                 acc.max_peak_memory_mb
@@ -355,6 +367,7 @@ pub fn summarize_receipts(receipts: &[Receipt]) -> Vec<ProviderBenchmarkSummary>
                 teardown_ms: LatencyStats::from_samples(acc.teardown),
                 total_vcpu_seconds: acc.total_vcpu_seconds,
                 total_memory_gb_seconds: acc.total_memory_gb_seconds,
+                total_gpu_seconds: (acc.gpu_receipt_count > 0).then_some(acc.total_gpu_seconds),
                 max_peak_memory_mb: acc.max_peak_memory_mb,
                 total_catalog_estimated_cost_usd: acc.total_catalog_cost,
                 total_provider_reported_cost_usd,
@@ -534,40 +547,56 @@ impl LocalLedgerSink {
         }
         conn.execute_batch(LEDGER_SCHEMA_SQL)
             .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
-        Self::ensure_peak_memory_column(conn)?;
+        Self::ensure_migrated_columns(conn)?;
         Ok(())
     }
 
-    fn has_peak_memory_column(conn: &Connection) -> Result<bool, HourglassError> {
+    fn existing_receipt_columns(
+        conn: &Connection,
+    ) -> Result<std::collections::HashSet<String>, HourglassError> {
         let mut stmt = conn
             .prepare("PRAGMA table_info(receipts)")
             .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
         let cols = stmt
             .query_map([], |row| row.get::<_, String>(1))
             .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+        let mut set = std::collections::HashSet::new();
         for col in cols {
-            let name = col.map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
-            if name == "peak_memory_mb" {
-                return Ok(true);
-            }
+            set.insert(col.map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?);
         }
-        Ok(false)
+        Ok(set)
     }
 
-    fn ensure_peak_memory_column(conn: &Connection) -> Result<(), HourglassError> {
-        if Self::has_peak_memory_column(conn)? {
+    fn ensure_migrated_columns(conn: &Connection) -> Result<(), HourglassError> {
+        const REQUIRED_ADDITIVE_COLUMNS: &[(&str, &str)] = &[
+            ("peak_memory_mb", "INTEGER"),
+            ("gpu_model", "TEXT"),
+            ("gpu_count", "INTEGER"),
+            ("gpu_seconds", "REAL"),
+        ];
+        let present = Self::existing_receipt_columns(conn)?;
+        if REQUIRED_ADDITIVE_COLUMNS
+            .iter()
+            .all(|(col, _)| present.contains(*col))
+        {
             return Ok(());
         }
         conn.execute_batch("BEGIN IMMEDIATE;")
             .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
         let migrate_res = (|| -> Result<(), HourglassError> {
-            if !Self::has_peak_memory_column(conn)?
-                && conn
-                    .execute_batch("ALTER TABLE receipts ADD COLUMN peak_memory_mb INTEGER;")
-                    .is_err()
-                && !Self::has_peak_memory_column(conn)?
-            {
-                return Err(HourglassError::telemetry(FailureCode::InternalError));
+            let mut now_present = Self::existing_receipt_columns(conn)?;
+            for (col, sql_type) in REQUIRED_ADDITIVE_COLUMNS {
+                if !now_present.contains(*col) {
+                    let alter = format!("ALTER TABLE receipts ADD COLUMN {col} {sql_type};");
+                    if conn.execute_batch(&alter).is_err() {
+                        now_present = Self::existing_receipt_columns(conn)?;
+                        if !now_present.contains(*col) {
+                            return Err(HourglassError::telemetry(FailureCode::InternalError));
+                        }
+                    } else {
+                        now_present.insert((*col).to_string());
+                    }
+                }
             }
             Ok(())
         })();
@@ -638,6 +667,9 @@ impl LocalLedgerSink {
                     vcpu_seconds,
                     memory_gb_seconds,
                     peak_memory_mb,
+                    gpu_model,
+                    gpu_count,
+                    gpu_seconds,
                     catalog_estimated_cost_usd,
                     provider_reported_cost_usd,
                     timestamp_rfc3339,
@@ -645,7 +677,7 @@ impl LocalLedgerSink {
                 ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
                     ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20,
-                    ?21, ?22, ?23
+                    ?21, ?22, ?23, ?24, ?25, ?26
                 )
                 "#,
                 params![
@@ -671,6 +703,9 @@ impl LocalLedgerSink {
                         .resources
                         .peak_memory_mb
                         .map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
+                    scrubbed.resources.gpu_model,
+                    scrubbed.resources.gpu_count.map(i64::from),
+                    scrubbed.resources.gpu_seconds,
                     scrubbed.cost.catalog_estimated_cost_usd,
                     scrubbed.cost.provider_reported_cost_usd,
                     ts,

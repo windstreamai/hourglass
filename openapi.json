@@ -52,8 +52,18 @@
             },
             "type": "array"
           },
+          "gpu_models": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "isolation_tier": {
             "$ref": "#/components/schemas/IsolationTier"
+          },
+          "max_gpus": {
+            "minimum": 0,
+            "type": "integer"
           },
           "os_environment": {
             "$ref": "#/components/schemas/OsEnvironment"
@@ -87,7 +97,9 @@
           "warm_pool_supported",
           "snapshot_pause_supported",
           "command_mode",
-          "worker_mode"
+          "worker_mode",
+          "gpu_models",
+          "max_gpus"
         ],
         "type": "object"
       },
@@ -457,6 +469,27 @@
         ],
         "type": "object"
       },
+      "GpuSpec": {
+        "additionalProperties": false,
+        "properties": {
+          "count": {
+            "default": 1,
+            "description": "Number of accelerator devices requested (>= 1, defaults to 1)",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "min_vram_gb": {
+            "description": "Optional per-GPU minimum VRAM floor in GiB",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "model": {
+            "description": "Canonical GPU SKU identifier (e.g. T4, L4, A10G, L40S, A100-40GB, A100-80GB, H100, H200, B200)",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "HealthResponse": {
         "additionalProperties": false,
         "properties": {
@@ -595,6 +628,10 @@
           "total_catalog_estimated_cost_usd": {
             "type": "number"
           },
+          "total_gpu_seconds": {
+            "minimum": 0,
+            "type": "number"
+          },
           "total_memory_gb_seconds": {
             "type": "number"
           },
@@ -673,6 +710,15 @@
           "display_name": {
             "type": "string"
           },
+          "gpu_per_second_usd": {
+            "type": "number"
+          },
+          "gpu_rates": {
+            "additionalProperties": {
+              "type": "number"
+            },
+            "type": "object"
+          },
           "memory_gb_per_second_usd": {
             "type": "number"
           },
@@ -685,6 +731,7 @@
           "vcpu_per_second_usd",
           "memory_gb_per_second_usd",
           "disk_gb_per_second_usd",
+          "gpu_per_second_usd",
           "base_invocation_usd"
         ],
         "type": "object"
@@ -839,6 +886,17 @@
           "disk_gb_seconds": {
             "type": "number"
           },
+          "gpu_count": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "gpu_model": {
+            "type": "string"
+          },
+          "gpu_seconds": {
+            "minimum": 0,
+            "type": "number"
+          },
           "memory_gb_seconds": {
             "type": "number"
           },
@@ -920,6 +978,9 @@
           "disk_mb": {
             "minimum": 1,
             "type": "integer"
+          },
+          "gpu": {
+            "$ref": "#/components/schemas/GpuSpec"
           },
           "memory_mb": {
             "minimum": 1,

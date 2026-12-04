@@ -318,7 +318,8 @@ impl GatewayService {
 
         if config.providers.docker.enabled {
             let docker =
-                DockerProvider::with_catalog(Arc::clone(&credential_source), catalog.clone());
+                DockerProvider::with_catalog(Arc::clone(&credential_source), catalog.clone())
+                    .with_docker_config(&config.providers.docker);
             providers.push(Arc::new(docker));
         }
 
@@ -602,12 +603,13 @@ impl GatewayService {
         };
 
         if let Some(streaming_backend) = self.streaming_backends.get(&provider_id).cloned() {
+            let tracked_spec = self.router.sandbox_resources(id).unwrap_or_default();
             let started = Instant::now();
             let event_stream = match streaming_backend.exec_stream(id, &req).await {
                 Ok(stream) => stream,
                 Err(err) => {
                     return Err(self
-                        .emit_stream_failure_receipt(err, id, &provider_id)
+                        .emit_stream_failure_receipt(err, id, &provider_id, &tracked_spec)
                         .await);
                 }
             };
@@ -653,6 +655,7 @@ impl GatewayService {
                                     &catalog,
                                     &provider_id_owned,
                                     &sandbox_id_owned,
+                                    &tracked_spec,
                                     exec_ms,
                                     hg_err.to_receipt_outcome(),
                                 )
@@ -675,6 +678,7 @@ impl GatewayService {
                         &catalog,
                         &provider_id_owned,
                         &sandbox_id_owned,
+                        &tracked_spec,
                         exec_ms,
                         ReceiptOutcome::success(),
                     );
@@ -848,12 +852,14 @@ impl GatewayService {
         err: HourglassError,
         sandbox_id: &str,
         provider_id: &str,
+        spec: &ResourceSpec,
     ) -> HourglassError {
         let receipt = err.receipt().cloned().unwrap_or_else(|| {
             build_gateway_exec_receipt(
                 &self.catalog,
                 provider_id,
                 sandbox_id,
+                spec,
                 0,
                 err.to_receipt_outcome(),
             )
@@ -874,6 +880,16 @@ impl GatewayService {
         let safe_sandbox_id = sandbox_id
             .filter(|id| hourglass_core::telemetry::is_safe_receipt_identifier(id, false))
             .map(str::to_string);
+        let (gpu_model, gpu_count, gpu_seconds) = match &spec.gpu {
+            Some(gpu) if gpu.is_valid() => (
+                gpu.model
+                    .as_deref()
+                    .map(hourglass_core::canonicalize_gpu_model),
+                Some(gpu.count),
+                Some(0.0),
+            ),
+            _ => (None, None, None),
+        };
         let resources = ReceiptResources {
             vcpu: if spec.vcpu.is_finite() && spec.vcpu > 0.0 {
                 spec.vcpu
@@ -889,6 +905,9 @@ impl GatewayService {
             memory_gb_seconds: 0.0,
             disk_gb_seconds: None,
             peak_memory_mb: None,
+            gpu_model,
+            gpu_count,
+            gpu_seconds,
         };
         let billing_model = self
             .catalog
@@ -919,11 +938,11 @@ fn build_gateway_exec_receipt(
     catalog: &PricingCatalog,
     provider_id: &str,
     sandbox_id: &str,
+    spec: &ResourceSpec,
     exec_ms: u64,
     outcome: ReceiptOutcome,
 ) -> Receipt {
-    let spec = ResourceSpec::default();
-    let resources = ReceiptResources::from_spec_and_duration_ms(&spec, exec_ms);
+    let resources = ReceiptResources::from_spec_and_duration_ms(spec, exec_ms);
     let cost = catalog
         .build_receipt_cost(provider_id, &resources, None)
         .unwrap_or(ReceiptCost {

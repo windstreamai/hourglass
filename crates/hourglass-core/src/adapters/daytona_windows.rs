@@ -55,6 +55,7 @@ const WINDOWS_SNAPSHOT_TIERS: [(&str, ResourceSpec); 4] = [
             vcpu: 1.0,
             memory_mb: 4_096,
             disk_mb: Some(30_720),
+            gpu: None,
         },
     ),
     (
@@ -63,6 +64,7 @@ const WINDOWS_SNAPSHOT_TIERS: [(&str, ResourceSpec); 4] = [
             vcpu: 2.0,
             memory_mb: 8_192,
             disk_mb: Some(61_440),
+            gpu: None,
         },
     ),
     (
@@ -71,6 +73,7 @@ const WINDOWS_SNAPSHOT_TIERS: [(&str, ResourceSpec); 4] = [
             vcpu: 4.0,
             memory_mb: 16_384,
             disk_mb: Some(122_880),
+            gpu: None,
         },
     ),
     (
@@ -79,6 +82,7 @@ const WINDOWS_SNAPSHOT_TIERS: [(&str, ResourceSpec); 4] = [
             vcpu: 8.0,
             memory_mb: 32_768,
             disk_mb: Some(245_760),
+            gpu: None,
         },
     ),
 ];
@@ -132,6 +136,7 @@ fn resolve_metered_daytona_resources(
             .or_else(|| tier.map(|t| t.memory_mb))
             .unwrap_or(baseline.memory_mb),
         disk_mb: partial.disk_mb.or_else(|| tier.and_then(|t| t.disk_mb)),
+        gpu: None,
     }
 }
 
@@ -206,6 +211,8 @@ impl DaytonaWindowsProvider {
             snapshot_pause_supported: true,
             command_mode: true,
             worker_mode: true,
+            gpu_models: Vec::new(),
+            max_gpus: 0,
         }
     }
 
@@ -1347,6 +1354,7 @@ impl PartialDaytonaResources {
             vcpu,
             memory_mb,
             disk_mb,
+            gpu: None,
         })
     }
 }
@@ -1502,6 +1510,9 @@ impl SandboxProvider for DaytonaWindowsProvider {
     }
 
     fn supports_request(&self, req: &CreateSandboxRequest) -> bool {
+        if crate::types::resolve_requested_gpu(req) != Ok(None) {
+            return false;
+        }
         self.resolve_snapshot_and_tier(req).is_ok()
     }
 
@@ -1514,6 +1525,31 @@ impl SandboxProvider for DaytonaWindowsProvider {
             WorkloadMode::Worker => SandboxOperation::SpawnWorker,
         };
         let baseline_resources = default_daytona_windows_resources();
+        if !self
+            .capabilities
+            .satisfies(&req.capabilities, req.mode, &req.egress)
+        {
+            let err = HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::CapabilityUnsatisfied,
+                DiagnosticStep::CapabilityGate,
+            );
+            return Err(self.attach_failure_receipt(
+                err,
+                None,
+                req.mode,
+                operation,
+                &baseline_resources,
+            ));
+        }
+        crate::adapters::common::resolve_provider_gpu_allocation(
+            &self.capabilities,
+            BillingModel::Uptime,
+            self.pricing_catalog.as_ref(),
+            req,
+            operation,
+            None,
+        )?;
 
         let network_block_all = match &req.egress {
             EgressPolicy::None => true,
@@ -3723,6 +3759,7 @@ mod tests {
             vcpu: 8.0,
             memory_mb: 32_768,
             disk_mb: Some(245_760),
+            gpu: None,
         };
         assert!(provider.supports_request(&generic_xl));
         let mut generic_over = CreateSandboxRequest::command("alpine:3.20");
@@ -3808,6 +3845,7 @@ mod tests {
                 vcpu: 6.0,
                 memory_mb: 24_576,
                 disk_mb: Some(122_880),
+                gpu: None,
             })
         );
 
@@ -4850,6 +4888,7 @@ mod tests {
             vcpu: 1.0,
             memory_mb: 2_048,
             disk_mb: Some(20_480),
+            gpu: None,
         };
         let err_disk = provider.create(&disk_req).await.unwrap_err();
         assert_eq!(err_disk.failure_code(), FailureCode::CapabilityUnsatisfied);
@@ -5298,6 +5337,7 @@ mod tests {
                 vcpu: 4.0,
                 memory_mb: 8_192,
                 disk_mb: Some(61_440),
+                gpu: None,
             })
         );
         assert_eq!(st.receipt.resources.vcpu, 4.0);
@@ -6081,6 +6121,8 @@ mod tests {
             snapshot_pause_supported: false,
             command_mode: true,
             worker_mode: true,
+            gpu_models: Vec::new(),
+            max_gpus: 0,
         };
         let win_fallback = Arc::new(FakeSandboxProvider::with_capabilities(
             fallback_caps,

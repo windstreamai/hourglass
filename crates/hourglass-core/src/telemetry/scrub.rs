@@ -12,7 +12,7 @@
 use crate::config::PricingCatalog;
 use crate::error::{FailureCode, HourglassError};
 use crate::telemetry::cost::{estimate_receipt_cost_with_floor, CostFloor};
-use crate::types::{Receipt, ReceiptResources};
+use crate::types::{canonicalize_gpu_model, is_safe_gpu_model_id, Receipt, ReceiptResources};
 
 /// Maximum length permitted for bounded identifier strings on a [`Receipt`].
 pub const MAX_RECEIPT_IDENTIFIER_LEN: usize = 128;
@@ -71,6 +71,24 @@ fn validate_resources(resources: &ReceiptResources) -> Result<ReceiptResources, 
         Some(d) => Some(normalize_non_negative_f64(d)?),
         None => None,
     };
+    let gpu_model = match &resources.gpu_model {
+        Some(raw) => {
+            if !is_safe_gpu_model_id(raw) || !is_safe_receipt_identifier(raw, false) {
+                return Err(HourglassError::telemetry(FailureCode::InternalError));
+            }
+            Some(canonicalize_gpu_model(raw))
+        }
+        None => None,
+    };
+    let gpu_count = match resources.gpu_count {
+        Some(0) => return Err(HourglassError::telemetry(FailureCode::InternalError)),
+        Some(c) => Some(c),
+        None => None,
+    };
+    let gpu_seconds = match resources.gpu_seconds {
+        Some(gs) => Some(normalize_non_negative_f64(gs)?),
+        None => None,
+    };
 
     Ok(ReceiptResources {
         vcpu,
@@ -79,6 +97,9 @@ fn validate_resources(resources: &ReceiptResources) -> Result<ReceiptResources, 
         memory_gb_seconds,
         disk_gb_seconds,
         peak_memory_mb: resources.peak_memory_mb,
+        gpu_model,
+        gpu_count,
+        gpu_seconds,
     })
 }
 

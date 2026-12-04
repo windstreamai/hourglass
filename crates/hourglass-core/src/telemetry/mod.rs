@@ -235,7 +235,7 @@ mod tests {
     #[test]
     fn catalog_cost_calculator_covers_local_uptime_and_active_cpu_against_providers_toml() {
         let catalog = PricingCatalog::builtin().expect("load root providers.toml");
-        assert_eq!(catalog.pricing_catalog_version, "2026.12.2");
+        assert_eq!(catalog.pricing_catalog_version, "2026.12.3");
 
         // 1. BillingModel::Local (Docker) -> strictly $0.0 regardless of vCPU / RAM / duration.
         let docker_res =
@@ -285,7 +285,7 @@ mod tests {
         // Expected: 20 vcpu_s * 0.00000075 (0.000015) + 20 mem_gb_s * 0.00000193 (0.0000386) + 100 disk_gb_s * 0.00000006 (0.000006)
         // = 0.00005960 USD
         assert_eq!(stamped_fly.cost.billing_model, BillingModel::Uptime);
-        assert_eq!(stamped_fly.cost.pricing_catalog_version, "2026.12.2");
+        assert_eq!(stamped_fly.cost.pricing_catalog_version, "2026.12.3");
         assert_approx_eq(
             stamped_fly.cost.catalog_estimated_cost_usd,
             0.00005960,
@@ -375,6 +375,8 @@ mod tests {
             vcpu_per_second_usd: 0.000010,
             memory_gb_per_second_usd: 0.000005,
             disk_gb_per_second_usd: 0.0,
+            gpu_per_second_usd: 0.0,
+            gpu_rates: std::collections::BTreeMap::new(),
             base_invocation_usd: 0.000100,
         };
         let short_res =
@@ -506,6 +508,9 @@ mod tests {
                     memory_gb_seconds: 1.0,
                     disk_gb_seconds: None,
                     peak_memory_mb: None,
+                    gpu_model: None,
+                    gpu_count: None,
+                    gpu_seconds: None,
                 },
                 BillingModel::ActiveCpu,
                 ReceiptOutcome::success(),
@@ -535,6 +540,9 @@ mod tests {
                 memory_gb_seconds: 0.5,
                 disk_gb_seconds: None,
                 peak_memory_mb: None,
+                gpu_model: None,
+                gpu_count: None,
+                gpu_seconds: None,
             },
             BillingModel::ActiveCpu,
             ReceiptOutcome::success(),
@@ -562,6 +570,9 @@ mod tests {
                 memory_gb_seconds: 0.5,
                 disk_gb_seconds: None,
                 peak_memory_mb: None,
+                gpu_model: None,
+                gpu_count: None,
+                gpu_seconds: None,
             },
             BillingModel::ActiveCpu,
             ReceiptOutcome::failure(FailureCode::ExecTimeout, DiagnosticStep::Exec),
@@ -594,6 +605,9 @@ mod tests {
                 memory_gb_seconds: 120.0,
                 disk_gb_seconds: None,
                 peak_memory_mb: None,
+                gpu_model: None,
+                gpu_count: None,
+                gpu_seconds: None,
             },
             BillingModel::ActiveCpu,
             ReceiptOutcome::success(),
@@ -1075,6 +1089,9 @@ mod tests {
                 memory_gb_seconds: 0.0,
                 disk_gb_seconds: None,
                 peak_memory_mb: None,
+                gpu_model: None,
+                gpu_count: None,
+                gpu_seconds: None,
             },
             BillingModel::ActiveCpu,
             ReceiptOutcome::success(),
@@ -1361,5 +1378,172 @@ mod tests {
             let sink = h.join().expect("migration thread panicked");
             assert_eq!(sink.list_receipts(&ReceiptFilter::new()).unwrap().len(), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn local_ledger_sink_upgrades_v0_3_schema_and_summarizes_gpu_seconds_and_rates() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let sqlite_path = tmp.path().join("legacy_v0_3.db");
+        let catalog = PricingCatalog::builtin().expect("builtin pricing catalog");
+
+        // 1. Seed a SQLite database using the exact v0.3.0 schema (with `peak_memory_mb`, without GPU columns).
+        {
+            let raw_conn = rusqlite::Connection::open(&sqlite_path).expect("open raw v0.3 db");
+            raw_conn
+                .execute_batch(
+                    r#"
+                    CREATE TABLE receipts (
+                        receipt_id TEXT PRIMARY KEY NOT NULL,
+                        sandbox_id TEXT,
+                        provider TEXT NOT NULL,
+                        mode TEXT NOT NULL,
+                        operation TEXT NOT NULL,
+                        measurement_vantage TEXT NOT NULL,
+                        cold_start INTEGER NOT NULL,
+                        ok INTEGER NOT NULL,
+                        failure_code TEXT,
+                        diagnostic_step TEXT,
+                        provision_ms INTEGER,
+                        exec_ms INTEGER,
+                        file_io_ms INTEGER,
+                        active_duration_ms INTEGER,
+                        drain_ms INTEGER,
+                        teardown_ms INTEGER,
+                        vcpu_seconds REAL NOT NULL,
+                        memory_gb_seconds REAL NOT NULL,
+                        peak_memory_mb INTEGER,
+                        catalog_estimated_cost_usd REAL NOT NULL,
+                        provider_reported_cost_usd REAL,
+                        timestamp_rfc3339 TEXT NOT NULL,
+                        receipt_json TEXT NOT NULL
+                    );
+                    "#,
+                )
+                .expect("create v0.3 receipts table");
+
+            let legacy_rcpt = sample_receipt(
+                "modal",
+                WorkloadMode::Command,
+                SandboxOperation::Create,
+                true,
+                ReceiptTimings {
+                    provision_ms: Some(120),
+                    ..ReceiptTimings::default()
+                },
+                ReceiptResources::from_spec_and_duration_ms(&ResourceSpec::new(2.0, 2048), 120)
+                    .with_peak_memory_mb(Some(256)),
+                BillingModel::ActiveCpu,
+                ReceiptOutcome::success(),
+            );
+            let legacy_json = serde_json::to_string(&legacy_rcpt).unwrap();
+            assert!(!legacy_json.contains("gpu_seconds"));
+
+            raw_conn
+                .execute(
+                    r#"
+                    INSERT INTO receipts (
+                        receipt_id, sandbox_id, provider, mode, operation, measurement_vantage,
+                        cold_start, ok, failure_code, diagnostic_step, provision_ms, exec_ms,
+                        file_io_ms, active_duration_ms, drain_ms, teardown_ms, vcpu_seconds,
+                        memory_gb_seconds, peak_memory_mb, catalog_estimated_cost_usd,
+                        provider_reported_cost_usd, timestamp_rfc3339, receipt_json
+                    ) VALUES (
+                        ?1, ?2, ?3, 'command', 'create', 'in_path',
+                        1, 1, NULL, NULL, 120, NULL,
+                        NULL, NULL, NULL, NULL, 0.24,
+                        0.24, 256, 0.0,
+                        NULL, ?4, ?5
+                    )
+                    "#,
+                    rusqlite::params![
+                        legacy_rcpt.receipt_id,
+                        legacy_rcpt.sandbox_id,
+                        legacy_rcpt.provider,
+                        legacy_rcpt.timestamp.to_rfc3339(),
+                        legacy_json,
+                    ],
+                )
+                .expect("insert v0.3 receipt");
+        }
+
+        // 2. Open via LocalLedgerSink -> runs idempotent migration adding `gpu_model`, `gpu_count`, `gpu_seconds`.
+        let ledger =
+            LocalLedgerSink::open(&sqlite_path).expect("upgrade v0.3 ledger automatically");
+
+        let gpu_spec =
+            ResourceSpec::new(4.0, 16_384).with_gpu(crate::types::GpuSpec::new("H100", 2));
+        let gpu_exec_raw = sample_receipt(
+            "modal",
+            WorkloadMode::Command,
+            SandboxOperation::Exec,
+            false,
+            ReceiptTimings {
+                exec_ms: Some(2_000),
+                ..ReceiptTimings::default()
+            },
+            ReceiptResources::from_spec_and_duration_ms(&gpu_spec, 2_000),
+            BillingModel::ActiveCpu,
+            ReceiptOutcome::success(),
+        );
+        let gpu_exec = build_catalog_stamped_receipt(&gpu_exec_raw, &catalog)
+            .expect("stamp modal H100 exec receipt");
+        let gpu_exec_id = gpu_exec.receipt_id.clone();
+
+        // 2x H100 for 2.0s = 4.0 gpu_seconds * $0.00109700 + 8.0 vcpu_s * $0.00001310 + 32.0 mem_gb_s * $0.00000222
+        let expected_cost = (4.0 * 0.00109700) + (8.0 * 0.00001310) + (32.0 * 0.00000222);
+        assert_approx_eq(
+            gpu_exec.cost.catalog_estimated_cost_usd,
+            expected_cost,
+            1e-12,
+        );
+        assert_approx_eq(
+            catalog.providers["modal"].estimate_cost_usd(&gpu_exec.resources),
+            expected_cost,
+            1e-12,
+        );
+
+        ledger
+            .emit(&gpu_exec)
+            .await
+            .expect("persist GPU receipt after v0.4 migration");
+        drop(ledger);
+
+        // 3. Verify SQLite GPU columns and cohort aggregation (`total_gpu_seconds`).
+        {
+            let raw_conn = rusqlite::Connection::open(&sqlite_path).unwrap();
+            let (model, count, secs): (Option<String>, Option<i64>, Option<f64>) = raw_conn
+                .query_row(
+                    "SELECT gpu_model, gpu_count, gpu_seconds FROM receipts WHERE receipt_id = ?1",
+                    rusqlite::params![gpu_exec_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .expect("query v0.4 GPU columns");
+            assert_eq!(model.as_deref(), Some("H100"));
+            assert_eq!(count, Some(2));
+            assert_eq!(secs, Some(4.0));
+        }
+
+        let reopened = LocalLedgerSink::open(&sqlite_path).expect("reopen v0.4 ledger");
+        let summaries = reopened
+            .summarize_by_provider(&ReceiptFilter::new().with_provider("modal"))
+            .expect("summarize modal cohort");
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].total_ops, 2);
+        assert_eq!(summaries[0].max_peak_memory_mb, Some(256));
+        assert_eq!(summaries[0].total_gpu_seconds, Some(4.0));
+
+        // 4. Scrub guard rejects unsafe `gpu_model`, `gpu_count = 0`, and negative `gpu_seconds`.
+        let mut bad_model = gpu_exec.clone();
+        bad_model.resources.gpu_model = Some(format!("https://evil?{DEFAULT_CANARY_SECRET}"));
+        let err = scrub_and_validate_receipt(&bad_model).unwrap_err();
+        assert_error_no_canary_leak(&err, DEFAULT_CANARY_SECRET, "poisoned gpu_model");
+
+        let mut zero_count = gpu_exec.clone();
+        zero_count.resources.gpu_count = Some(0);
+        assert!(scrub_and_validate_receipt(&zero_count).is_err());
+
+        let mut neg_secs = gpu_exec;
+        neg_secs.resources.gpu_seconds = Some(-1.0);
+        assert!(scrub_and_validate_receipt(&neg_secs).is_err());
     }
 }

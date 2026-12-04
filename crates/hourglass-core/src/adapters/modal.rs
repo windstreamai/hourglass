@@ -19,9 +19,9 @@ use futures::stream::{self, Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 
 use crate::adapters::common::{
-    build_provider_receipt, encode_rel_path_segments, map_reqwest_transport_error,
-    map_upstream_http_status, normalize_workspace_path, require_valid_sandbox_id,
-    validate_exec_argv,
+    build_provider_receipt, encode_rel_path_segments, format_colon_gpu_spec,
+    map_reqwest_transport_error, map_upstream_http_status, normalize_workspace_path,
+    require_valid_sandbox_id, resolve_provider_gpu_allocation, validate_exec_argv,
 };
 use crate::config::PricingCatalog;
 use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError};
@@ -71,7 +71,7 @@ impl std::fmt::Debug for ModalProvider {
 }
 
 impl ModalProvider {
-    /// Returns the static capability posture for Modal Sandboxes (`Linux`, `GVisor`, `Command` + `Worker`, `ActiveCpu`).
+    /// Returns the static capability posture for Modal Sandboxes (`Linux`, `GVisor`, `Command` + `Worker`, `ActiveCpu`, GPU SKUs `T4..B200`).
     pub fn default_capabilities() -> CapabilityDescriptor {
         CapabilityDescriptor {
             provider_id: PROVIDER_ID.to_string(),
@@ -84,6 +84,18 @@ impl ModalProvider {
             snapshot_pause_supported: true,
             command_mode: true,
             worker_mode: true,
+            gpu_models: vec![
+                "T4".to_string(),
+                "L4".to_string(),
+                "A10G".to_string(),
+                "L40S".to_string(),
+                "A100-40GB".to_string(),
+                "A100-80GB".to_string(),
+                "H100".to_string(),
+                "H200".to_string(),
+                "B200".to_string(),
+            ],
+            max_gpus: 8,
         }
     }
 
@@ -442,8 +454,49 @@ impl SandboxProvider for ModalProvider {
             }
         };
 
+        if !self
+            .capabilities
+            .satisfies(&req.capabilities, req.mode, &req.egress)
+        {
+            let err = HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::CapabilityUnsatisfied,
+                DiagnosticStep::CapabilityGate,
+            );
+            return Err(self.attach_failure_receipt(
+                err,
+                None,
+                req.mode,
+                operation,
+                &req.resources,
+            ));
+        }
+
+        let vram_hint = self
+            .max_resources
+            .as_ref()
+            .and_then(|c| c.gpu.as_ref())
+            .and_then(|g| g.min_vram_gb);
+        let allocated_gpu = resolve_provider_gpu_allocation(
+            &self.capabilities,
+            BillingModel::ActiveCpu,
+            self.pricing_catalog.as_ref(),
+            req,
+            operation,
+            vram_hint,
+        )?;
+
+        let mut allocated_resources = req.resources.clone();
+        allocated_resources.gpu = allocated_gpu.clone();
+
         if let Some(ceiling) = &self.max_resources {
-            if !req.resources.fits_within(ceiling) {
+            if !allocated_resources.fits_within(ceiling)
+                || req
+                    .capabilities
+                    .min_resources
+                    .as_ref()
+                    .is_some_and(|m| !m.fits_within(ceiling))
+            {
                 let err = HourglassError::provider(
                     PROVIDER_ID,
                     FailureCode::CapabilityUnsatisfied,
@@ -454,13 +507,13 @@ impl SandboxProvider for ModalProvider {
                     None,
                     req.mode,
                     operation,
-                    &req.resources,
+                    &allocated_resources,
                 ));
             }
         }
 
         let (base_url, api_key, app_name) =
-            self.resolve_credentials(None, req.mode, operation, &req.resources)?;
+            self.resolve_credentials(None, req.mode, operation, &allocated_resources)?;
 
         let entrypoint = if req.mode == WorkloadMode::Command && req.entrypoint.is_empty() {
             None
@@ -472,6 +525,7 @@ impl SandboxProvider for ModalProvider {
         } else {
             Some(req.image.as_str())
         };
+        let gpu_wire = allocated_gpu.as_ref().and_then(format_colon_gpu_spec);
 
         let wire_body = ModalBridgeCreateRequest {
             mode: req.mode,
@@ -480,8 +534,9 @@ impl SandboxProvider for ModalProvider {
             entrypoint,
             env: req.env.expose_for_guest_injection(),
             enable_internet,
-            vcpu: req.resources.vcpu,
-            memory_mb: req.resources.memory_mb,
+            vcpu: allocated_resources.vcpu,
+            memory_mb: allocated_resources.memory_mb,
+            gpu: gpu_wire.as_deref(),
             ttl_seconds: (req.ttl_secs > 0).then_some(req.ttl_secs),
             drain_grace_seconds: req.drain_grace_secs,
         };
@@ -497,7 +552,7 @@ impl SandboxProvider for ModalProvider {
             .map_err(|err| {
                 let hg_err =
                     map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Provision);
-                self.attach_failure_receipt(hg_err, None, req.mode, operation, &req.resources)
+                self.attach_failure_receipt(hg_err, None, req.mode, operation, &allocated_resources)
             })?;
 
         if !response.status().is_success() {
@@ -510,7 +565,7 @@ impl SandboxProvider for ModalProvider {
                 None,
                 req.mode,
                 operation,
-                &req.resources,
+                &allocated_resources,
             ));
         }
 
@@ -520,7 +575,7 @@ impl SandboxProvider for ModalProvider {
                 FailureCode::Provider5xx,
                 DiagnosticStep::Provision,
             );
-            self.attach_failure_receipt(err, None, req.mode, operation, &req.resources)
+            self.attach_failure_receipt(err, None, req.mode, operation, &allocated_resources)
         })?;
 
         self.sandboxes
@@ -530,7 +585,7 @@ impl SandboxProvider for ModalProvider {
                 parsed.id.clone(),
                 TrackedModalSandbox {
                     mode: req.mode,
-                    resources: req.resources.clone(),
+                    resources: allocated_resources.clone(),
                 },
             );
 
@@ -551,7 +606,7 @@ impl SandboxProvider for ModalProvider {
             operation,
             parsed.cold_start,
             timings,
-            &req.resources,
+            &allocated_resources,
             parsed.provision_ms,
             ReceiptOutcome::success(),
         );
@@ -1256,6 +1311,8 @@ struct ModalBridgeCreateRequest<'a> {
     vcpu: f64,
     memory_mb: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    gpu: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     ttl_seconds: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     drain_grace_seconds: Option<u64>,
@@ -1679,5 +1736,99 @@ mod tests {
         assert_eq!(err.failure_code(), FailureCode::Provider5xx);
         assert_error_no_canary_leak(&err, DEFAULT_CANARY_SECRET, "modal 500 guest canary");
         assert_error_no_canary_leak(&err, TEST_MODAL_API_KEY, "modal 500 api key");
+    }
+
+    #[tokio::test]
+    async fn modal_provider_wires_gpu_spec_status_and_metered_gpu_seconds_receipts() {
+        let server = MockServer::start().await;
+
+        struct GpuCreateResponder;
+        impl Respond for GpuCreateResponder {
+            fn respond(&self, request: &WireRequest) -> ResponseTemplate {
+                let v: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                assert_eq!(v["gpu"], json!("H100:2"));
+                ResponseTemplate::new(201).set_body_json(json!({
+                    "id": "sb_modal_gpu_01",
+                    "status": "running",
+                    "cold_start": true,
+                    "provision_ms": 500
+                }))
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path("/v1/sandbox"))
+            .and(bearer_token(TEST_MODAL_API_KEY))
+            .respond_with(GpuCreateResponder)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/sandbox/sb_modal_gpu_01/exec"))
+            .and(bearer_token(TEST_MODAL_API_KEY))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "exit_code": 0,
+                "stdout_b64": BASE64_STANDARD.encode(b"NVIDIA H100 80GB HBM3\n"),
+                "stderr_b64": "",
+                "exec_ms": 2000
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/v1/sandbox/sb_modal_gpu_01"))
+            .and(bearer_token(TEST_MODAL_API_KEY))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "sb_modal_gpu_01",
+                "mode": "command",
+                "status": "running",
+                "active_duration_ms": 2500
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = modal_provider_for(&server.uri());
+        let mut req = CreateSandboxRequest::command("nvidia/cuda:12.6.0-base-ubuntu24.04");
+        req.resources =
+            ResourceSpec::new(8.0, 32_768).with_gpu(crate::types::GpuSpec::new("h100", 2));
+
+        let created = provider.create(&req).await.expect("create modal 2x H100");
+        assert_eq!(created.receipt.resources.gpu_model.as_deref(), Some("H100"));
+        assert_eq!(created.receipt.resources.gpu_count, Some(2));
+        assert_eq!(created.receipt.resources.gpu_seconds, Some(1.0));
+        assert!(created.receipt.cost.catalog_estimated_cost_usd > 0.001);
+
+        let exec_env = provider
+            .exec("sb_modal_gpu_01", &ExecRequest::new(["nvidia-smi"]))
+            .await
+            .expect("exec on modal GPU sandbox");
+        assert_eq!(
+            exec_env.receipt.resources.gpu_model.as_deref(),
+            Some("H100")
+        );
+        assert_eq!(exec_env.receipt.resources.gpu_count, Some(2));
+        assert_eq!(exec_env.receipt.resources.gpu_seconds, Some(4.0));
+
+        let st = provider
+            .status("sb_modal_gpu_01")
+            .await
+            .expect("status on modal GPU sandbox");
+        assert_eq!(
+            st.data
+                .resources
+                .as_ref()
+                .and_then(|r| r.gpu.as_ref())
+                .and_then(|g| g.model.as_deref()),
+            Some("H100")
+        );
+        assert_eq!(st.receipt.resources.gpu_seconds, Some(0.0));
+        assert_eq!(st.receipt.cost.catalog_estimated_cost_usd, 0.0);
+
+        // Unsupported GPU SKU on direct provider call fails closed at CapabilityGate.
+        let mut unsupported = req.clone();
+        unsupported.resources.gpu = Some(crate::types::GpuSpec::model("MI300X"));
+        let err = provider.create(&unsupported).await.unwrap_err();
+        assert_eq!(err.failure_code(), FailureCode::CapabilityUnsatisfied);
+        assert_eq!(err.diagnostic_step(), DiagnosticStep::CapabilityGate);
     }
 }

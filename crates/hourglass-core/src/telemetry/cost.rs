@@ -120,9 +120,12 @@ pub fn estimate_cost_usd(
         card.vcpu_per_second_usd,
         card.memory_gb_per_second_usd,
         card.disk_gb_per_second_usd,
+        card.gpu_per_second_usd,
         card.base_invocation_usd,
     ];
-    if rates.iter().any(|r| !r.is_finite() || *r < 0.0) {
+    if rates.iter().any(|r| !r.is_finite() || *r < 0.0)
+        || card.gpu_rates.values().any(|r| !r.is_finite() || *r < 0.0)
+    {
         return Err(HourglassError::telemetry(FailureCode::InternalError));
     }
     if !resources.vcpu.is_finite()
@@ -134,11 +137,17 @@ pub fn estimate_cost_usd(
         || resources
             .disk_gb_seconds
             .is_some_and(|d| !d.is_finite() || d < 0.0)
+        || resources.gpu_count == Some(0)
+        || resources
+            .gpu_seconds
+            .is_some_and(|g| !g.is_finite() || g < 0.0)
     {
         return Err(HourglassError::telemetry(FailureCode::InternalError));
     }
 
     let min_secs = floor.and_then(|f| f.min_billable_seconds).unwrap_or(0.0);
+    let gpu_rate = card.gpu_rate_for_model(resources.gpu_model.as_deref());
+    let gpu_count_f = f64::from(resources.gpu_count.unwrap_or(0));
 
     let raw_cost = match card.billing_model {
         BillingModel::Local => return Ok(0.0),
@@ -156,22 +165,31 @@ pub fn estimate_cost_usd(
                 observed_secs * memory_gb
             };
             let disk_gb_secs = resources.disk_gb_seconds.unwrap_or(0.0);
+            let mut gpu_secs = match resources.gpu_seconds {
+                Some(gs) => gs,
+                None if gpu_count_f > 0.0 => observed_secs * gpu_count_f,
+                None => 0.0,
+            };
 
             if min_secs > 0.0 {
                 vcpu_secs = vcpu_secs.max(min_secs * resources.vcpu);
                 mem_gb_secs = mem_gb_secs.max(min_secs * memory_gb);
+                if gpu_count_f > 0.0 {
+                    gpu_secs = gpu_secs.max(min_secs * gpu_count_f);
+                }
             }
 
             card.base_invocation_usd
                 + (vcpu_secs * card.vcpu_per_second_usd)
                 + (mem_gb_secs * card.memory_gb_per_second_usd)
                 + (disk_gb_secs * card.disk_gb_per_second_usd)
+                + (gpu_secs * gpu_rate)
         }
         BillingModel::ActiveCpu => {
-            // Active CPU billing (e.g. Cloudflare Containers):
+            // Active CPU billing (e.g. Cloudflare Containers, Modal, Tensorlake):
             // CPU charges strictly follow active execution (`exec_ms` when present, falling back to
-            // metered `vcpu_seconds` or `active_duration_ms` for worker lifecycles), while memory
-            // and disk follow container residency.
+            // metered `vcpu_seconds` or `active_duration_ms` for worker lifecycles), while memory,
+            // disk, and dedicated GPU devices follow sandbox residency.
             let active_cpu_secs = if let Some(exec_ms) = timings.exec_ms {
                 ((exec_ms as f64) / 1000.0) * resources.vcpu
             } else if resources.vcpu_seconds > 0.0 {
@@ -192,11 +210,23 @@ pub fn estimate_cost_usd(
                 residency_secs * memory_gb
             };
             let disk_gb_secs = resources.disk_gb_seconds.unwrap_or(0.0);
+            let gpu_secs = match resources.gpu_seconds {
+                Some(gs) => {
+                    if min_secs > 0.0 && gpu_count_f > 0.0 {
+                        gs.max(min_secs * gpu_count_f)
+                    } else {
+                        gs
+                    }
+                }
+                None if gpu_count_f > 0.0 => residency_secs * gpu_count_f,
+                None => 0.0,
+            };
 
             card.base_invocation_usd
                 + (active_cpu_secs * card.vcpu_per_second_usd)
                 + (mem_gb_secs * card.memory_gb_per_second_usd)
                 + (disk_gb_secs * card.disk_gb_per_second_usd)
+                + (gpu_secs * gpu_rate)
         }
     };
 
@@ -243,6 +273,7 @@ pub fn estimate_receipt_cost_with_floor(
             )))
         && receipt.resources.vcpu_seconds == 0.0
         && receipt.resources.memory_gb_seconds == 0.0
+        && receipt.resources.gpu_seconds.unwrap_or(0.0) == 0.0
     {
         &zero_timings
     } else {
@@ -343,5 +374,30 @@ mod tests {
         let drain_cost =
             estimate_receipt_cost(&drain_receipt, &catalog).expect("estimate drain cost");
         assert_eq!(drain_cost.catalog_estimated_cost_usd, 0.0);
+
+        let gpu_spec =
+            ResourceSpec::new(4.0, 16_384).with_gpu(crate::types::GpuSpec::new("H100", 2));
+        let gpu_status_receipt = Receipt::new(
+            Some("sbx_gpu_status_zero_delta".to_string()),
+            "modal",
+            WorkloadMode::Command,
+            SandboxOperation::Status,
+            false,
+            ReceiptTimings {
+                active_duration_ms: Some(90_000),
+                ..ReceiptTimings::default()
+            },
+            ReceiptResources::from_spec_and_duration_ms(&gpu_spec, 0),
+            ReceiptCost {
+                billing_model: BillingModel::ActiveCpu,
+                pricing_catalog_version: DEFAULT_PRICING_CATALOG_VERSION.to_string(),
+                catalog_estimated_cost_usd: 0.0,
+                provider_reported_cost_usd: None,
+            },
+            ReceiptOutcome::success(),
+        );
+        let gpu_status_cost =
+            estimate_receipt_cost(&gpu_status_receipt, &catalog).expect("estimate gpu status cost");
+        assert_eq!(gpu_status_cost.catalog_estimated_cost_usd, 0.0);
     }
 }

@@ -72,9 +72,9 @@ impl FailureCode {
             | Self::Aborted
             | Self::InternalError => FailureFamily::Shared,
             Self::ExecTimeout | Self::FileIoError => FailureFamily::Command,
-            Self::WorkerNeverReady
-            | Self::DrainDeadlineExceeded
-            | Self::WorkerEntrypointFailed => FailureFamily::Worker,
+            Self::WorkerNeverReady | Self::DrainDeadlineExceeded | Self::WorkerEntrypointFailed => {
+                FailureFamily::Worker
+            }
         }
     }
 
@@ -298,9 +298,10 @@ impl HourglassError {
                 DiagnosticStep::CapabilityGate,
             ),
             ConfigErrorKind::UnknownProvider { .. }
-            | ConfigErrorKind::InvalidStrategyConfig { .. } => {
-                (FailureCode::CapabilityUnsatisfied, DiagnosticStep::RouteSelect)
-            }
+            | ConfigErrorKind::InvalidStrategyConfig { .. } => (
+                FailureCode::CapabilityUnsatisfied,
+                DiagnosticStep::RouteSelect,
+            ),
             ConfigErrorKind::InvalidSandboxPath => {
                 (FailureCode::FileIoError, DiagnosticStep::FileIo)
             }
