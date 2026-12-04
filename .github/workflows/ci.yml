@@ -28,6 +28,18 @@ jobs:
       - name: Run clippy with zero warnings
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+  windows-powershell:
+    name: Windows Guest PowerShell Smoke (Server 2022)
+    runs-on: windows-latest
+    env:
+      HG_RUN_WINDOWS_PS_LIVE_TEST: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Execute embedded Windows guest PowerShell scripts on Windows Server
+        run: cargo test -p hourglass-core --lib adapters::common::tests --locked
+
   bridges:
     name: Companion Bridges (Node 22)
     runs-on: ubuntu-latest

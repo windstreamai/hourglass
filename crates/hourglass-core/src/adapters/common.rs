@@ -294,7 +294,8 @@ try {\n\
     $wa = Get-Attr $hWs\n\
     if ((($wa -band 0x400) -ne 0) -or (($wa -band 0x10) -eq 0)) { exit 2 }\n\
     if (-not (Get-Final $hWs).TrimEnd('\\').Equals('\\\\?\\C:\\workspace', [System.StringComparison]::OrdinalIgnoreCase)) { exit 2 }\n\
-    $parts = $full.Substring(13) -split '\\\\'\n\
+    [string[]]$parts = $full.Substring(13).Split([char]'\\')\n\
+    if ($parts.Length -eq 0 -or [string]::IsNullOrEmpty($parts[$parts.Length - 1])) { exit 2 }\n\
     $cur = 'C:\\workspace'\n\
     for ($i = 0; $i -lt ($parts.Length - 1); $i++) {\n\
         $cur = [System.IO.Path]::Combine($cur, $parts[$i])\n\
@@ -312,7 +313,6 @@ try {\n\
         $la = Get-Attr $hl\n\
         if ((($la -band 0x400) -ne 0) -or (($la -band 0x10) -ne 0)) { exit 2 }\n\
         if (-not (Get-Final $hl).StartsWith('\\\\?\\C:\\workspace\\', [System.StringComparison]::OrdinalIgnoreCase)) { exit 2 }\n\
-        $bytes = if ([string]::IsNullOrEmpty($b64)) { [byte[]]@() } else { [Convert]::FromBase64String($b64) }\n\
         $fs = New-Object System.IO.FileStream($hl, [System.IO.FileAccess]::ReadWrite)\n\
         try {\n\
             if ($isAppend) {\n\
@@ -321,7 +321,12 @@ try {\n\
                 $fs.SetLength(0)\n\
                 $fs.Position = 0\n\
             }\n\
-            $fs.Write($bytes, 0, $bytes.Length)\n\
+            if (-not [string]::IsNullOrEmpty($b64)) {\n\
+                $bytes = [Convert]::FromBase64String($b64)\n\
+                if ($bytes.Length -gt 0) {\n\
+                    $fs.Write($bytes, 0, $bytes.Length)\n\
+                }\n\
+            }\n\
             $fs.Flush()\n\
         } finally {\n\
             $fs.Dispose()\n\
@@ -352,7 +357,8 @@ try {\n\
     $wa = Get-Attr $hWs\n\
     if ((($wa -band 0x400) -ne 0) -or (($wa -band 0x10) -eq 0)) { exit 2 }\n\
     if (-not (Get-Final $hWs).TrimEnd('\\').Equals('\\\\?\\C:\\workspace', [System.StringComparison]::OrdinalIgnoreCase)) { exit 2 }\n\
-    $parts = $full.Substring(13) -split '\\\\'\n\
+    [string[]]$parts = $full.Substring(13).Split([char]'\\')\n\
+    if ($parts.Length -eq 0 -or [string]::IsNullOrEmpty($parts[$parts.Length - 1])) { exit 2 }\n\
     $cur = 'C:\\workspace'\n\
     for ($i = 0; $i -lt ($parts.Length - 1); $i++) {\n\
         $cur = [System.IO.Path]::Combine($cur, $parts[$i])\n\
@@ -407,7 +413,8 @@ try {\n\
     $wa = Get-Attr $hWs\n\
     if ((($wa -band 0x400) -ne 0) -or (($wa -band 0x10) -eq 0)) { exit 2 }\n\
     if (-not (Get-Final $hWs).TrimEnd('\\').Equals('\\\\?\\C:\\workspace', [System.StringComparison]::OrdinalIgnoreCase)) { exit 2 }\n\
-    $parts = $full.Substring(13) -split '\\\\'\n\
+    [string[]]$parts = $full.Substring(13).Split([char]'\\')\n\
+    if ($parts.Length -eq 0 -or [string]::IsNullOrEmpty($parts[$parts.Length - 1])) { exit 2 }\n\
     $cur = 'C:\\workspace'\n\
     for ($i = 0; $i -lt ($parts.Length - 1); $i++) {\n\
         $cur = [System.IO.Path]::Combine($cur, $parts[$i])\n\
@@ -1797,5 +1804,127 @@ mod tests {
         assert!(bootstrap_decoded.contains("HG_EXEC_BATCH_UNSAFE"));
         assert!(bootstrap_decoded.contains("/d /v:off /s /c"));
         assert!(bootstrap_decoded.contains("^(?i)HG_(EXEC|IO)_"));
+
+        // Verify PS_WRITE_FILE_SCRIPT guards empty `$b64` without PowerShell `@()` pipeline
+        // unrolling to `$null`, and strongly types `[string[]]$parts` across all handle I/O scripts.
+        let write_decoded =
+            decode_powershell_utf16le_b64(&build_powershell_encoded_argv(PS_WRITE_FILE_SCRIPT)[4])
+                .unwrap();
+        assert!(!write_decoded.contains("[byte[]]@()"));
+        assert!(write_decoded.contains("if (-not [string]::IsNullOrEmpty($b64))"));
+        assert!(write_decoded.contains("if ($bytes.Length -gt 0)"));
+        for io_script in [
+            PS_WRITE_FILE_SCRIPT,
+            PS_READ_FILE_SCRIPT,
+            PS_DELETE_FILE_SCRIPT,
+        ] {
+            let decoded =
+                decode_powershell_utf16le_b64(&build_powershell_encoded_argv(io_script)[4])
+                    .unwrap();
+            assert!(decoded.contains(r"[string[]]$parts = $full.Substring(13).Split([char]'\')"));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_powershell_scripts_execute_live_empty_and_nonempty_roundtrip() {
+        if std::env::var_os("HG_RUN_WINDOWS_PS_LIVE_TEST").is_none() {
+            return;
+        }
+        let run_ps = |script: &str, env_pairs: &[(&str, &str)]| -> std::process::Output {
+            let argv = build_powershell_encoded_argv(script);
+            let mut cmd = std::process::Command::new(&argv[0]);
+            cmd.args(&argv[1..]);
+            for (k, v) in env_pairs {
+                cmd.env(k, v);
+            }
+            cmd.output().expect("spawn powershell.exe")
+        };
+
+        let sub = format!("hg_live_ps_{}", std::process::id());
+        let guest_empty = format!(r"C:\workspace\{sub}\empty.txt");
+        let guest_root_empty = format!(r"C:\workspace\hg_root_empty_{}.txt", std::process::id());
+
+        // 1. Create empty files both at workspace root and nested subdirectory (`HG_IO_B64 = ""`).
+        for target in [&guest_root_empty, &guest_empty] {
+            let out = run_ps(
+                PS_WRITE_FILE_SCRIPT,
+                &[
+                    ("HG_IO_PATH", target.as_str()),
+                    ("HG_IO_B64", ""),
+                    ("HG_IO_MODE", "truncate"),
+                ],
+            );
+            assert!(
+                out.status.success(),
+                "empty write failed for {target}: stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let read_out = run_ps(PS_READ_FILE_SCRIPT, &[("HG_IO_PATH", target.as_str())]);
+            assert!(read_out.status.success());
+            assert_eq!(
+                BASE64_STANDARD.decode(read_out.stdout.as_slice()).unwrap(),
+                b""
+            );
+        }
+
+        // 2. Write nonempty + append chunk, then replace nonempty file with empty contents (`b""`).
+        let w1 = run_ps(
+            PS_WRITE_FILE_SCRIPT,
+            &[
+                ("HG_IO_PATH", guest_empty.as_str()),
+                ("HG_IO_B64", &BASE64_STANDARD.encode(b"hello")),
+                ("HG_IO_MODE", "truncate"),
+            ],
+        );
+        assert!(w1.status.success());
+        let w2 = run_ps(
+            PS_WRITE_FILE_SCRIPT,
+            &[
+                ("HG_IO_PATH", guest_empty.as_str()),
+                ("HG_IO_B64", &BASE64_STANDARD.encode(b"-world")),
+                ("HG_IO_MODE", "append"),
+            ],
+        );
+        assert!(w2.status.success());
+        let read_nonempty = run_ps(PS_READ_FILE_SCRIPT, &[("HG_IO_PATH", guest_empty.as_str())]);
+        assert_eq!(
+            BASE64_STANDARD
+                .decode(read_nonempty.stdout.as_slice())
+                .unwrap(),
+            b"hello-world"
+        );
+
+        let overwrite_empty = run_ps(
+            PS_WRITE_FILE_SCRIPT,
+            &[
+                ("HG_IO_PATH", guest_empty.as_str()),
+                ("HG_IO_B64", ""),
+                ("HG_IO_MODE", "truncate"),
+            ],
+        );
+        assert!(
+            overwrite_empty.status.success(),
+            "nonempty->empty overwrite failed: stderr={}",
+            String::from_utf8_lossy(&overwrite_empty.stderr)
+        );
+        let read_truncated = run_ps(PS_READ_FILE_SCRIPT, &[("HG_IO_PATH", guest_empty.as_str())]);
+        assert!(read_truncated.status.success());
+        assert_eq!(
+            BASE64_STANDARD
+                .decode(read_truncated.stdout.as_slice())
+                .unwrap(),
+            b""
+        );
+
+        // 3. Delete files and verify subsequent read exits 44.
+        for target in [&guest_root_empty, &guest_empty] {
+            let del = run_ps(PS_DELETE_FILE_SCRIPT, &[("HG_IO_PATH", target.as_str())]);
+            assert!(del.status.success());
+            let missing = run_ps(PS_READ_FILE_SCRIPT, &[("HG_IO_PATH", target.as_str())]);
+            assert_eq!(missing.status.code(), Some(44));
+        }
+
+        let _ = std::fs::remove_dir_all(format!(r"C:\workspace\{sub}"));
     }
 }

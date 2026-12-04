@@ -5221,4 +5221,167 @@ mod tests {
             Some(ConfigErrorKind::UnsupportedWorkloadMode { .. })
         ));
     }
+
+    #[tokio::test]
+    async fn daytona_windows_empty_file_create_and_nonempty_to_empty_overwrite_roundtrip() {
+        let server = MockServer::start().await;
+        let files: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::new()));
+        let write_calls: Arc<Mutex<Vec<(String, String, String)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+
+        Mock::given(method("POST"))
+            .and(path("/api/sandbox"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "id": "dtn_empty_io_01",
+                "state": "started",
+                "labels": { "hourglass.mode": "command" }
+            })))
+            .mount(&server)
+            .await;
+
+        struct EmptyIoResponder {
+            files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+            write_calls: Arc<Mutex<Vec<(String, String, String)>>>,
+        }
+        impl Respond for EmptyIoResponder {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let b64_script = v["command"]
+                    .as_str()
+                    .unwrap()
+                    .strip_prefix("powershell.exe -NoProfile -NonInteractive -EncodedCommand ")
+                    .unwrap();
+                let decoded_ps = decode_powershell_utf16le_b64(b64_script).unwrap();
+                let env_obj = v["env"].as_object().unwrap();
+
+                if decoded_ps == PS_WRITE_FILE_SCRIPT {
+                    assert!(!decoded_ps.contains("[byte[]]@()"));
+                    let p = env_obj["HG_IO_PATH"].as_str().unwrap().to_string();
+                    let b64 = env_obj["HG_IO_B64"].as_str().unwrap().to_string();
+                    let mode = env_obj["HG_IO_MODE"].as_str().unwrap().to_string();
+                    self.write_calls
+                        .lock()
+                        .unwrap()
+                        .push((p.clone(), b64.clone(), mode.clone()));
+                    let bytes = if b64.is_empty() {
+                        Vec::new()
+                    } else {
+                        BASE64_STANDARD.decode(b64.as_bytes()).unwrap()
+                    };
+                    let mut guard = self.files.lock().unwrap();
+                    if mode == "append" {
+                        guard.entry(p).or_default().extend_from_slice(&bytes);
+                    } else {
+                        guard.insert(p, bytes);
+                    }
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "exitCode": 0,
+                        "result": ""
+                    }))
+                } else {
+                    assert_eq!(decoded_ps, PS_READ_FILE_SCRIPT);
+                    let p = env_obj["HG_IO_PATH"].as_str().unwrap();
+                    match self.files.lock().unwrap().get(p) {
+                        Some(bytes) => ResponseTemplate::new(200).set_body_json(json!({
+                            "exitCode": 0,
+                            "result": BASE64_STANDARD.encode(bytes)
+                        })),
+                        None => ResponseTemplate::new(200).set_body_json(json!({
+                            "exitCode": 44,
+                            "result": ""
+                        })),
+                    }
+                }
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path("/toolbox/dtn_empty_io_01/process/execute"))
+            .respond_with(EmptyIoResponder {
+                files: Arc::clone(&files),
+                write_calls: Arc::clone(&write_calls),
+            })
+            .mount(&server)
+            .await;
+
+        let provider = daytona_windows_for(&server.uri());
+        let created = provider
+            .create(&CreateSandboxRequest::command("windows-small"))
+            .await
+            .expect("create");
+        let id = created.data.sandbox_id;
+
+        // 1. Create empty file -> read empty back.
+        provider
+            .write_file(
+                &id,
+                &FileWriteRequest {
+                    path: "/workspace/empty.txt".into(),
+                    contents: Vec::new(),
+                },
+            )
+            .await
+            .expect("write empty file");
+        let read_empty = provider
+            .read_file(&id, "/workspace/empty.txt")
+            .await
+            .expect("read empty file");
+        assert!(read_empty.data.contents.is_empty());
+
+        // 2. Write nonempty -> overwrite with empty -> read empty back.
+        provider
+            .write_file(
+                &id,
+                &FileWriteRequest {
+                    path: "/workspace/empty.txt".into(),
+                    contents: b"nonempty-before-truncate".to_vec(),
+                },
+            )
+            .await
+            .expect("write nonempty");
+        assert_eq!(
+            provider
+                .read_file(&id, "/workspace/empty.txt")
+                .await
+                .unwrap()
+                .data
+                .contents,
+            b"nonempty-before-truncate"
+        );
+
+        provider
+            .write_file(
+                &id,
+                &FileWriteRequest {
+                    path: "/workspace/empty.txt".into(),
+                    contents: Vec::new(),
+                },
+            )
+            .await
+            .expect("overwrite nonempty with empty");
+        let read_truncated = provider
+            .read_file(&id, "/workspace/empty.txt")
+            .await
+            .expect("read truncated empty file");
+        assert!(read_truncated.data.contents.is_empty());
+
+        let recorded = write_calls.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 3);
+        assert_eq!(
+            recorded[0],
+            (
+                r"C:\workspace\empty.txt".to_string(),
+                String::new(),
+                "truncate".to_string()
+            )
+        );
+        assert_eq!(
+            recorded[2],
+            (
+                r"C:\workspace\empty.txt".to_string(),
+                String::new(),
+                "truncate".to_string()
+            )
+        );
+    }
 }
