@@ -60,6 +60,23 @@ const MIN_WINDOWS_VCPU: u32 = 1;
 const MIN_WINDOWS_MEMORY_MB: u64 = 2_048;
 const MAX_WINDOWS_VCPU: u32 = 32;
 const MAX_WINDOWS_MEMORY_MB: u64 = 131_072;
+const MIN_WINDOWS_TTL_SECS: u64 = 60;
+/// Maximum ephemeral Namespace Cloud Windows instance TTL (`7` days = `604,800` seconds).
+pub const MAX_WINDOWS_TTL_SECS: u64 = 7 * 24 * 60 * 60;
+
+fn compute_namespace_windows_deadline(
+    now: chrono::DateTime<chrono::Utc>,
+    ttl_secs: u64,
+) -> Option<String> {
+    if ttl_secs > MAX_WINDOWS_TTL_SECS {
+        return None;
+    }
+    let clamped = ttl_secs.max(MIN_WINDOWS_TTL_SECS);
+    let secs_i64 = i64::try_from(clamped).ok()?;
+    let delta = chrono::TimeDelta::try_seconds(secs_i64)?;
+    let deadline = now.checked_add_signed(delta)?;
+    Some(deadline.to_rfc3339())
+}
 const DEFAULT_TEARDOWN_POLL_INTERVAL_MS: u64 = 200;
 const DEFAULT_TEARDOWN_MAX_POLLS: u32 = 100;
 const DEFAULT_CONTROL_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1738,6 +1755,9 @@ impl SandboxProvider for NamespaceWindowsProvider {
     }
 
     fn supports_request(&self, req: &CreateSandboxRequest) -> bool {
+        if req.ttl_secs > MAX_WINDOWS_TTL_SECS {
+            return false;
+        }
         if req.resources.disk_mb.is_some()
             || req
                 .capabilities
@@ -1841,14 +1861,27 @@ impl SandboxProvider for NamespaceWindowsProvider {
             ));
         }
 
+        let Some(deadline) = compute_namespace_windows_deadline(chrono::Utc::now(), req.ttl_secs)
+        else {
+            let err = HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::CapabilityUnsatisfied,
+                DiagnosticStep::CapabilityGate,
+            );
+            return Err(self.attach_failure_receipt(
+                err,
+                None,
+                req.mode,
+                operation,
+                &effective_resources,
+            ));
+        };
+
         let (token, base_url, windows_arch) =
             self.resolve_creds(None, req.mode, operation, &effective_resources)?;
 
         let vcpu = effective_resources.vcpu as u32;
         let memory_mb = effective_resources.memory_mb;
-        let deadline = (chrono::Utc::now()
-            + chrono::Duration::seconds(i64::try_from(req.ttl_secs.max(60)).unwrap_or(3600)))
-        .to_rfc3339();
 
         let sanitized_guest_env = sanitize_windows_guest_env(req.env.expose_for_guest_injection());
         let guest_env_ref = &sanitized_guest_env;
@@ -7851,5 +7884,72 @@ mod tests {
         );
 
         srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn namespace_windows_validates_ttl_boundaries_without_panicking() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(CREATE_INSTANCE_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "metadata": {
+                    "instanceId": "nsc_ttl_ok",
+                    "status": "READY",
+                    "shape": { "virtualCpu": 2, "memoryMegabytes": 4096 }
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = build_test_provider(server.uri());
+
+        // 1. Checked date addition returns `None` on DateTime::MAX_UTC overflow without panicking.
+        assert!(
+            compute_namespace_windows_deadline(chrono::DateTime::<chrono::Utc>::MAX_UTC, 60)
+                .is_none()
+        );
+
+        // 2. Valid boundary TTLs (`0`, `30`, `MAX_WINDOWS_TTL_SECS`) are supported and succeed.
+        for ok_ttl in [0, 30, MAX_WINDOWS_TTL_SECS] {
+            let mut req = CreateSandboxRequest::command("windows-base");
+            req.capabilities.os_environment = Some(OsEnvironment::Windows);
+            req.ttl_secs = ok_ttl;
+            assert!(provider.supports_request(&req));
+            let created = provider.create(&req).await.expect("valid boundary TTL");
+            assert_eq!(created.data.sandbox_id, "nsc_ttl_ok");
+        }
+
+        // 3. Out-of-range / overflow TTLs (`MAX + 1`, `i64::MAX as u64`, `u64::MAX`) never panic
+        //    and fail closed with `CapabilityUnsatisfied` + attached failure receipt.
+        let calls_before = server.received_requests().await.unwrap().len();
+        for bad_ttl in [MAX_WINDOWS_TTL_SECS + 1, i64::MAX as u64, u64::MAX] {
+            let mut req = CreateSandboxRequest::command("windows-base");
+            req.capabilities.os_environment = Some(OsEnvironment::Windows);
+            req.ttl_secs = bad_ttl;
+            assert!(
+                !provider.supports_request(&req),
+                "supports_request must reject ttl_secs={bad_ttl}"
+            );
+            let err = provider
+                .create(&req)
+                .await
+                .expect_err("out-of-range TTL must fail closed without panicking");
+            assert_eq!(err.failure_code(), FailureCode::CapabilityUnsatisfied);
+            let rcpt = err.receipt().expect("TTL failure receipt");
+            assert!(!rcpt.outcome.ok);
+            assert_eq!(
+                rcpt.outcome.failure_code,
+                Some(FailureCode::CapabilityUnsatisfied)
+            );
+            assert_eq!(
+                rcpt.outcome.diagnostic_step,
+                Some(DiagnosticStep::CapabilityGate)
+            );
+        }
+        let calls_after = server.received_requests().await.unwrap().len();
+        assert_eq!(
+            calls_before, calls_after,
+            "out-of-range TTL must fail locally before any upstream HTTP request"
+        );
     }
 }
