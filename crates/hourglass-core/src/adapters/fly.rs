@@ -336,7 +336,129 @@ struct FlySandboxSession {
     generation: u64,
     cleanup_only: bool,
     cleanup_nonce: Option<u128>,
-    cleanup_stopped_at: Option<Instant>,
+    runtime_stopped_at: Option<Instant>,
+    reaper_confirmed: bool,
+}
+
+impl FlySandboxSession {
+    fn settle_without_reopen(&mut self, now: Instant) -> u64 {
+        let carry = std::mem::take(&mut self.unbilled_carry_ms);
+        let since_last = match self.runtime_stopped_at {
+            Some(stopped_at) if stopped_at <= self.last_billed_at => 0,
+            Some(stopped_at) => {
+                let d = elapsed_ms_at_least_one(self.last_billed_at, stopped_at);
+                self.last_billed_at = stopped_at;
+                d
+            }
+            None => {
+                let d = elapsed_ms_at_least_one(self.last_billed_at, now);
+                self.last_billed_at = now;
+                d
+            }
+        };
+        let delta = carry.saturating_add(since_last);
+        self.settled_runtime_us = self
+            .settled_runtime_us
+            .saturating_add(delta.saturating_mul(1_000));
+        delta
+    }
+
+    fn settle_active_exec_success(
+        &mut self,
+        op_started_at: Instant,
+        op_generation: u64,
+        now: Instant,
+    ) -> u64 {
+        if op_generation != self.generation {
+            if self.runtime_stopped_at.is_some() {
+                return self.settle_without_reopen(now);
+            }
+            let carry = std::mem::take(&mut self.unbilled_carry_ms);
+            let since_last = if now <= self.last_billed_at {
+                0
+            } else {
+                let d = elapsed_ms_at_least_one(self.last_billed_at, now);
+                self.last_billed_at = now;
+                d
+            };
+            let delta = carry.saturating_add(since_last);
+            self.settled_runtime_us = self
+                .settled_runtime_us
+                .saturating_add(delta.saturating_mul(1_000));
+            return delta;
+        }
+        match self.runtime_stopped_at {
+            None => self.settle_without_reopen(now),
+            Some(stopped_at) => {
+                let carry = std::mem::take(&mut self.unbilled_carry_ms);
+                let pre_stop = if stopped_at > self.last_billed_at {
+                    elapsed_ms_at_least_one(self.last_billed_at, stopped_at)
+                } else {
+                    0
+                };
+                if !self.cleanup_only && !self.reaper_confirmed {
+                    let resume_at = op_started_at.max(stopped_at).min(now);
+                    let run_ms = elapsed_ms_at_least_one(resume_at, now);
+                    let delta = carry.saturating_add(pre_stop).saturating_add(run_ms);
+                    self.settled_runtime_us = self
+                        .settled_runtime_us
+                        .saturating_add(delta.saturating_mul(1_000));
+                    self.runtime_stopped_at = None;
+                    self.last_billed_at = now;
+                    self.generation = self.generation.saturating_add(1);
+                    delta
+                } else {
+                    let delta = carry.saturating_add(pre_stop);
+                    self.settled_runtime_us = self
+                        .settled_runtime_us
+                        .saturating_add(delta.saturating_mul(1_000));
+                    self.last_billed_at = self.last_billed_at.max(stopped_at);
+                    delta
+                }
+            }
+        }
+    }
+
+    fn settle_on_authoritative_status(
+        &mut self,
+        is_inactive: bool,
+        pre_get_generation: u64,
+        now: Instant,
+    ) -> u64 {
+        if pre_get_generation != self.generation {
+            return self.settle_without_reopen(now);
+        }
+        match (self.runtime_stopped_at, is_inactive) {
+            (None, false) => self.settle_without_reopen(now),
+            (None, true) => {
+                let delta = self.settle_without_reopen(now);
+                self.runtime_stopped_at = Some(now);
+                self.generation = self.generation.saturating_add(1);
+                delta
+            }
+            (Some(_), true) => self.settle_without_reopen(now),
+            (Some(stopped_at), false) => {
+                let carry = std::mem::take(&mut self.unbilled_carry_ms);
+                let pre_stop = if stopped_at > self.last_billed_at {
+                    let d = elapsed_ms_at_least_one(self.last_billed_at, stopped_at);
+                    self.last_billed_at = stopped_at;
+                    d
+                } else {
+                    0
+                };
+                let delta = carry.saturating_add(pre_stop);
+                self.settled_runtime_us = self
+                    .settled_runtime_us
+                    .saturating_add(delta.saturating_mul(1_000));
+                if !self.cleanup_only && !self.reaper_confirmed {
+                    self.runtime_stopped_at = None;
+                    self.last_billed_at = now;
+                    self.generation = self.generation.saturating_add(1);
+                }
+                delta
+            }
+        }
+    }
 }
 
 struct DrainInFlightGuard<'a> {
@@ -941,25 +1063,39 @@ impl FlyProvider {
                 return 0;
             }
             if let Some(session) = guard.get_mut(sandbox_id) {
-                let carry = std::mem::take(&mut session.unbilled_carry_ms);
-                let since_last = match session.cleanup_stopped_at {
-                    Some(stopped_at) if stopped_at <= session.last_billed_at => 0,
-                    Some(stopped_at) => {
-                        let d = elapsed_ms_at_least_one(session.last_billed_at, stopped_at);
-                        session.last_billed_at = stopped_at;
-                        d
-                    }
-                    None => {
-                        let d = elapsed_ms_at_least_one(session.last_billed_at, now);
-                        session.last_billed_at = now;
-                        d
-                    }
-                };
-                let delta = carry.saturating_add(since_last);
-                session.settled_runtime_us = session
-                    .settled_runtime_us
-                    .saturating_add(delta.saturating_mul(1_000));
-                return delta;
+                return session.settle_without_reopen(now);
+            }
+        }
+        fallback_ms.max(1)
+    }
+
+    fn settle_active_op_uptime_ms(
+        &self,
+        sandbox_id: &str,
+        op_started_at: Instant,
+        op_generation: u64,
+        fallback_ms: u64,
+    ) -> u64 {
+        let now = Instant::now();
+        if self
+            .destroyed_sessions
+            .read()
+            .ok()
+            .is_some_and(|d| d.contains_key(sandbox_id))
+        {
+            return 0;
+        }
+        if let Ok(mut guard) = self.sessions.write() {
+            if self
+                .destroyed_sessions
+                .read()
+                .ok()
+                .is_some_and(|d| d.contains_key(sandbox_id))
+            {
+                return 0;
+            }
+            if let Some(session) = guard.get_mut(sandbox_id) {
+                return session.settle_active_exec_success(op_started_at, op_generation, now);
             }
         }
         fallback_ms.max(1)
@@ -1165,6 +1301,17 @@ impl FlyProvider {
     ) -> (bool, bool, Option<String>) {
         let auth_header = Self::format_auth_header_value(&target.api_token);
         let mut discovered_mid: Option<String> = None;
+
+        // If `machine_id` is unknown on an ephemeral app, attempt `DELETE /apps/{app}` first:
+        // when app deletion succeeds, the app and any machine inside it are both gone without
+        // requiring an extra machine-list round-trip.
+        if ephemeral_app && machine_id.is_none() && is_safe_url_segment(app_name) {
+            let delete_app_url = format!("{}/apps/{}", target.api_base_url, app_name);
+            if confirm_fly_delete_with_retries(&self.client, &delete_app_url, &auth_header).await {
+                return (true, true, None);
+            }
+        }
+
         let machine_ok = match machine_id {
             Some(mid) if is_safe_url_segment(app_name) && is_safe_url_segment(mid) => {
                 discovered_mid = Some(mid.to_string());
@@ -1177,7 +1324,7 @@ impl FlyProvider {
             }
             Some(_) => false,
             None => match discover_machine_name {
-                Some(mname) if !ephemeral_app && is_safe_url_segment(app_name) => {
+                Some(mname) if is_safe_url_segment(app_name) => {
                     match discover_fly_machine_id_with_retries(
                         &self.client,
                         &target.api_base_url,
@@ -1211,8 +1358,12 @@ impl FlyProvider {
         };
 
         let app_ok = if ephemeral_app && is_safe_url_segment(app_name) {
-            let delete_app_url = format!("{}/apps/{}", target.api_base_url, app_name);
-            confirm_fly_delete_with_retries(&self.client, &delete_app_url, &auth_header).await
+            if machine_id.is_some() || (discover_machine_name.is_some() && machine_ok) {
+                let delete_app_url = format!("{}/apps/{}", target.api_base_url, app_name);
+                confirm_fly_delete_with_retries(&self.client, &delete_app_url, &auth_header).await
+            } else {
+                false
+            }
         } else {
             !ephemeral_app
         };
@@ -1256,7 +1407,7 @@ impl FlyProvider {
             {
                 let evict_key = guard
                     .iter()
-                    .find(|(_, s)| s.cleanup_only && s.cleanup_stopped_at.is_some())
+                    .find(|(_, s)| s.cleanup_only && s.runtime_stopped_at.is_some())
                     .or_else(|| guard.iter().find(|(_, s)| s.cleanup_only))
                     .map(|(k, _)| k.clone());
                 if let Some(evict) = evict_key {
@@ -1291,7 +1442,8 @@ impl FlyProvider {
                     generation: u64::from(machine_already_deleted),
                     cleanup_only: true,
                     cleanup_nonce: Some(nonce),
-                    cleanup_stopped_at: machine_already_deleted.then_some(failed_at),
+                    runtime_stopped_at: machine_already_deleted.then_some(failed_at),
+                    reaper_confirmed: machine_already_deleted,
                 },
             );
         }
@@ -1315,7 +1467,7 @@ impl FlyProvider {
                 let state = sessions.read().ok().and_then(|g| {
                     g.get(&sid)
                         .filter(|s| s.cleanup_only && s.cleanup_nonce == Some(nonce))
-                        .map(|s| (s.cleanup_stopped_at.is_some(), s.machine_id.clone()))
+                        .map(|s| (s.runtime_stopped_at.is_some(), s.machine_id.clone()))
                 });
                 let Some((mut machine_done, cached_mid)) = state else {
                     return;
@@ -1326,7 +1478,23 @@ impl FlyProvider {
                 if machine_done && app_done {
                     return;
                 }
-                if !machine_done && mid.is_empty() && !ephemeral_app && is_safe_url_segment(&app) {
+                if !app_done && mid.is_empty() && is_safe_url_segment(&app) {
+                    let del_app = format!("{base}/apps/{app}");
+                    if confirm_fly_delete_once(&client, &del_app, &auth_header).await {
+                        let stopped_now = Instant::now();
+                        if let Ok(mut g) = sessions.write() {
+                            if let Some(s) = g.get_mut(&sid) {
+                                if s.cleanup_only && s.cleanup_nonce == Some(nonce) {
+                                    s.runtime_stopped_at.get_or_insert(stopped_now);
+                                    s.reaper_confirmed = true;
+                                    s.generation = s.generation.saturating_add(1);
+                                }
+                            }
+                        }
+                        return;
+                    }
+                }
+                if !machine_done && mid.is_empty() && is_safe_url_segment(&app) {
                     match discover_fly_machine_id_once(
                         &client,
                         &base,
@@ -1355,7 +1523,8 @@ impl FlyProvider {
                             if let Ok(mut g) = sessions.write() {
                                 if let Some(s) = g.get_mut(&sid) {
                                     if s.cleanup_only && s.cleanup_nonce == Some(nonce) {
-                                        s.cleanup_stopped_at.get_or_insert(stopped_now);
+                                        s.runtime_stopped_at.get_or_insert(stopped_now);
+                                        s.reaper_confirmed = true;
                                         s.generation = s.generation.saturating_add(1);
                                     }
                                 }
@@ -1376,7 +1545,8 @@ impl FlyProvider {
                         if let Ok(mut g) = sessions.write() {
                             if let Some(s) = g.get_mut(&sid) {
                                 if s.cleanup_only && s.cleanup_nonce == Some(nonce) {
-                                    s.cleanup_stopped_at.get_or_insert(stopped_now);
+                                    s.runtime_stopped_at.get_or_insert(stopped_now);
+                                    s.reaper_confirmed = true;
                                     s.generation = s.generation.saturating_add(1);
                                 }
                             }
@@ -1392,7 +1562,8 @@ impl FlyProvider {
                         if let Ok(mut g) = sessions.write() {
                             if let Some(s) = g.get_mut(&sid) {
                                 if s.cleanup_only && s.cleanup_nonce == Some(nonce) {
-                                    s.cleanup_stopped_at.get_or_insert(stopped_now);
+                                    s.runtime_stopped_at.get_or_insert(stopped_now);
+                                    s.reaper_confirmed = true;
                                     s.generation = s.generation.saturating_add(1);
                                 }
                             }
@@ -1711,7 +1882,8 @@ impl SandboxProvider for FlyProvider {
                     generation: 0,
                     cleanup_only,
                     cleanup_nonce: None,
-                    cleanup_stopped_at: None,
+                    runtime_stopped_at: None,
+                    reaper_confirmed: false,
                 });
             true
         } else {
@@ -1751,11 +1923,11 @@ impl SandboxProvider for FlyProvider {
                     let unbilled_us = total_elapsed_us.saturating_sub(state.settled_runtime_us);
                     session.unbilled_carry_ms = unbilled_us / 1_000;
                     session.last_billed_at = now;
-                    session.cleanup_stopped_at = None;
+                    session.runtime_stopped_at = None;
                 } else {
                     session.unbilled_carry_ms = 0;
                     session.last_billed_at = now;
-                    session.cleanup_stopped_at = Some(now);
+                    session.runtime_stopped_at = Some(now);
                 }
             }
         }
@@ -1771,28 +1943,16 @@ impl SandboxProvider for FlyProvider {
         }
         let guard = self.sessions.read().ok()?;
         let session = guard.get(sandbox_id)?;
-        match session.cleanup_stopped_at {
-            Some(stopped_at) => {
-                let extra_ms = if stopped_at > session.last_billed_at {
-                    elapsed_ms_at_least_one(session.last_billed_at, stopped_at)
-                } else {
-                    0
-                };
-                let unbilled_us = session
-                    .unbilled_carry_ms
-                    .saturating_add(extra_ms)
-                    .saturating_mul(1_000);
-                let _ = unbilled_us;
-                Some(GpuRuntimeStateSnapshot {
-                    created_at_epoch_us: None,
-                    settled_runtime_us: session.settled_runtime_us,
-                    ttl_secs: None,
-                    active: false,
-                    destroyed: false,
-                    generation: session.generation,
-                    cpu_memory_confirmed: true,
-                })
-            }
+        match session.runtime_stopped_at {
+            Some(_) => Some(GpuRuntimeStateSnapshot {
+                created_at_epoch_us: None,
+                settled_runtime_us: session.settled_runtime_us,
+                ttl_secs: None,
+                active: false,
+                destroyed: false,
+                generation: session.generation,
+                cpu_memory_confirmed: true,
+            }),
             None => {
                 let delta_us = u64::try_from(
                     now.checked_duration_since(session.last_billed_at)
@@ -2033,25 +2193,39 @@ impl SandboxProvider for FlyProvider {
         {
             Ok(resp) => resp,
             Err(err) => {
-                let (_, app_deleted, _) = self
-                    .best_effort_cleanup(&target, &app_name, ephemeral_app, None, None)
+                let machine_creation_ambiguous = match err.upstream_status {
+                    Some(status) => matches!(status, 408 | 500..=599),
+                    None => err.code != FailureCode::NetworkBlocked,
+                };
+                let (machine_deleted, app_deleted, discovered_mid) = self
+                    .best_effort_cleanup(
+                        &target,
+                        &app_name,
+                        ephemeral_app,
+                        None,
+                        machine_creation_ambiguous.then_some(machine_name.as_str()),
+                    )
                     .await;
                 let failed_at = Instant::now();
                 let elapsed_ms = elapsed_ms_at_least_one(started_at, failed_at);
-                if ephemeral_app && !app_deleted {
+                if !(machine_deleted && app_deleted) {
                     self.retain_unconfirmed_cleanup_session(
                         &sandbox_id,
                         &target,
                         &app_name,
                         ephemeral_app,
-                        "",
+                        discovered_mid.as_deref().unwrap_or(""),
                         req.mode,
                         &provisioned_resources,
                         req.drain_grace_secs,
                         started_at,
                         failed_at,
-                        elapsed_ms,
-                        true,
+                        if machine_creation_ambiguous {
+                            elapsed_ms
+                        } else {
+                            0
+                        },
+                        machine_deleted,
                     );
                 }
                 return Err(self.attach_failure_receipt(
@@ -2319,7 +2493,8 @@ impl SandboxProvider for FlyProvider {
             generation: 0,
             cleanup_only: false,
             cleanup_nonce: None,
-            cleanup_stopped_at: None,
+            runtime_stopped_at: None,
+            reaper_confirmed: false,
         };
 
         {
@@ -2442,7 +2617,8 @@ impl SandboxProvider for FlyProvider {
         };
 
         let exec_ms = elapsed_ms_at_least_one(started_at, Instant::now());
-        let metered_ms = self.take_incremental_uptime_ms(sandbox_id, exec_ms);
+        let metered_ms =
+            self.settle_active_op_uptime_ms(sandbox_id, started_at, session.generation, exec_ms);
 
         let stdout = decode_exec_stream_field(wire.stdout_b64, wire.stdout);
         let stderr = decode_exec_stream_field(wire.stderr_b64, wire.stderr);
@@ -2572,7 +2748,8 @@ impl SandboxProvider for FlyProvider {
             ));
         }
 
-        let metered_ms = self.take_incremental_uptime_ms(sandbox_id, file_io_ms);
+        let metered_ms =
+            self.settle_active_op_uptime_ms(sandbox_id, started_at, session.generation, file_io_ms);
         let receipt = self.make_receipt(
             Some(sandbox_id.to_string()),
             WorkloadMode::Command,
@@ -2714,7 +2891,8 @@ impl SandboxProvider for FlyProvider {
             )
         })?;
 
-        let metered_ms = self.take_incremental_uptime_ms(sandbox_id, file_io_ms);
+        let metered_ms =
+            self.settle_active_op_uptime_ms(sandbox_id, started_at, session.generation, file_io_ms);
         let response = FileReadResponse {
             path: path.to_string(),
             contents,
@@ -2753,6 +2931,16 @@ impl SandboxProvider for FlyProvider {
             {
                 Ok(Some(mid)) => session.machine_id = mid,
                 Ok(None) => {
+                    let confirmed_absent_at = Instant::now();
+                    if let Ok(mut guard) = self.sessions.write() {
+                        if let Some(entry) = guard.get_mut(sandbox_id) {
+                            if entry.cleanup_only {
+                                entry.runtime_stopped_at.get_or_insert(confirmed_absent_at);
+                                entry.reaper_confirmed = true;
+                                entry.generation = entry.generation.saturating_add(1);
+                            }
+                        }
+                    }
                     let err = HourglassError::config(ConfigErrorKind::SandboxNotFound {
                         provider_id: PROVIDER_ID.to_string(),
                         sandbox_id: sandbox_id.to_string(),
@@ -2778,6 +2966,13 @@ impl SandboxProvider for FlyProvider {
                 }
             }
         }
+
+        let pre_get_generation = self
+            .sessions
+            .read()
+            .ok()
+            .and_then(|g| g.get(sandbox_id).map(|s| s.generation))
+            .unwrap_or(session.generation);
 
         let status_url = format!(
             "{}/apps/{}/machines/{}",
@@ -2964,8 +3159,8 @@ impl SandboxProvider for FlyProvider {
         };
 
         let now = Instant::now();
-        let active_duration_ms = elapsed_ms_at_least_one(session.created_at, now);
-        let (metered_ms, prior_resources, resolved_resources) = {
+        let is_inactive_state = matches!(state, SandboxState::Stopped | SandboxState::Failed);
+        let (metered_ms, active_duration_ms, prior_resources, resolved_resources) = {
             let mut guard = self.sessions.write().map_err(|_| {
                 let err = HourglassError::provider(
                     PROVIDER_ID,
@@ -2982,45 +3177,37 @@ impl SandboxProvider for FlyProvider {
                 )
             })?;
             if let Some(entry) = guard.get_mut(sandbox_id) {
-                let carry = std::mem::take(&mut entry.unbilled_carry_ms);
-                let delta_ms = match entry.cleanup_stopped_at {
-                    Some(stopped_at) if stopped_at <= entry.last_billed_at => carry,
-                    Some(stopped_at) => {
-                        let d = carry.saturating_add(elapsed_ms_at_least_one(
-                            entry.last_billed_at,
-                            stopped_at,
-                        ));
-                        entry.last_billed_at = stopped_at;
-                        d
-                    }
-                    None => {
-                        let d = carry
-                            .saturating_add(elapsed_ms_at_least_one(entry.last_billed_at, now));
-                        entry.last_billed_at = now;
-                        d
-                    }
-                };
-                entry.settled_runtime_us = entry
-                    .settled_runtime_us
-                    .saturating_add(delta_ms.saturating_mul(1_000));
+                let was_authoritative = pre_get_generation == entry.generation;
+                let delta_ms = entry.settle_on_authoritative_status(
+                    is_inactive_state,
+                    pre_get_generation,
+                    now,
+                );
+                let active_end = entry.runtime_stopped_at.unwrap_or(now);
+                let active_ms = elapsed_ms_at_least_one(entry.created_at, active_end);
                 let prior = entry.resources.clone();
-                let next = if let Some(obs) = merge_observed_fly_guest_resources(&machine, &prior) {
-                    entry.resources = obs.clone();
-                    obs
+                let next = if was_authoritative {
+                    if let Some(obs) = merge_observed_fly_guest_resources(&machine, &prior) {
+                        entry.resources = obs.clone();
+                        obs
+                    } else {
+                        prior.clone()
+                    }
                 } else {
                     prior.clone()
                 };
-                (delta_ms, prior, next)
+                (delta_ms, active_ms, prior, next)
             } else {
                 let is_destroyed = self
                     .destroyed_sessions
                     .read()
                     .ok()
                     .is_some_and(|d| d.contains_key(sandbox_id));
+                let active_ms = elapsed_ms_at_least_one(session.created_at, now);
                 let prior = session.resources.clone();
                 let next = merge_observed_fly_guest_resources(&machine, &prior)
                     .unwrap_or_else(|| prior.clone());
-                (if is_destroyed { 0 } else { 1 }, prior, next)
+                (if is_destroyed { 0 } else { 1 }, active_ms, prior, next)
             }
         };
 
@@ -3112,12 +3299,19 @@ impl SandboxProvider for FlyProvider {
             }
         }
 
+        let pre_drain_generation = self
+            .sessions
+            .read()
+            .ok()
+            .and_then(|g| g.get(sandbox_id).map(|s| s.generation))
+            .unwrap_or(session.generation);
         let inspect_url = format!(
             "{}/apps/{}/machines/{}",
             target.api_base_url, session.app_name, session.machine_id
         );
         let mut snap_state_and_post_restart: Option<(SandboxState, bool)> = None;
         let mut pre_drain_snap: Option<FlyMachineWireResponse> = None;
+        let mut pre_drain_at: Option<Instant> = None;
         if let Ok(resp) = self
             .send_fly_request::<()>(
                 &target,
@@ -3130,9 +3324,11 @@ impl SandboxProvider for FlyProvider {
             .await
         {
             if let Ok(snap) = resp.json::<FlyMachineWireResponse>().await {
+                let observed_at = Instant::now();
                 let s_state = map_fly_machine_state(&snap.state);
                 let s_post_restart = has_post_restart_exit_sequence(&snap.events);
                 snap_state_and_post_restart = Some((s_state, s_post_restart));
+                pre_drain_at = Some(observed_at);
                 if let Ok(mut guard) = self.sessions.write() {
                     if let Some(entry) = guard.get_mut(sandbox_id) {
                         entry.observed_exit_count = count_exit_events(&snap.events);
@@ -3317,31 +3513,26 @@ impl SandboxProvider for FlyProvider {
 
         let now = Instant::now();
         let drain_ms = elapsed_ms_at_least_one(started_at, now);
-        let active_duration_ms = elapsed_ms_at_least_one(session.created_at, now);
-        let (metered_ms, prior_drain_resources, drain_resources) = {
+        let (metered_ms, active_duration_ms, prior_drain_resources, drain_resources) = {
             if let Ok(mut guard) = self.sessions.write() {
                 if let Some(entry) = guard.get_mut(sandbox_id) {
-                    let carry = std::mem::take(&mut entry.unbilled_carry_ms);
-                    let delta_ms = match entry.cleanup_stopped_at {
-                        Some(stopped_at) if stopped_at <= entry.last_billed_at => carry,
-                        Some(stopped_at) => {
-                            let d = carry.saturating_add(elapsed_ms_at_least_one(
-                                entry.last_billed_at,
-                                stopped_at,
-                            ));
-                            entry.last_billed_at = stopped_at;
-                            d
-                        }
-                        None => {
-                            let d = carry
-                                .saturating_add(elapsed_ms_at_least_one(entry.last_billed_at, now));
-                            entry.last_billed_at = now;
-                            d
-                        }
+                    let delta_ms = match snap_state_and_post_restart {
+                        Some((SandboxState::Stopped | SandboxState::Failed, _)) => entry
+                            .settle_on_authoritative_status(
+                                true,
+                                pre_drain_generation,
+                                pre_drain_at.unwrap_or(now),
+                            ),
+                        Some(_) if entry.runtime_stopped_at.is_some() => entry
+                            .settle_active_exec_success(
+                                pre_drain_at.unwrap_or(started_at),
+                                pre_drain_generation,
+                                now,
+                            ),
+                        _ => entry.settle_without_reopen(now),
                     };
-                    entry.settled_runtime_us = entry
-                        .settled_runtime_us
-                        .saturating_add(delta_ms.saturating_mul(1_000));
+                    let active_end = entry.runtime_stopped_at.unwrap_or(now);
+                    let active_ms = elapsed_ms_at_least_one(entry.created_at, active_end);
                     let prior = entry.resources.clone();
                     let next = pre_drain_snap
                         .as_ref()
@@ -3350,15 +3541,17 @@ impl SandboxProvider for FlyProvider {
                             entry.resources = obs.clone();
                         })
                         .unwrap_or_else(|| prior.clone());
-                    (delta_ms, prior, next)
+                    (delta_ms, active_ms, prior, next)
                 } else {
                     let is_destroyed = self
                         .destroyed_sessions
                         .read()
                         .ok()
                         .is_some_and(|d| d.contains_key(sandbox_id));
+                    let active_ms = elapsed_ms_at_least_one(session.created_at, now);
                     (
                         if is_destroyed { 0 } else { drain_ms },
+                        active_ms,
                         session.resources.clone(),
                         session.resources.clone(),
                     )
@@ -3366,6 +3559,7 @@ impl SandboxProvider for FlyProvider {
             } else {
                 (
                     drain_ms,
+                    elapsed_ms_at_least_one(session.created_at, now),
                     session.resources.clone(),
                     session.resources.clone(),
                 )
@@ -3500,8 +3694,7 @@ impl SandboxProvider for FlyProvider {
 
         let now = Instant::now();
         let teardown_ms = elapsed_ms_at_least_one(started_at, now);
-        let active_duration_ms = elapsed_ms_at_least_one(session.created_at, now);
-        let (metered_ms, destroy_resources) = {
+        let (metered_ms, active_duration_ms, destroy_resources) = {
             let mut guard = self.sessions.write().map_err(|_| {
                 HourglassError::provider(
                     PROVIDER_ID,
@@ -3509,26 +3702,11 @@ impl SandboxProvider for FlyProvider {
                     DiagnosticStep::Teardown,
                 )
             })?;
-            if let Some(removed) = guard.remove(sandbox_id) {
-                let metered = match removed.cleanup_stopped_at {
-                    Some(stopped_at) if stopped_at <= removed.last_billed_at => {
-                        removed.unbilled_carry_ms
-                    }
-                    Some(stopped_at) => {
-                        removed
-                            .unbilled_carry_ms
-                            .saturating_add(elapsed_ms_at_least_one(
-                                removed.last_billed_at,
-                                stopped_at,
-                            ))
-                    }
-                    None => removed
-                        .unbilled_carry_ms
-                        .saturating_add(elapsed_ms_at_least_one(removed.last_billed_at, now)),
-                };
-                let final_settled_us = removed
-                    .settled_runtime_us
-                    .saturating_add(metered.saturating_mul(1_000));
+            if let Some(mut removed) = guard.remove(sandbox_id) {
+                let active_end = removed.runtime_stopped_at.unwrap_or(now);
+                let active_ms = elapsed_ms_at_least_one(removed.created_at, active_end);
+                let metered = removed.settle_without_reopen(now);
+                let final_settled_us = removed.settled_runtime_us;
                 if let Ok(mut d) = self.destroyed_sessions.write() {
                     if d.len() >= MAX_CLEANUP_ONLY_SESSIONS && !d.contains_key(sandbox_id) {
                         if let Some(evict) = d.keys().next().cloned() {
@@ -3548,7 +3726,7 @@ impl SandboxProvider for FlyProvider {
                         },
                     );
                 }
-                (metered, removed.resources)
+                (metered, active_ms, removed.resources)
             } else {
                 let is_destroyed = self
                     .destroyed_sessions
@@ -3557,6 +3735,7 @@ impl SandboxProvider for FlyProvider {
                     .is_some_and(|d| d.contains_key(sandbox_id));
                 (
                     if is_destroyed { 0 } else { teardown_ms },
+                    elapsed_ms_at_least_one(session.created_at, now),
                     session.resources.clone(),
                 )
             }
@@ -4002,6 +4181,7 @@ mod tests {
     #[derive(Debug, Clone)]
     struct MockFlyMachineRecord {
         id: String,
+        name: Option<String>,
         state: String,
         image: String,
         env: BTreeMap<String, String>,
@@ -4212,6 +4392,26 @@ mod tests {
                         ResponseTemplate::new(404)
                     }
                 }
+                // GET /v1/apps/{app}/machines
+                ("GET", ["v1", "apps", app, "machines"]) => {
+                    if !state.apps.contains_key(*app) {
+                        return ResponseTemplate::new(404);
+                    }
+                    let list: Vec<Value> = state
+                        .machines
+                        .iter()
+                        .filter(|((a, _), _)| a == app)
+                        .map(|(_, m)| {
+                            json!({
+                                "id": m.id,
+                                "name": m.name,
+                                "state": m.state,
+                                "events": m.events
+                            })
+                        })
+                        .collect();
+                    ResponseTemplate::new(200).set_body_json(list)
+                }
                 // POST /v1/apps/{app}/machines
                 ("POST", ["v1", "apps", app, "machines"]) => {
                     let Some(payload) = &body_json else {
@@ -4219,6 +4419,7 @@ mod tests {
                     };
                     state.next_id += 1;
                     let machine_id = format!("148ed72a9c{:04x}", state.next_id);
+                    let machine_name = payload["name"].as_str().map(str::to_string);
                     let image = payload["config"]["image"]
                         .as_str()
                         .unwrap_or_default()
@@ -4231,6 +4432,7 @@ mod tests {
                     let start_ts = state.alloc_event_ts_ms();
                     let record = MockFlyMachineRecord {
                         id: machine_id.clone(),
+                        name: machine_name.clone(),
                         state: "created".to_string(),
                         image: image.clone(),
                         env: env.clone(),
@@ -6728,5 +6930,145 @@ mod tests {
         let exec2_env = exec2_fut.await.unwrap().expect("in-flight exec finishes");
         assert_eq!(exec2_env.receipt.resources.gpu_seconds, Some(0.0));
         assert_eq!(exec2_env.receipt.resources.vcpu_seconds, 0.0);
+    }
+
+    #[tokio::test]
+    async fn ambiguous_fly_machine_post_keeps_cursor_active_and_terminal_status_stops_and_reopens_cleanly(
+    ) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use wiremock::matchers::{method, path_regex};
+
+        // Part 1: Ambiguous `POST /machines` failure (`504`) when `DELETE /apps/{app}` AND
+        // machine-list discovery also fail (`503`) MUST retain an active billing cursor (`active == true`)
+        // until deletion is confirmed, rather than freezing `runtime_stopped_at` prematurely.
+        let ambig_srv = MockServer::start().await;
+        let allow_app_delete = Arc::new(AtomicBool::new(false));
+        let allow_app_del_hook = Arc::clone(&allow_app_delete);
+
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/v1/apps$"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "id": "ok" })))
+            .mount(&ambig_srv)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/v1/apps/[^/]+/machines$"))
+            .respond_with(ResponseTemplate::new(504).set_body_string("upstream gateway timeout"))
+            .mount(&ambig_srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/v1/apps/[^/]+/machines$"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("discovery unavailable"))
+            .mount(&ambig_srv)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path_regex(r"^/v1/apps/[^/]+$"))
+            .respond_with(move |_req: &Request| {
+                if allow_app_del_hook.load(Ordering::SeqCst) {
+                    ResponseTemplate::new(202)
+                } else {
+                    ResponseTemplate::new(503).set_body_string("app delete unavailable")
+                }
+            })
+            .mount(&ambig_srv)
+            .await;
+
+        let ambig_fly =
+            make_fly_provider(&ambig_srv.uri(), TEST_FLY_CTRL_TOKEN, None).with_gpu_enabled(true);
+        let mut gpu_req = CreateSandboxRequest::command("nvidia/cuda:12.6.0-base-ubuntu24.04");
+        gpu_req.egress = crate::types::EgressPolicy::Full;
+        gpu_req.resources = ResourceSpec::new(4.0, 16_384).with_gpu(GpuSpec::new("A10G", 2));
+
+        let create_err = ambig_fly.create(&gpu_req).await.unwrap_err();
+        let orphan_sid = create_err
+            .receipt()
+            .and_then(|r| r.sandbox_id.clone())
+            .expect("ambiguous create failure carries sandbox_id");
+        let snap_after_ambig = ambig_fly
+            .current_gpu_runtime_state(&orphan_sid)
+            .expect("retained cleanup_only snapshot");
+        assert!(
+            snap_after_ambig.active,
+            "ambiguous POST /machines failure with unconfirmed cleanup must keep cursor active"
+        );
+
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        allow_app_delete.store(true, Ordering::SeqCst);
+        let orphan_del = ambig_fly
+            .destroy(&orphan_sid)
+            .await
+            .expect("destroy tears down ambiguous ephemeral app");
+        assert!(
+            orphan_del.receipt.resources.gpu_seconds.unwrap_or(0.0) >= 0.05,
+            "destroy after 35ms on 2x A10G ambiguous allocation must meter elapsed GPU-seconds, got {:?}",
+            orphan_del.receipt.resources.gpu_seconds
+        );
+
+        // Part 2: Ordinary GPU session stops metering on `Stopped`/`Suspended`/`Failed` observation,
+        // exports `active == false`, charges 0 across repeated stopped polls, and reopens on a fresh
+        // `Running` observation excluding the stopped gap!
+        let mock = StatefulMockFlyServer::new_with_preexisting_app("hg-gpu-lifecycle");
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(mock.clone())
+            .mount(&server)
+            .await;
+
+        let fly = make_fly_provider(&server.uri(), TEST_FLY_CTRL_TOKEN, Some("hg-gpu-lifecycle"))
+            .with_gpu_enabled(true);
+        let created = fly.create(&gpu_req).await.expect("create 2x A10G");
+        let sbx_id = created.data.sandbox_id;
+        let vm_id = created.data.provider_instance_id.unwrap();
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        mock.set_machine_exit("hg-gpu-lifecycle", &vm_id, "stopped", Some(0), Some(false));
+
+        let st_stop_1 = fly.status(&sbx_id).await.expect("first stopped status");
+        assert_eq!(st_stop_1.data.state, SandboxState::Stopped);
+        assert!(
+            st_stop_1.receipt.resources.gpu_seconds.unwrap() >= 0.04,
+            "first Stopped observation settles final running interval once"
+        );
+        assert!(
+            !fly.current_gpu_runtime_state(&sbx_id).unwrap().active,
+            "Stopped Fly GPU session must export active=false"
+        );
+
+        // Sleep 80ms while stopped: subsequent `status` poll MUST emit 0.0 GPU-s and 0.0 vCPU-s!
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let st_stop_2 = fly.status(&sbx_id).await.expect("second stopped status");
+        assert_eq!(st_stop_2.data.state, SandboxState::Stopped);
+        assert_eq!(st_stop_2.receipt.resources.gpu_seconds, Some(0.0));
+        assert_eq!(st_stop_2.receipt.resources.vcpu_seconds, 0.0);
+        assert_eq!(st_stop_2.receipt.cost.catalog_estimated_cost_usd, 0.0);
+
+        // Sleep another 70ms in the stopped gap, then restart machine: `status` observing `Running`
+        // reopens the cursor (`active=true`) while excluding the stopped gap (`0.0` on resume poll)!
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        mock.set_machine_restarted("hg-gpu-lifecycle", &vm_id);
+        let st_resume = fly.status(&sbx_id).await.expect("resumed status");
+        assert_eq!(st_resume.data.state, SandboxState::Running);
+        assert_eq!(
+            st_resume.receipt.resources.gpu_seconds,
+            Some(0.0),
+            "reopening status poll must exclude the preceding stopped gap"
+        );
+        assert!(fly.current_gpu_runtime_state(&sbx_id).unwrap().active);
+
+        // Run for ~35ms after reopen, then stop again and `destroy`: `destroy` after terminal poll
+        // must also emit 0.0!
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        mock.set_machine_state_and_raw_events("hg-gpu-lifecycle", &vm_id, "suspended", vec![]);
+        let st_susp = fly.status(&sbx_id).await.expect("suspended status");
+        let susp_gpu = st_susp.receipt.resources.gpu_seconds.unwrap();
+        assert!(
+            (0.05..0.22).contains(&susp_gpu),
+            "post-resume ~35ms 2x A10G window should bill ~0.07 GPU-s (excluding 150ms stopped gap), got {susp_gpu}"
+        );
+        assert!(!fly.current_gpu_runtime_state(&sbx_id).unwrap().active);
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let del_after_stop = fly.destroy(&sbx_id).await.expect("destroy stopped VM");
+        assert_eq!(del_after_stop.receipt.resources.gpu_seconds, Some(0.0));
+        assert_eq!(del_after_stop.receipt.resources.vcpu_seconds, 0.0);
     }
 }

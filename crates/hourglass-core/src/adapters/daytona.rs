@@ -1290,8 +1290,9 @@ impl DaytonaProvider {
         api_base: &str,
         api_key: &str,
         sandbox_id: &str,
-    ) -> bool {
+    ) -> (bool, Option<Instant>) {
         let poll_attempts = self.teardown_poll_attempts.clamp(1, 10);
+        let mut first_inactive_at: Option<Instant> = None;
         for attempt in 0..CREATE_CLEANUP_INLINE_ATTEMPTS {
             match confirm_daytona_cleanup_once(
                 &self.http,
@@ -1303,16 +1304,24 @@ impl DaytonaProvider {
             )
             .await
             {
-                CleanupAttemptOutcome::Confirmed => return true,
-                CleanupAttemptOutcome::PermanentFailure => return false,
-                CleanupAttemptOutcome::Retryable => {
+                CleanupAttemptOutcome::Confirmed => return (true, first_inactive_at),
+                CleanupAttemptOutcome::PermanentFailure { observed_inactive } => {
+                    if observed_inactive {
+                        first_inactive_at.get_or_insert_with(Instant::now);
+                    }
+                    return (false, first_inactive_at);
+                }
+                CleanupAttemptOutcome::Retryable { observed_inactive } => {
+                    if observed_inactive {
+                        first_inactive_at.get_or_insert_with(Instant::now);
+                    }
                     if attempt + 1 < CREATE_CLEANUP_INLINE_ATTEMPTS {
                         tokio::time::sleep(Duration::from_millis(50u64 << attempt)).await;
                     }
                 }
             }
         }
-        false
+        (false, first_inactive_at)
     }
 
     fn spawn_cleanup_reaper(
@@ -1355,6 +1364,10 @@ impl DaytonaProvider {
                 {
                     CleanupAttemptOutcome::Confirmed => {
                         let reaper_now = Instant::now();
+                        daytona_cleanup_ids()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&sandbox_id);
                         let mut guard = sessions.write().unwrap_or_else(|e| e.into_inner());
                         if let Some(s) = guard.get_mut(&sandbox_id) {
                             if s.cleanup_only && s.cleanup_nonce == Some(nonce) {
@@ -1376,8 +1389,55 @@ impl DaytonaProvider {
                         }
                         return;
                     }
-                    CleanupAttemptOutcome::PermanentFailure => return,
-                    CleanupAttemptOutcome::Retryable => {}
+                    CleanupAttemptOutcome::PermanentFailure { observed_inactive } => {
+                        if observed_inactive {
+                            let reaper_now = Instant::now();
+                            let mut guard = sessions.write().unwrap_or_else(|e| e.into_inner());
+                            if let Some(s) = guard.get_mut(&sandbox_id) {
+                                if s.cleanup_only && s.cleanup_nonce == Some(nonce) {
+                                    if let Some(since) = s.active_since.take() {
+                                        let elapsed = duration_us_between(since, reaper_now);
+                                        s.accumulated_active_us =
+                                            s.accumulated_active_us.saturating_add(elapsed);
+                                        let delta = s
+                                            .last_billed_at
+                                            .take()
+                                            .map(|t| duration_us_between(t, reaper_now))
+                                            .unwrap_or(0);
+                                        s.unbilled_carry_us =
+                                            s.unbilled_carry_us.saturating_add(delta);
+                                        s.paused_at = Some(reaper_now);
+                                        s.generation = s.generation.saturating_add(1);
+                                    }
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    CleanupAttemptOutcome::Retryable { observed_inactive } => {
+                        if observed_inactive {
+                            let reaper_now = Instant::now();
+                            let mut guard = sessions.write().unwrap_or_else(|e| e.into_inner());
+                            if let Some(s) = guard.get_mut(&sandbox_id) {
+                                if s.cleanup_only && s.cleanup_nonce == Some(nonce) {
+                                    if let Some(since) = s.active_since.take() {
+                                        let elapsed = duration_us_between(since, reaper_now);
+                                        s.accumulated_active_us =
+                                            s.accumulated_active_us.saturating_add(elapsed);
+                                        let delta = s
+                                            .last_billed_at
+                                            .take()
+                                            .map(|t| duration_us_between(t, reaper_now))
+                                            .unwrap_or(0);
+                                        s.unbilled_carry_us =
+                                            s.unbilled_carry_us.saturating_add(delta);
+                                        s.paused_at = Some(reaper_now);
+                                        s.generation = s.generation.saturating_add(1);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         });
@@ -1390,8 +1450,8 @@ impl DaytonaProvider {
 
 enum CleanupAttemptOutcome {
     Confirmed,
-    Retryable,
-    PermanentFailure,
+    Retryable { observed_inactive: bool },
+    PermanentFailure { observed_inactive: bool },
 }
 
 async fn confirm_daytona_cleanup_once(
@@ -1405,7 +1465,11 @@ async fn confirm_daytona_cleanup_once(
     let url = format!("{api_base}/sandbox/{sandbox_id}");
     let resp = match http.delete(&url).bearer_auth(api_key).send().await {
         Ok(r) => r,
-        Err(_) => return CleanupAttemptOutcome::Retryable,
+        Err(_) => {
+            return CleanupAttemptOutcome::Retryable {
+                observed_inactive: false,
+            }
+        }
     };
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
         let _ = resp.bytes().await;
@@ -1415,17 +1479,22 @@ async fn confirm_daytona_cleanup_once(
         let code = resp.status().as_u16();
         let _ = resp.bytes().await;
         return if matches!(code, 408 | 429 | 500..=599) {
-            CleanupAttemptOutcome::Retryable
+            CleanupAttemptOutcome::Retryable {
+                observed_inactive: false,
+            }
         } else {
-            CleanupAttemptOutcome::PermanentFailure
+            CleanupAttemptOutcome::PermanentFailure {
+                observed_inactive: false,
+            }
         };
     }
     let _ = resp.bytes().await;
 
+    let mut observed_inactive = false;
     for attempt in 0..poll_attempts {
         let check = match http.get(&url).bearer_auth(api_key).send().await {
             Ok(r) => r,
-            Err(_) => return CleanupAttemptOutcome::Retryable,
+            Err(_) => return CleanupAttemptOutcome::Retryable { observed_inactive },
         };
         if check.status() == reqwest::StatusCode::NOT_FOUND {
             let _ = check.bytes().await;
@@ -1435,28 +1504,34 @@ async fn confirm_daytona_cleanup_once(
             let code = check.status().as_u16();
             let _ = check.bytes().await;
             return if matches!(code, 408 | 429 | 500..=599) {
-                CleanupAttemptOutcome::Retryable
+                CleanupAttemptOutcome::Retryable { observed_inactive }
             } else {
-                CleanupAttemptOutcome::PermanentFailure
+                CleanupAttemptOutcome::PermanentFailure { observed_inactive }
             };
         }
         let Ok(info) = check.json::<DaytonaGetResponse>().await else {
-            return CleanupAttemptOutcome::Retryable;
+            return CleanupAttemptOutcome::Retryable { observed_inactive };
         };
         if matches!(
             info.state
                 .as_deref()
                 .map(|s| s.trim().to_ascii_lowercase())
                 .as_deref(),
-            Some("destroyed" | "deleted" | "stopped")
+            Some("destroyed" | "deleted")
         ) {
             return CleanupAttemptOutcome::Confirmed;
+        }
+        if matches!(
+            map_daytona_state(info.state.as_deref()),
+            SandboxState::Stopped | SandboxState::Failed
+        ) {
+            observed_inactive = true;
         }
         if attempt + 1 < poll_attempts {
             tokio::time::sleep(poll_interval).await;
         }
     }
-    CleanupAttemptOutcome::Retryable
+    CleanupAttemptOutcome::Retryable { observed_inactive }
 }
 
 #[derive(Serialize)]
@@ -1928,13 +2003,23 @@ impl SandboxProvider for DaytonaProvider {
                 let created_state = map_daytona_state(created.state.as_deref());
                 let created_inactive =
                     matches!(created_state, SandboxState::Stopped | SandboxState::Failed);
-                let confirmed = self
+                let (confirmed, observed_inactive_at) = self
                     .confirm_create_cleanup(&api_base, &api_key, &created.id)
                     .await;
                 let cleanup_done_at = Instant::now();
                 let elapsed_us = duration_us_between(started, cleanup_done_at).max(1_000);
                 let provision_ms = (elapsed_us / 1_000).max(1);
-                let metered_us = if created_inactive { 0 } else { elapsed_us };
+                let (metered_us, cursor_inactive, paused_ts) = if created_inactive {
+                    (0, true, cleanup_done_at)
+                } else if let Some(stopped_at) = observed_inactive_at {
+                    (
+                        duration_us_between(started, stopped_at).max(1_000),
+                        true,
+                        stopped_at,
+                    )
+                } else {
+                    (elapsed_us, false, cleanup_done_at)
+                };
                 if !confirmed {
                     let nonce = Uuid::new_v4().as_u128();
                     {
@@ -1987,10 +2072,10 @@ impl SandboxProvider for DaytonaProvider {
                                 accumulated_active_us: metered_us,
                                 unbilled_carry_us: 0,
                                 pending_prior_settlements: Vec::new(),
-                                active_since: (!created_inactive).then_some(cleanup_done_at),
-                                last_billed_at: (!created_inactive).then_some(cleanup_done_at),
-                                paused_at: created_inactive.then_some(cleanup_done_at),
-                                generation: 0,
+                                active_since: (!cursor_inactive).then_some(cleanup_done_at),
+                                last_billed_at: (!cursor_inactive).then_some(cleanup_done_at),
+                                paused_at: cursor_inactive.then_some(paused_ts),
+                                generation: u64::from(cursor_inactive),
                                 cleanup_only: true,
                                 reaper_confirmed: false,
                                 cleanup_nonce: Some(nonce),
@@ -3350,9 +3435,11 @@ impl SandboxProvider for DaytonaProvider {
         }
         let _ = response.bytes().await;
 
-        // Poll until Daytona positively confirms HTTP 404 or an explicit terminal state
-        // (`destroyed` / `deleted` / `stopped`) before removing the handle or sealing the receipt.
+        // Poll until Daytona positively confirms HTTP 404 or an explicit deleted state
+        // (`destroyed` / `deleted`) before removing the handle or sealing the receipt.
+        // A `stopped` sandbox still retains persistent disk and is not yet deleted.
         let mut confirmed = false;
+        let mut observed_inactive_at: Option<Instant> = None;
         for attempt in 0..self.teardown_poll_attempts {
             let check = self
                 .http
@@ -3415,10 +3502,16 @@ impl SandboxProvider for DaytonaProvider {
                     .as_deref()
                     .map(|s| s.trim().to_ascii_lowercase())
                     .as_deref(),
-                Some("destroyed" | "deleted" | "stopped")
+                Some("destroyed" | "deleted")
             ) {
                 confirmed = true;
                 break;
+            }
+            if matches!(
+                map_daytona_state(info.state.as_deref()),
+                SandboxState::Stopped | SandboxState::Failed
+            ) {
+                observed_inactive_at.get_or_insert_with(Instant::now);
             }
 
             if attempt + 1 < self.teardown_poll_attempts {
@@ -3427,6 +3520,25 @@ impl SandboxProvider for DaytonaProvider {
         }
 
         if !confirmed {
+            if let Some(stopped_at) = observed_inactive_at {
+                let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+                if let Some(existing) = guard.get_mut(sandbox_id) {
+                    if let Some(since) = existing.active_since.take() {
+                        let elapsed = duration_us_between(since, stopped_at);
+                        existing.accumulated_active_us =
+                            existing.accumulated_active_us.saturating_add(elapsed);
+                        let delta = existing
+                            .last_billed_at
+                            .take()
+                            .map(|t| duration_us_between(t, stopped_at))
+                            .unwrap_or(0);
+                        existing.unbilled_carry_us =
+                            existing.unbilled_carry_us.saturating_add(delta);
+                        existing.paused_at = Some(stopped_at);
+                        existing.generation = existing.generation.saturating_add(1);
+                    }
+                }
+            }
             let err = HourglassError::provider(
                 PROVIDER_ID,
                 FailureCode::ProvisionTimeout,
@@ -5568,5 +5680,115 @@ mod tests {
                 .unwrap()
                 .destroyed
         );
+    }
+
+    #[tokio::test]
+    async fn daytona_stopped_state_never_confirms_cleanup_or_destroy_until_deleted_or_404() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let server = MockServer::start().await;
+        let delete_calls = Arc::new(AtomicUsize::new(0));
+        let get_state = Arc::new(Mutex::new("stopped"));
+
+        Mock::given(method("POST"))
+            .and(path("/api/sandbox"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "id": "dtn_stopped_not_deleted_01",
+                "state": "started",
+                "cpu": 8.0,
+                "memory": 32.0,
+                "gpu": 1,
+                "gpuType": ["H100"]
+            })))
+            .mount(&server)
+            .await;
+
+        let del_counter = Arc::clone(&delete_calls);
+        Mock::given(method("DELETE"))
+            .and(path("/api/sandbox/dtn_stopped_not_deleted_01"))
+            .respond_with(move |_req: &WireRequest| {
+                del_counter.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(json!({}))
+            })
+            .mount(&server)
+            .await;
+
+        let state_ref = Arc::clone(&get_state);
+        Mock::given(method("GET"))
+            .and(path("/api/sandbox/dtn_stopped_not_deleted_01"))
+            .respond_with(move |_req: &WireRequest| {
+                let st = *state_ref.lock().unwrap();
+                if st == "404" {
+                    ResponseTemplate::new(404)
+                } else {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "id": "dtn_stopped_not_deleted_01",
+                        "state": st
+                    }))
+                }
+            })
+            .mount(&server)
+            .await;
+
+        let provider = daytona_for(&server.uri());
+        let mut req = CreateSandboxRequest::command("nvidia/cuda:12.6.0-base-ubuntu24.04");
+        req.resources = ResourceSpec::new(8.0, 32_768).with_gpu(GpuSpec::new("H100", 2));
+
+        // 1. Create mismatch (`1x H100` vs `2x H100` requested) while `GET` reports `"stopped"`:
+        //    must NOT treat `"stopped"` as confirmed deletion! Must retain `cleanup_only` handle
+        //    and keep retrying deletion while pausing compute/GPU accrual (`active == false`).
+        let create_err = provider.create(&req).await.unwrap_err();
+        assert_eq!(
+            create_err.failure_code(),
+            FailureCode::CapabilityUnsatisfied
+        );
+        assert_eq!(
+            delete_calls.load(Ordering::SeqCst),
+            3,
+            "inline cleanup must retry all 3 attempts when GET remains stopped"
+        );
+        assert!(
+            snapshot_daytona_cleanup_ids()
+                .iter()
+                .any(|s| s == "dtn_stopped_not_deleted_01"),
+            "stopped Daytona sandbox still retains persistent disk and must stay tracked for cleanup"
+        );
+        let snap = provider
+            .current_gpu_runtime_state("dtn_stopped_not_deleted_01")
+            .expect("retained cleanup_only snapshot");
+        assert!(
+            !snap.active,
+            "compute/GPU accrual must pause once stopped is observed"
+        );
+
+        // 2. Explicit `destroy()` while still `"stopped"` must ALSO reject premature confirmation,
+        //    returning `ProvisionTimeout` and preserving the session handle!
+        let destroy_stopped_err = provider
+            .destroy("dtn_stopped_not_deleted_01")
+            .await
+            .expect_err("stopped state must not confirm destroy");
+        assert_eq!(
+            destroy_stopped_err.failure_code(),
+            FailureCode::ProvisionTimeout
+        );
+        assert!(provider.session("dtn_stopped_not_deleted_01").is_some());
+
+        // 3. Background reaper continues retrying while stopped and confirms once state becomes `"deleted"`.
+        *get_state.lock().unwrap() = "deleted";
+        tokio::time::sleep(Duration::from_millis(620)).await;
+        assert!(
+            !snapshot_daytona_cleanup_ids()
+                .iter()
+                .any(|s| s == "dtn_stopped_not_deleted_01"),
+            "reaper removes cleanup ID once explicit deleted state is confirmed"
+        );
+
+        // Explicit `destroy()` now succeeds and seals the destroyed tombstone with 0 extra GPU-seconds.
+        let final_del = provider
+            .destroy("dtn_stopped_not_deleted_01")
+            .await
+            .expect("destroy succeeds once deleted");
+        assert_eq!(final_del.receipt.resources.gpu_seconds, Some(0.0));
+        assert!(provider.session("dtn_stopped_not_deleted_01").is_none());
     }
 }
