@@ -2534,29 +2534,6 @@ async fn run_sandbox_with_router_inner(
                                 rec.drain_grace_secs,
                                 rec.cleanup_only,
                             );
-                        } else if let Some(ref mid) = rec.provider_instance_id {
-                            if let Some(p) = router.provider("fly") {
-                                let _ = p;
-                            }
-                            let short: String = rec
-                                .sandbox_id
-                                .strip_prefix("sbx_")
-                                .unwrap_or(&rec.sandbox_id)
-                                .chars()
-                                .filter(|c| c.is_ascii_alphanumeric())
-                                .take(16)
-                                .collect::<String>()
-                                .to_ascii_lowercase();
-                            hourglass_core::adapters::fly::stage_fly_hydration_target(
-                                &rec.sandbox_id,
-                                hourglass_core::adapters::fly::FlyPersistedTarget {
-                                    app_name: format!("hg-sbx-{short}"),
-                                    ephemeral_app: true,
-                                    machine_id: Some(mid.clone()),
-                                },
-                                rec.drain_grace_secs,
-                                rec.cleanup_only,
-                            );
                         }
                     }
                     let sid = rec.sandbox_id.clone();

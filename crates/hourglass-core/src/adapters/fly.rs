@@ -923,16 +923,27 @@ impl FlyProvider {
         target: &ResolvedFlyTarget,
         session: &FlySandboxSession,
         step: DiagnosticStep,
-    ) -> Option<String> {
-        if !session.machine_id.is_empty() && is_safe_url_segment(&session.machine_id) {
-            return Some(session.machine_id.clone());
+    ) -> Result<Option<String>, HourglassError> {
+        if !session.machine_id.is_empty() {
+            if is_safe_url_segment(&session.machine_id) {
+                return Ok(Some(session.machine_id.clone()));
+            }
+            return Err(HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::InternalError,
+                step,
+            ));
         }
         if !is_safe_url_segment(&session.app_name) {
-            return None;
+            return Err(HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::InternalError,
+                step,
+            ));
         }
         let expected_name = format!("hg-vm-{}", derive_fly_short_suffix(sandbox_id));
         let list_url = format!("{}/apps/{}/machines", target.api_base_url, session.app_name);
-        let resp = self
+        let resp = match self
             .send_fly_request::<()>(
                 target,
                 Method::GET,
@@ -942,13 +953,31 @@ impl FlyProvider {
                 step,
             )
             .await
-            .ok()?;
-        let machines: Vec<FlyMachineWireResponse> = resp.json().await.ok()?;
-        let found_id = machines
+        {
+            Ok(r) => r,
+            Err(err) if step == DiagnosticStep::Teardown && err.upstream_status == Some(404) => {
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
+        let machines: Vec<FlyMachineWireResponse> = resp
+            .json()
+            .await
+            .map_err(|_| HourglassError::provider(PROVIDER_ID, FailureCode::Provider5xx, step))?;
+        let Some(found) = machines
             .into_iter()
             .find(|m| m.name.as_deref() == Some(expected_name.as_str()))
-            .map(|m| m.id)
-            .filter(|id| is_safe_url_segment(id))?;
+        else {
+            return Ok(None);
+        };
+        if !is_safe_url_segment(&found.id) {
+            return Err(HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::Provider5xx,
+                step,
+            ));
+        }
+        let found_id = found.id;
         if let Ok(mut guard) = self.sessions.write() {
             if let Some(entry) = guard.get_mut(sandbox_id) {
                 if entry.machine_id.is_empty() {
@@ -956,7 +985,7 @@ impl FlyProvider {
                 }
             }
         }
-        Some(found_id)
+        Ok(Some(found_id))
     }
 
     fn lookup_session(&self, sandbox_id: &str) -> Result<FlySandboxSession, HourglassError> {
@@ -1084,10 +1113,13 @@ impl FlyProvider {
         app_name: &str,
         ephemeral_app: bool,
         machine_id: Option<&str>,
-    ) -> (bool, bool) {
+        discover_machine_name: Option<&str>,
+    ) -> (bool, bool, Option<String>) {
         let auth_header = Self::format_auth_header_value(&target.api_token);
+        let mut discovered_mid: Option<String> = None;
         let machine_ok = match machine_id {
             Some(mid) if is_safe_url_segment(app_name) && is_safe_url_segment(mid) => {
+                discovered_mid = Some(mid.to_string());
                 let delete_machine_url = format!(
                     "{}/apps/{}/machines/{}?force=true",
                     target.api_base_url, app_name, mid
@@ -1096,7 +1128,38 @@ impl FlyProvider {
                     .await
             }
             Some(_) => false,
-            None => true,
+            None => match discover_machine_name {
+                Some(mname) if !ephemeral_app && is_safe_url_segment(app_name) => {
+                    match discover_fly_machine_id_with_retries(
+                        &self.client,
+                        &target.api_base_url,
+                        app_name,
+                        mname,
+                        &auth_header,
+                    )
+                    .await
+                    {
+                        FlyDiscoveryOutcome::Found(mid) => {
+                            let delete_machine_url = format!(
+                                "{}/apps/{}/machines/{}?force=true",
+                                target.api_base_url, app_name, mid
+                            );
+                            let deleted = confirm_fly_delete_with_retries(
+                                &self.client,
+                                &delete_machine_url,
+                                &auth_header,
+                            )
+                            .await;
+                            discovered_mid = Some(mid);
+                            deleted
+                        }
+                        FlyDiscoveryOutcome::ConfirmedAbsent => true,
+                        FlyDiscoveryOutcome::Failed => false,
+                    }
+                }
+                Some(_) => false,
+                None => true,
+            },
         };
 
         let app_ok = if ephemeral_app && is_safe_url_segment(app_name) {
@@ -1106,7 +1169,11 @@ impl FlyProvider {
             !ephemeral_app
         };
 
-        (machine_ok || (ephemeral_app && app_ok), app_ok)
+        (
+            machine_ok || (ephemeral_app && app_ok),
+            app_ok,
+            discovered_mid,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1188,7 +1255,8 @@ impl FlyProvider {
         let sessions = Arc::clone(&self.sessions);
         let sid = sandbox_id.to_string();
         let app = app_name.to_string();
-        let mid = machine_id.to_string();
+        let mut mid = machine_id.to_string();
+        let expected_name = format!("hg-vm-{}", derive_fly_short_suffix(sandbox_id));
         let base = target.api_base_url.clone();
         let auth_header = Self::format_auth_header_value(&target.api_token);
         let handle = rt.spawn(async move {
@@ -1199,13 +1267,54 @@ impl FlyProvider {
                 let state = sessions.read().ok().and_then(|g| {
                     g.get(&sid)
                         .filter(|s| s.cleanup_only && s.cleanup_nonce == Some(nonce))
-                        .map(|s| s.cleanup_stopped_at.is_some())
+                        .map(|s| (s.cleanup_stopped_at.is_some(), s.machine_id.clone()))
                 });
-                let Some(mut machine_done) = state else {
+                let Some((mut machine_done, cached_mid)) = state else {
                     return;
                 };
+                if mid.is_empty() && !cached_mid.is_empty() {
+                    mid = cached_mid;
+                }
                 if machine_done && app_done {
                     return;
+                }
+                if !machine_done && mid.is_empty() && !ephemeral_app && is_safe_url_segment(&app) {
+                    match discover_fly_machine_id_once(
+                        &client,
+                        &base,
+                        &app,
+                        &expected_name,
+                        &auth_header,
+                    )
+                    .await
+                    {
+                        FlyDiscoveryOutcome::Found(found_mid) => {
+                            mid = found_mid.clone();
+                            if let Ok(mut g) = sessions.write() {
+                                if let Some(s) = g.get_mut(&sid) {
+                                    if s.cleanup_only
+                                        && s.cleanup_nonce == Some(nonce)
+                                        && s.machine_id.is_empty()
+                                    {
+                                        s.machine_id = found_mid;
+                                    }
+                                }
+                            }
+                        }
+                        FlyDiscoveryOutcome::ConfirmedAbsent => {
+                            machine_done = true;
+                            let stopped_now = Instant::now();
+                            if let Ok(mut g) = sessions.write() {
+                                if let Some(s) = g.get_mut(&sid) {
+                                    if s.cleanup_only && s.cleanup_nonce == Some(nonce) {
+                                        s.cleanup_stopped_at.get_or_insert(stopped_now);
+                                        s.generation = s.generation.saturating_add(1);
+                                    }
+                                }
+                            }
+                        }
+                        FlyDiscoveryOutcome::Failed => {}
+                    }
                 }
                 if !machine_done
                     && !mid.is_empty()
@@ -1263,16 +1372,26 @@ impl FlyProvider {
         step: DiagnosticStep,
     ) -> Result<FlyExecWireResponse, HourglassError> {
         let machine_id = if session.machine_id.is_empty() {
-            self.resolve_session_machine_id(sandbox_id, target, session, step)
-                .await
-                .ok_or_else(|| {
-                    HourglassError::config(ConfigErrorKind::SandboxNotFound {
+            match self
+                .resolve_session_machine_id(sandbox_id, target, session, step)
+                .await?
+            {
+                Some(mid) => mid,
+                None => {
+                    return Err(HourglassError::config(ConfigErrorKind::SandboxNotFound {
                         provider_id: PROVIDER_ID.to_string(),
                         sandbox_id: sandbox_id.to_string(),
-                    })
-                })?
-        } else {
+                    }));
+                }
+            }
+        } else if is_safe_url_segment(&session.machine_id) {
             session.machine_id.clone()
+        } else {
+            return Err(HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::InternalError,
+                step,
+            ));
         };
         let exec_url = format!(
             "{}/apps/{}/machines/{}/exec",
@@ -1295,6 +1414,81 @@ impl FlyProvider {
             .map_err(|_| HourglassError::provider(PROVIDER_ID, FailureCode::InternalError, step))?;
         Ok(parsed)
     }
+}
+
+enum FlyDiscoveryOutcome {
+    Found(String),
+    ConfirmedAbsent,
+    Failed,
+}
+
+async fn discover_fly_machine_id_once(
+    client: &Client,
+    api_base_url: &str,
+    app_name: &str,
+    expected_name: &str,
+    auth_header: &str,
+) -> FlyDiscoveryOutcome {
+    let list_url = format!("{api_base_url}/apps/{app_name}/machines");
+    let Ok(resp) = client
+        .get(&list_url)
+        .header(reqwest::header::AUTHORIZATION, auth_header)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+    else {
+        return FlyDiscoveryOutcome::Failed;
+    };
+    let status = resp.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        let _ = resp.bytes().await;
+        return FlyDiscoveryOutcome::ConfirmedAbsent;
+    }
+    if !status.is_success() {
+        let _ = resp.bytes().await;
+        return FlyDiscoveryOutcome::Failed;
+    }
+    let Ok(machines) = resp.json::<Vec<FlyMachineWireResponse>>().await else {
+        return FlyDiscoveryOutcome::Failed;
+    };
+    match machines
+        .into_iter()
+        .find(|m| m.name.as_deref() == Some(expected_name))
+    {
+        Some(found) if is_safe_url_segment(&found.id) => FlyDiscoveryOutcome::Found(found.id),
+        Some(_) => FlyDiscoveryOutcome::Failed,
+        None => FlyDiscoveryOutcome::ConfirmedAbsent,
+    }
+}
+
+async fn discover_fly_machine_id_with_retries(
+    client: &Client,
+    api_base_url: &str,
+    app_name: &str,
+    expected_name: &str,
+    auth_header: &str,
+) -> FlyDiscoveryOutcome {
+    for attempt in 0..CREATE_CLEANUP_INLINE_ATTEMPTS {
+        match discover_fly_machine_id_once(
+            client,
+            api_base_url,
+            app_name,
+            expected_name,
+            auth_header,
+        )
+        .await
+        {
+            FlyDiscoveryOutcome::Found(mid) => return FlyDiscoveryOutcome::Found(mid),
+            FlyDiscoveryOutcome::ConfirmedAbsent => return FlyDiscoveryOutcome::ConfirmedAbsent,
+            FlyDiscoveryOutcome::Failed => {
+                if attempt + 1 < CREATE_CLEANUP_INLINE_ATTEMPTS {
+                    tokio::time::sleep(Duration::from_millis(50u64 << attempt)).await;
+                }
+            }
+        }
+    }
+    FlyDiscoveryOutcome::Failed
 }
 
 async fn confirm_fly_delete_once(client: &Client, url: &str, auth_header: &str) -> bool {
@@ -1791,8 +1985,8 @@ impl SandboxProvider for FlyProvider {
         {
             Ok(resp) => resp,
             Err(err) => {
-                let (_, app_deleted) = self
-                    .best_effort_cleanup(&target, &app_name, ephemeral_app, None)
+                let (_, app_deleted, _) = self
+                    .best_effort_cleanup(&target, &app_name, ephemeral_app, None, None)
                     .await;
                 let failed_at = Instant::now();
                 let elapsed_ms = elapsed_ms_at_least_one(started_at, failed_at);
@@ -1829,25 +2023,31 @@ impl SandboxProvider for FlyProvider {
         let created_machine: FlyMachineWireResponse = match create_resp.json().await {
             Ok(parsed) => parsed,
             Err(_) => {
-                let (_, app_deleted) = self
-                    .best_effort_cleanup(&target, &app_name, ephemeral_app, None)
+                let (machine_deleted, app_deleted, discovered_mid) = self
+                    .best_effort_cleanup(
+                        &target,
+                        &app_name,
+                        ephemeral_app,
+                        None,
+                        Some(&machine_name),
+                    )
                     .await;
                 let failed_at = Instant::now();
                 let elapsed_ms = elapsed_ms_at_least_one(started_at, failed_at);
-                if !app_deleted || !ephemeral_app {
+                if !(machine_deleted && app_deleted) {
                     self.retain_unconfirmed_cleanup_session(
                         &sandbox_id,
                         &target,
                         &app_name,
                         ephemeral_app,
-                        "",
+                        discovered_mid.as_deref().unwrap_or(""),
                         req.mode,
                         &provisioned_resources,
                         req.drain_grace_secs,
                         started_at,
                         failed_at,
                         elapsed_ms,
-                        false,
+                        machine_deleted,
                     );
                 }
                 let err = HourglassError::provider(
@@ -1870,12 +2070,18 @@ impl SandboxProvider for FlyProvider {
         };
 
         if !is_safe_url_segment(&created_machine.id) {
-            let (_, app_deleted) = self
-                .best_effort_cleanup(&target, &app_name, ephemeral_app, None)
+            let (machine_deleted, app_deleted, _) = self
+                .best_effort_cleanup(
+                    &target,
+                    &app_name,
+                    ephemeral_app,
+                    Some(&created_machine.id),
+                    None,
+                )
                 .await;
             let failed_at = Instant::now();
             let elapsed_ms = elapsed_ms_at_least_one(started_at, failed_at);
-            if !app_deleted || !ephemeral_app {
+            if !(machine_deleted && app_deleted) {
                 self.retain_unconfirmed_cleanup_session(
                     &sandbox_id,
                     &target,
@@ -1888,7 +2094,7 @@ impl SandboxProvider for FlyProvider {
                     started_at,
                     failed_at,
                     elapsed_ms,
-                    false,
+                    machine_deleted,
                 );
             }
             let err =
@@ -1914,12 +2120,13 @@ impl SandboxProvider for FlyProvider {
 
         if let Some(ref req_gpu) = allocated_gpu {
             if !fly_observed_gpu_satisfies_request(&created_machine, req_gpu) {
-                let (machine_deleted, app_deleted) = self
+                let (machine_deleted, app_deleted, _) = self
                     .best_effort_cleanup(
                         &target,
                         &app_name,
                         ephemeral_app,
                         Some(&created_machine.id),
+                        None,
                     )
                     .await;
                 let failed_at = Instant::now();
@@ -1982,8 +2189,14 @@ impl SandboxProvider for FlyProvider {
             )
             .await
         {
-            let (machine_deleted, app_deleted) = self
-                .best_effort_cleanup(&target, &app_name, ephemeral_app, Some(&created_machine.id))
+            let (machine_deleted, app_deleted, _) = self
+                .best_effort_cleanup(
+                    &target,
+                    &app_name,
+                    ephemeral_app,
+                    Some(&created_machine.id),
+                    None,
+                )
                 .await;
             let failed_at = Instant::now();
             let elapsed_ms = elapsed_ms_at_least_one(started_at, failed_at);
@@ -2490,12 +2703,22 @@ impl SandboxProvider for FlyProvider {
                 .resolve_session_machine_id(sandbox_id, &target, &session, DiagnosticStep::Status)
                 .await
             {
-                Some(mid) => session.machine_id = mid,
-                None => {
+                Ok(Some(mid)) => session.machine_id = mid,
+                Ok(None) => {
                     let err = HourglassError::config(ConfigErrorKind::SandboxNotFound {
                         provider_id: PROVIDER_ID.to_string(),
                         sandbox_id: sandbox_id.to_string(),
                     });
+                    return Err(self.attach_failure_receipt(
+                        err,
+                        Some(sandbox_id.to_string()),
+                        session.mode,
+                        SandboxOperation::Status,
+                        &session.resources,
+                        ReceiptTimings::default(),
+                    ));
+                }
+                Err(err) => {
                     return Err(self.attach_failure_receipt(
                         err,
                         Some(sandbox_id.to_string()),
@@ -2808,12 +3031,22 @@ impl SandboxProvider for FlyProvider {
                 .resolve_session_machine_id(sandbox_id, &target, &session, DiagnosticStep::Drain)
                 .await
             {
-                Some(mid) => session.machine_id = mid,
-                None => {
+                Ok(Some(mid)) => session.machine_id = mid,
+                Ok(None) => {
                     let err = HourglassError::config(ConfigErrorKind::SandboxNotFound {
                         provider_id: PROVIDER_ID.to_string(),
                         sandbox_id: sandbox_id.to_string(),
                     });
+                    return Err(self.attach_failure_receipt(
+                        err,
+                        Some(sandbox_id.to_string()),
+                        session.mode,
+                        SandboxOperation::Drain,
+                        &session.resources,
+                        ReceiptTimings::default(),
+                    ));
+                }
+                Err(err) => {
                     return Err(self.attach_failure_receipt(
                         err,
                         Some(sandbox_id.to_string()),
@@ -3122,11 +3355,26 @@ impl SandboxProvider for FlyProvider {
 
         let started_at = Instant::now();
         if session.machine_id.is_empty() && !session.ephemeral_app {
-            if let Some(mid) = self
+            match self
                 .resolve_session_machine_id(sandbox_id, &target, &session, DiagnosticStep::Teardown)
                 .await
             {
-                session.machine_id = mid;
+                Ok(Some(mid)) => session.machine_id = mid,
+                Ok(None) => {}
+                Err(err) => {
+                    let teardown_ms = elapsed_ms_at_least_one(started_at, Instant::now());
+                    return Err(self.attach_failure_receipt(
+                        err,
+                        Some(sandbox_id.to_string()),
+                        session.mode,
+                        SandboxOperation::Destroy,
+                        &session.resources,
+                        ReceiptTimings {
+                            teardown_ms: Some(teardown_ms),
+                            ..ReceiptTimings::default()
+                        },
+                    ));
+                }
             }
         }
         if !session.machine_id.is_empty() {
@@ -6166,5 +6414,116 @@ mod tests {
         .with_gpu_enabled(true)
         .with_max_resources(ResourceSpec::new(1.0, 1024).with_gpu(GpuSpec::new("A10G", 1)));
         assert!(fitting_fly.supports_request(&small_gpu_req));
+    }
+
+    #[tokio::test]
+    async fn shared_app_truncated_create_and_failed_discovery_never_falsely_report_destroy_success()
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::matchers::{method, path};
+        use wiremock::Request as WireRequest;
+
+        let server = MockServer::start().await;
+        let list_phase = Arc::new(AtomicUsize::new(0));
+        let delete_calls = Arc::new(AtomicUsize::new(0));
+        let created_name = Arc::new(Mutex::new(String::new()));
+
+        let name_sink = Arc::clone(&created_name);
+        Mock::given(method("POST"))
+            .and(path("/v1/apps/hg-shared-gpu-app/machines"))
+            .respond_with(move |req: &WireRequest| {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                *name_sink.lock().unwrap() = body["name"].as_str().unwrap().to_string();
+                // Truncated 200 OK body after upstream created the GPU Machine!
+                ResponseTemplate::new(200).set_body_string("{\"id\":\"fly_trunc_m1\",\"state\":")
+            })
+            .mount(&server)
+            .await;
+
+        let phase_ref = Arc::clone(&list_phase);
+        let name_ref = Arc::clone(&created_name);
+        Mock::given(method("GET"))
+            .and(path("/v1/apps/hg-shared-gpu-app/machines"))
+            .respond_with(move |_req: &WireRequest| {
+                let step = phase_ref.fetch_add(1, Ordering::SeqCst);
+                match step {
+                    // Steps 0..=2: 3 inline discovery retries during `create` fail with 503.
+                    0..=2 => ResponseTemplate::new(503).set_body_string("list 503"),
+                    // Step 3: first `destroy` sees HTTP 503 on machine discovery.
+                    3 => ResponseTemplate::new(503).set_body_string("list still 503"),
+                    // Step 4: second `destroy` sees corrupt/truncated JSON on machine discovery.
+                    4 => ResponseTemplate::new(200).set_body_string("[{\"id\":\"fly_trunc_m1\""),
+                    // Step 5+: discovery succeeds and reveals the live GPU Machine by deterministic name.
+                    _ => ResponseTemplate::new(200).set_body_json(json!([{
+                        "id": "fly_trunc_m1",
+                        "name": name_ref.lock().unwrap().clone(),
+                        "state": "started"
+                    }])),
+                }
+            })
+            .mount(&server)
+            .await;
+
+        let del_counter = Arc::clone(&delete_calls);
+        Mock::given(method("DELETE"))
+            .and(path("/v1/apps/hg-shared-gpu-app/machines/fly_trunc_m1"))
+            .respond_with(move |_req: &WireRequest| {
+                del_counter.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(json!({ "ok": true }))
+            })
+            .mount(&server)
+            .await;
+
+        let fly = make_fly_provider(
+            &server.uri(),
+            TEST_FLY_CTRL_TOKEN,
+            Some("hg-shared-gpu-app"),
+        )
+        .with_gpu_enabled(true);
+        let mut gpu_req = CreateSandboxRequest::command("nvidia/cuda:12.6.0-base-ubuntu24.04");
+        gpu_req.egress = crate::types::EgressPolicy::Full;
+        gpu_req.resources = ResourceSpec::new(4.0, 16_384).with_gpu(GpuSpec::new("A10G", 1));
+
+        let create_err = fly
+            .create(&gpu_req)
+            .await
+            .expect_err("truncated machine JSON must fail create");
+        let orphan_id = create_err
+            .receipt()
+            .and_then(|r| r.sandbox_id.clone())
+            .expect("failure receipt carries sandbox_id");
+        assert!(fly.current_sandbox_resources(&orphan_id).is_some());
+
+        // 1. Discovery 503 MUST fail `destroy` and retain cleanup state!
+        let d_err1 = fly
+            .destroy(&orphan_id)
+            .await
+            .expect_err("503 during machine discovery must fail destroy");
+        assert_eq!(d_err1.failure_code(), FailureCode::Provider5xx);
+        assert!(fly.current_sandbox_resources(&orphan_id).is_some());
+        assert_eq!(delete_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Truncated discovery JSON MUST fail `destroy` and retain cleanup state!
+        let d_err2 = fly
+            .destroy(&orphan_id)
+            .await
+            .expect_err("corrupt discovery JSON must fail destroy");
+        assert_eq!(d_err2.failure_code(), FailureCode::Provider5xx);
+        assert!(fly.current_sandbox_resources(&orphan_id).is_some());
+        assert_eq!(delete_calls.load(Ordering::SeqCst), 0);
+
+        // 3. Once discovery succeeds, `destroy` deletes `fly_trunc_m1`, meters GPU usage, and clears state!
+        let destroyed = fly
+            .destroy(&orphan_id)
+            .await
+            .expect("destroy succeeds once discovery resolves machine_id");
+        assert_eq!(delete_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(destroyed.receipt.resources.gpu_count, Some(1));
+        assert_eq!(
+            destroyed.receipt.resources.gpu_model.as_deref(),
+            Some("A10G")
+        );
+        assert!(destroyed.receipt.resources.gpu_seconds.unwrap_or(0.0) > 0.0);
+        assert!(fly.current_sandbox_resources(&orphan_id).is_none());
     }
 }
