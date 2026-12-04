@@ -190,6 +190,11 @@ pub enum ConfigErrorKind {
     InvalidCatalogRate { provider_id: String },
     #[error("invalid routing strategy configuration: {detail}")]
     InvalidStrategyConfig { detail: &'static str },
+    #[error("invalid `{provider_id}` provider configuration: {detail}")]
+    InvalidProviderConfig {
+        provider_id: &'static str,
+        detail: &'static str,
+    },
     #[error("invalid sandbox file path")]
     InvalidSandboxPath,
     #[error("sandbox `{sandbox_id}` was not found on provider `{provider_id}`")]

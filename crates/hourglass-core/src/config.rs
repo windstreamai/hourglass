@@ -98,6 +98,65 @@ impl HourglassConfig {
             }
             _ => {}
         }
+
+        let docker_cfg = &self.providers.docker;
+        if docker_cfg.max_gpus == Some(0) {
+            return Err(HourglassError::config(
+                ConfigErrorKind::InvalidProviderConfig {
+                    provider_id: "docker",
+                    detail: "max_gpus must be >= 1 when specified",
+                },
+            ));
+        }
+        if docker_cfg.gpu_vram_gb == Some(0) {
+            return Err(HourglassError::config(
+                ConfigErrorKind::InvalidProviderConfig {
+                    provider_id: "docker",
+                    detail: "gpu_vram_gb must be >= 1 when specified",
+                },
+            ));
+        }
+        let mut distinct_docker_skus: Vec<String> = Vec::new();
+        for raw_sku in &docker_cfg.gpu_models {
+            let trimmed = raw_sku.trim();
+            if trimmed != raw_sku || !is_safe_gpu_model_id(trimmed) {
+                return Err(HourglassError::config(
+                    ConfigErrorKind::InvalidProviderConfig {
+                        provider_id: "docker",
+                        detail: "gpu_models entries must be valid canonical SKU identifiers",
+                    },
+                ));
+            }
+            let canon = canonicalize_gpu_model(trimmed);
+            if !distinct_docker_skus.contains(&canon) {
+                distinct_docker_skus.push(canon);
+            }
+        }
+        if distinct_docker_skus.len() > 1 {
+            return Err(HourglassError::config(
+                ConfigErrorKind::InvalidProviderConfig {
+                    provider_id: "docker",
+                    detail: "docker gpu_models must advertise a homogeneous single-SKU pool",
+                },
+            ));
+        }
+        if docker_cfg.enable_gpu {
+            if let (Some(sku), Some(vram_hint)) =
+                (distinct_docker_skus.first(), docker_cfg.gpu_vram_gb)
+            {
+                if let Some(known_vram) = crate::types::known_gpu_model_vram_gb(sku) {
+                    if vram_hint > known_vram {
+                        return Err(HourglassError::config(
+                            ConfigErrorKind::InvalidProviderConfig {
+                                provider_id: "docker",
+                                detail: "docker gpu_vram_gb exceeds advertised SKU VRAM",
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+
         Ok(())
     }
 
@@ -711,5 +770,63 @@ allow_byok = true
             "expected modal H100 GPU cost + CPU/memory cost, got {}",
             modal_gpu_cost.catalog_estimated_cost_usd
         );
+    }
+
+    #[test]
+    fn validates_homogeneous_docker_gpu_config_and_rejects_heterogeneous_or_zero_bounds() {
+        let valid_homogeneous = r#"
+[providers.docker]
+enabled = true
+enable_gpu = true
+gpu_models = ["rtx-4090", "RTX_4090"]
+max_gpus = 2
+gpu_vram_gb = 24
+"#;
+        let cfg = HourglassConfig::from_toml_str(valid_homogeneous)
+            .expect("canonical-identical homogeneous Docker GPU SKU must validate");
+        assert!(cfg.providers.docker.enable_gpu);
+
+        for invalid_toml in [
+            r#"
+[providers.docker]
+enabled = true
+enable_gpu = true
+gpu_models = ["RTX-4090", "H100"]
+"#,
+            r#"
+[providers.docker]
+enabled = true
+enable_gpu = true
+gpu_models = ["RTX-4090"]
+max_gpus = 0
+"#,
+            r#"
+[providers.docker]
+enabled = true
+enable_gpu = true
+gpu_models = ["RTX-4090"]
+gpu_vram_gb = 0
+"#,
+            r#"
+[providers.docker]
+enabled = true
+enable_gpu = true
+gpu_models = ["RTX-4090"]
+gpu_vram_gb = 48
+"#,
+        ] {
+            let err = HourglassConfig::from_toml_str(invalid_toml)
+                .expect_err("invalid Docker GPU config must fail closed");
+            assert!(
+                matches!(
+                    err.config_error,
+                    Some(ConfigErrorKind::InvalidProviderConfig {
+                        provider_id: "docker",
+                        ..
+                    })
+                ),
+                "expected InvalidProviderConfig for docker, got {err:?}"
+            );
+        }
     }
 }

@@ -42,6 +42,7 @@ ledger_path = ".hourglass/receipts.db"
 # Local Docker Engine (`Command` + `Worker` modes, `container` isolation tier, `local` $0 billing).
 # GPU passthrough (`docker run --gpus count=<N>,capabilities=gpu`) defaults to `enable_gpu = false`
 # so macOS and CPU-only hosts never match GPU requests unless NVIDIA Container Toolkit is enabled.
+# Advertise a single homogeneous host GPU SKU in `gpu_models` (or leave empty for generic GPUs).
 enabled = true
 # enable_gpu = true
 # gpu_models = ["RTX-4090"]

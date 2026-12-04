@@ -132,9 +132,9 @@ WIN_SBX=$(./target/release/hourglass sandbox --format json create \
 ./target/release/hourglass sandbox exec "$WIN_SBX" -- cmd.exe /c ver
 ./target/release/hourglass sandbox destroy "$WIN_SBX"
 
-# Route a GPU workload by SKU or minimum VRAM floor (records gpu_seconds & per-SKU cost)
+# Route a GPU workload to Modal (or configure a GPU fallback_chain across modal, daytona, tensorlake)
 GPU_SBX=$(./target/release/hourglass sandbox --format json create \
-  --image nvidia/cuda:12.6.0-base-ubuntu24.04 --gpu H100:1 --min-vram-gb 80 | jq -r '.data.sandbox_id')
+  --provider modal --image nvidia/cuda:12.6.0-base-ubuntu24.04 --gpu H100:1 --min-vram-gb 80 | jq -r '.data.sandbox_id')
 ./target/release/hourglass sandbox exec "$GPU_SBX" -- nvidia-smi
 ./target/release/hourglass sandbox destroy "$GPU_SBX"
 

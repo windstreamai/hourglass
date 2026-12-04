@@ -53,15 +53,17 @@ pub trait SandboxProvider: Send + Sync {
             Ok(gpu) => gpu,
             Err(_) => return false,
         };
+        let ceiling = self.max_resources();
         if let Some(ref gpu) = requested_gpu {
-            if !self
-                .capabilities()
-                .satisfies_gpu_with_vram_hint(gpu, self.gpu_vram_hint_gb())
-            {
+            if !self.capabilities().satisfies_gpu_within_ceiling(
+                gpu,
+                self.gpu_vram_hint_gb(),
+                ceiling.as_ref(),
+            ) {
                 return false;
             }
         }
-        if let Some(ceiling) = self.max_resources() {
+        if let Some(ceiling) = ceiling {
             if !req.resources.fits_within(&ceiling) {
                 return false;
             }
@@ -72,6 +74,17 @@ pub trait SandboxProvider: Send + Sync {
             }
         }
         true
+    }
+
+    /// Optional hook invoked by [`crate::router::SandboxRouter::register_sandbox_with_resources`]
+    /// to hydrate persisted sandbox metadata (`mode` and `resources`) into a fresh adapter instance
+    /// across stateless CLI or gateway restarts.
+    fn seed_known_sandbox(
+        &self,
+        _sandbox_id: &str,
+        _mode: WorkloadMode,
+        _resources: &ResourceSpec,
+    ) {
     }
 
     /// Provisions a sandbox in `Command` or `Worker` mode according to `req.mode`.

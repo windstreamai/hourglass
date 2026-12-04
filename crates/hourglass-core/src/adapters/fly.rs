@@ -16,16 +16,16 @@ use base64::Engine as _;
 use reqwest::{Client, Method, Response};
 use serde::{Deserialize, Serialize};
 
-use crate::adapters::common::resolve_provider_gpu_allocation;
+use crate::adapters::common::resolve_provider_gpu_allocation_with_ceiling;
 use crate::config::{FlyProviderConfig, PricingCatalog, DEFAULT_PRICING_CATALOG_VERSION};
 use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError};
 use crate::traits::{CredentialSource, ProviderCredentials, RequestAuthContext, SandboxProvider};
 use crate::types::{
-    canonicalize_gpu_model, BillingModel, CapabilityDescriptor, CreateSandboxRequest,
-    EgressCapability, ExecOutput, ExecRequest, FileReadResponse, FileWriteRequest, GpuSpec,
-    IsolationTier, OsEnvironment, OutcomeEnvelope, Receipt, ReceiptCost, ReceiptOutcome,
-    ReceiptResources, ReceiptTimings, ResourceSpec, SandboxHandle, SandboxOperation, SandboxState,
-    SandboxStatus, WorkloadMode,
+    canonicalize_gpu_model, known_gpu_model_vram_gb, BillingModel, CapabilityDescriptor,
+    CreateSandboxRequest, EgressCapability, ExecOutput, ExecRequest, FileReadResponse,
+    FileWriteRequest, GpuSpec, IsolationTier, OsEnvironment, OutcomeEnvelope, Receipt, ReceiptCost,
+    ReceiptOutcome, ReceiptResources, ReceiptTimings, ResourceSpec, SandboxHandle,
+    SandboxOperation, SandboxState, SandboxStatus, WorkloadMode,
 };
 
 /// Canonical provider identifier for the Fly Machines adapter.
@@ -906,13 +906,14 @@ impl SandboxProvider for FlyProvider {
             .as_ref()
             .and_then(|c| c.gpu.as_ref())
             .and_then(|g| g.min_vram_gb);
-        let allocated_gpu = resolve_provider_gpu_allocation(
+        let allocated_gpu = resolve_provider_gpu_allocation_with_ceiling(
             &self.capabilities,
             BillingModel::Uptime,
             self.pricing_catalog.as_ref(),
             req,
             op,
             vram_hint,
+            self.max_resources.as_ref(),
         )?;
         let mut effective_req_resources = req.resources.clone();
         effective_req_resources.gpu = allocated_gpu.clone();
@@ -1157,6 +1158,35 @@ impl SandboxProvider for FlyProvider {
                     ..ReceiptTimings::default()
                 },
             ));
+        }
+
+        if let Some(ref req_gpu) = allocated_gpu {
+            if !fly_observed_gpu_satisfies_request(&created_machine, req_gpu) {
+                self.best_effort_cleanup(
+                    &target,
+                    &app_name,
+                    ephemeral_app,
+                    Some(&created_machine.id),
+                )
+                .await;
+                let elapsed_ms = elapsed_ms_at_least_one(started_at, Instant::now());
+                let err = HourglassError::provider(
+                    PROVIDER_ID,
+                    FailureCode::CapabilityUnsatisfied,
+                    provision_step,
+                );
+                return Err(self.attach_failure_receipt(
+                    err,
+                    Some(sandbox_id),
+                    req.mode,
+                    op,
+                    &provisioned_resources,
+                    ReceiptTimings {
+                        provision_ms: Some(elapsed_ms),
+                        ..ReceiptTimings::default()
+                    },
+                ));
+            }
         }
 
         let wait_url = match self.wait_timeout_secs {
@@ -2296,6 +2326,40 @@ impl SandboxProvider for FlyProvider {
     }
 }
 
+fn fly_observed_gpu_satisfies_request(machine: &FlyMachineWireResponse, req_gpu: &GpuSpec) -> bool {
+    let Some(guest) = machine.config.as_ref().and_then(|c| c.guest.as_ref()) else {
+        return true;
+    };
+    if let Some(obs_count) = guest.gpus {
+        if obs_count < req_gpu.count {
+            return false;
+        }
+    }
+    if let Some(raw_kind) = guest
+        .gpu_kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let Some(obs_canon) = fly_gpu_kind_to_canonical(raw_kind) else {
+            return false;
+        };
+        if let Some(ref wanted) = req_gpu.model {
+            if canonicalize_gpu_model(wanted) != obs_canon {
+                return false;
+            }
+        }
+        if let (Some(req_vram), Some(obs_vram)) =
+            (req_gpu.min_vram_gb, known_gpu_model_vram_gb(obs_canon))
+        {
+            if obs_vram < req_vram {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn extract_observed_fly_guest_resources(
     machine: &FlyMachineWireResponse,
     disk_mb: Option<u64>,
@@ -2312,19 +2376,23 @@ fn extract_observed_fly_guest_resources(
                     .as_deref()
                     .and_then(fly_gpu_kind_to_canonical)
                     .map(str::to_string);
-                let gpu = match (g.gpus.filter(|&c| c > 0), observed_model, fallback_gpu) {
-                    (Some(count), model_opt, fb) => Some(GpuSpec {
-                        model: model_opt.or_else(|| fb.and_then(|fg| fg.model.clone())),
+                let gpu = match g.gpus {
+                    Some(0) => None,
+                    Some(count) => Some(GpuSpec {
+                        model: observed_model
+                            .or_else(|| fallback_gpu.and_then(|fg| fg.model.clone())),
                         count,
-                        min_vram_gb: fb.and_then(|fg| fg.min_vram_gb),
+                        min_vram_gb: fallback_gpu.and_then(|fg| fg.min_vram_gb),
                     }),
-                    (None, Some(model), fb) => Some(GpuSpec {
-                        model: Some(model),
-                        count: fb.map(|fg| fg.count).unwrap_or(1),
-                        min_vram_gb: fb.and_then(|fg| fg.min_vram_gb),
-                    }),
-                    (None, None, Some(fb)) => Some(fb.clone()),
-                    (None, None, None) => None,
+                    None => match (observed_model, fallback_gpu) {
+                        (Some(model), fb) => Some(GpuSpec {
+                            model: Some(model),
+                            count: fb.map(|fg| fg.count).unwrap_or(1),
+                            min_vram_gb: fb.and_then(|fg| fg.min_vram_gb),
+                        }),
+                        (None, Some(fb)) => Some(fb.clone()),
+                        (None, None) => None,
+                    },
                 };
                 Some(ResourceSpec {
                     vcpu: f64::from(cpus),
@@ -4999,5 +5067,50 @@ mod tests {
         assert_eq!(created.receipt.resources.gpu_count, Some(2));
         assert!(created.receipt.resources.gpu_seconds.unwrap() > 0.0);
         assert!(created.receipt.cost.catalog_estimated_cost_usd > 0.0);
+
+        // 3. Under-provisioned / zero-GPU upstream guest (`gpus: 0`) destroys machine and fails closed.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let bad_server = MockServer::start().await;
+        let deleted_bad = Arc::new(AtomicUsize::new(0));
+        struct BadFlyGpuCreate;
+        impl Respond for BadFlyGpuCreate {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "id": "fly_under_gpu_01",
+                    "state": "started",
+                    "config": {
+                        "guest": {
+                            "cpus": 4,
+                            "memory_mb": 16384,
+                            "gpus": 0
+                        }
+                    },
+                    "events": []
+                }))
+            }
+        }
+        struct BadFlyDelete(Arc<AtomicUsize>);
+        impl Respond for BadFlyDelete {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(json!({ "ok": true }))
+            }
+        }
+        Mock::given(method("POST"))
+            .and(path("/v1/apps/hg-gpu-app/machines"))
+            .respond_with(BadFlyGpuCreate)
+            .mount(&bad_server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/v1/apps/hg-gpu-app/machines/fly_under_gpu_01"))
+            .respond_with(BadFlyDelete(Arc::clone(&deleted_bad)))
+            .mount(&bad_server)
+            .await;
+
+        let bad_fly = make_fly_provider(&bad_server.uri(), TEST_FLY_CTRL_TOKEN, Some("hg-gpu-app"))
+            .with_gpu_enabled(true);
+        let under_err = bad_fly.create(&gpu_req).await.unwrap_err();
+        assert_eq!(under_err.failure_code(), FailureCode::CapabilityUnsatisfied);
+        assert_eq!(deleted_bad.load(Ordering::SeqCst), 1);
     }
 }

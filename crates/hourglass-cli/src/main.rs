@@ -2426,4 +2426,272 @@ mod tests {
         assert!(modal_summary.summary.total_gpu_seconds.unwrap() > 0.0);
         assert!(modal_summary.catalog_estimated_cost_usd > 0.0);
     }
+
+    #[tokio::test]
+    async fn stateless_cli_recovers_gpu_sku_and_tier_across_fresh_modal_and_daytona_invocations() {
+        use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+        use base64::Engine as _;
+        use hourglass_core::adapters::daytona::DaytonaProvider;
+        use hourglass_core::adapters::modal::ModalProvider;
+        use hourglass_core::{CredentialSource, EnvConfigCredentialSource, RoutingStrategySpec};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let tmp = TempDir::new().unwrap();
+        let ledger_path = tmp.path().join("stateless_gpu_cli.db");
+        let state_store = CliSandboxStateStore::from_ledger_path(&ledger_path).unwrap();
+        let catalog = PricingCatalog::builtin().unwrap();
+
+        let modal_srv = MockServer::start().await;
+        let dtn_srv = MockServer::start().await;
+
+        // Modal mock: create -> first exec (2000ms ok) -> second exec (500 Provider5xx) -> destroy
+        Mock::given(method("POST"))
+            .and(path("/v1/sandbox"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": "sb_modal_cli_gpu",
+                "status": "running",
+                "cold_start": true,
+                "provision_ms": 250
+            })))
+            .mount(&modal_srv)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/sandbox/sb_modal_cli_gpu/exec"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "exit_code": 0,
+                "stdout_b64": BASE64_STANDARD.encode(b"modal-gpu-ok"),
+                "stderr_b64": "",
+                "exec_ms": 2000
+            })))
+            .up_to_n_times(1)
+            .mount(&modal_srv)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/sandbox/sb_modal_cli_gpu/exec"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("upstream boom"))
+            .mount(&modal_srv)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/v1/sandbox/sb_modal_cli_gpu"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "teardown_ms": 100
+            })))
+            .mount(&modal_srv)
+            .await;
+
+        // Daytona mock: create returns 2x H100, but subsequent stateless `GET /api/sandbox/{id}`
+        // omits `gpuType` (returning only `"gpu": 2`, `"cpu": 8.0`, `"memory": 32.0`)!
+        let toolbox_url = format!("{}/tbx", dtn_srv.uri());
+        Mock::given(method("POST"))
+            .and(path("/api/sandbox"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": "dtn_cli_gpu",
+                "state": "started",
+                "toolboxProxyUrl": toolbox_url,
+                "cpu": 8.0,
+                "memory": 32.0,
+                "gpu": 2,
+                "gpuType": ["H100"]
+            })))
+            .mount(&dtn_srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/sandbox/dtn_cli_gpu"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "dtn_cli_gpu",
+                "state": "started",
+                "toolboxProxyUrl": toolbox_url,
+                "cpu": 8.0,
+                "memory": 32.0,
+                "gpu": 2
+            })))
+            .mount(&dtn_srv)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/tbx/dtn_cli_gpu/process/execute"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "exitCode": 0,
+                "result": "daytona-gpu-ok"
+            })))
+            .mount(&dtn_srv)
+            .await;
+
+        let build_fresh_router = || {
+            let mut cfg = HourglassConfig::default();
+            cfg.providers.modal.enabled = true;
+            cfg.providers.daytona.enabled = true;
+            cfg.providers.daytona.api_base_url = Some(format!("{}/api", dtn_srv.uri()));
+            let env_map = BTreeMap::from([
+                ("MODAL_SANDBOX_URL".to_string(), modal_srv.uri()),
+                (
+                    "MODAL_SANDBOX_API_KEY".to_string(),
+                    "modal_test_key".to_string(),
+                ),
+                (
+                    "DAYTONA_API_KEY".to_string(),
+                    "daytona_test_key".to_string(),
+                ),
+            ]);
+            let creds: Arc<dyn CredentialSource> =
+                Arc::new(EnvConfigCredentialSource::with_env_map(cfg.clone(), env_map).unwrap());
+            let modal: Arc<dyn SandboxProvider> = Arc::new(
+                ModalProvider::new(Arc::clone(&creds)).with_pricing_catalog(catalog.clone()),
+            );
+            let daytona: Arc<dyn SandboxProvider> = Arc::new(DaytonaProvider::with_config(
+                creds,
+                cfg.providers.daytona,
+                Some(catalog.clone()),
+            ));
+            let sink: Arc<dyn ReceiptSink> = Arc::new(LocalLedgerSink::open(&ledger_path).unwrap());
+            SandboxRouter::builder()
+                .providers(vec![modal, daytona])
+                .receipt_sink(sink)
+                .pricing_catalog(catalog.clone())
+                .default_strategy(RoutingStrategySpec::Explicit {
+                    provider: "modal".to_string(),
+                })
+                .build()
+        };
+
+        // --- A. Modal CLI `create` (8 vCPU, 32 GiB, 2x H100) then fresh-process `exec` (ok + failure) & `destroy` ---
+        let Some(Commands::Sandbox(modal_create_args)) = Cli::try_parse_from([
+            "hourglass",
+            "sandbox",
+            "--format",
+            "json",
+            "create",
+            "--provider",
+            "modal",
+            "--image",
+            "nvidia/cuda:12.6.0-base-ubuntu24.04",
+            "--vcpu",
+            "8",
+            "--memory-mb",
+            "32768",
+            "--gpu",
+            "H100:2",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected modal create");
+        };
+        run_sandbox_with_router(
+            &modal_create_args,
+            &build_fresh_router(),
+            Some(&state_store),
+        )
+        .await
+        .expect("CLI create on Modal");
+
+        let Some(Commands::Sandbox(modal_exec_args)) = Cli::try_parse_from([
+            "hourglass",
+            "sandbox",
+            "--format",
+            "json",
+            "exec",
+            "sb_modal_cli_gpu",
+            "--",
+            "nvidia-smi",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected exec");
+        };
+        let modal_exec_out =
+            run_sandbox_with_router(&modal_exec_args, &build_fresh_router(), Some(&state_store))
+                .await
+                .expect("stateless Modal GPU exec");
+        let modal_exec_env: OutcomeEnvelope<serde_json::Value> =
+            serde_json::from_str(&modal_exec_out).unwrap();
+        assert_eq!(modal_exec_env.receipt.resources.vcpu, 8.0);
+        assert_eq!(modal_exec_env.receipt.resources.memory_mb, 32_768);
+        assert_eq!(
+            modal_exec_env.receipt.resources.gpu_model.as_deref(),
+            Some("H100")
+        );
+        assert_eq!(modal_exec_env.receipt.resources.gpu_count, Some(2));
+        assert_eq!(modal_exec_env.receipt.resources.gpu_seconds, Some(4.0));
+        let expected_modal_cost =
+            catalog.providers["modal"].estimate_cost_usd(&modal_exec_env.receipt.resources);
+        assert!(
+            (modal_exec_env.receipt.cost.catalog_estimated_cost_usd - expected_modal_cost).abs()
+                < 1e-12
+        );
+        assert!(expected_modal_cost > 4.0 * 0.00109700);
+
+        // Second stateless Modal exec fails (HTTP 500) -> failure receipt STILL preserves 8 vCPU, 32 GiB, 2x H100!
+        let modal_fail_err =
+            run_sandbox_with_router(&modal_exec_args, &build_fresh_router(), Some(&state_store))
+                .await
+                .expect_err("second Modal exec returns 500");
+        let fail_rcpt = modal_fail_err.receipt().expect("attached failure receipt");
+        assert_eq!(fail_rcpt.resources.vcpu, 8.0);
+        assert_eq!(fail_rcpt.resources.memory_mb, 32_768);
+        assert_eq!(fail_rcpt.resources.gpu_model.as_deref(), Some("H100"));
+        assert_eq!(fail_rcpt.resources.gpu_count, Some(2));
+
+        // --- B. Daytona CLI `create` (2x H100) then fresh-process `exec` where GET omits `gpuType` ---
+        let Some(Commands::Sandbox(dtn_create_args)) = Cli::try_parse_from([
+            "hourglass",
+            "sandbox",
+            "--format",
+            "json",
+            "create",
+            "--provider",
+            "daytona",
+            "--image",
+            "nvidia/cuda:12.6.0-base-ubuntu24.04",
+            "--vcpu",
+            "8",
+            "--memory-mb",
+            "32768",
+            "--gpu",
+            "H100:2",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected daytona create");
+        };
+        run_sandbox_with_router(&dtn_create_args, &build_fresh_router(), Some(&state_store))
+            .await
+            .expect("CLI create on Daytona");
+
+        let Some(Commands::Sandbox(dtn_exec_args)) = Cli::try_parse_from([
+            "hourglass",
+            "sandbox",
+            "--format",
+            "json",
+            "exec",
+            "dtn_cli_gpu",
+            "--",
+            "nvidia-smi",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected daytona exec");
+        };
+        let dtn_exec_out =
+            run_sandbox_with_router(&dtn_exec_args, &build_fresh_router(), Some(&state_store))
+                .await
+                .expect("stateless Daytona GPU exec");
+        let dtn_exec_env: OutcomeEnvelope<serde_json::Value> =
+            serde_json::from_str(&dtn_exec_out).unwrap();
+        assert_eq!(
+            dtn_exec_env.receipt.resources.gpu_model.as_deref(),
+            Some("H100"),
+            "Daytona stateless exec must preserve seeded H100 SKU even when GET omits gpuType"
+        );
+        assert_eq!(dtn_exec_env.receipt.resources.gpu_count, Some(2));
+        let expected_dtn_cost =
+            catalog.providers["daytona"].estimate_cost_usd(&dtn_exec_env.receipt.resources);
+        assert!(
+            (dtn_exec_env.receipt.cost.catalog_estimated_cost_usd - expected_dtn_cost).abs()
+                < 1e-12
+        );
+    }
 }

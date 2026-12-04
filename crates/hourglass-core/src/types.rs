@@ -196,10 +196,44 @@ impl CapabilityDescriptor {
         }
     }
 
+    /// Evaluates whether this provider satisfies `gpu` and also fits within an optional
+    /// provider `ceiling` (`max_resources`).
+    pub fn satisfies_gpu_within_ceiling(
+        &self,
+        gpu: &GpuSpec,
+        fallback_vram_gb: Option<u64>,
+        ceiling: Option<&ResourceSpec>,
+    ) -> bool {
+        if !self.satisfies_gpu_with_vram_hint(gpu, fallback_vram_gb) {
+            return false;
+        }
+        let Some(ceil) = ceiling else {
+            return true;
+        };
+        if !ceil.vcpu.is_finite() || ceil.vcpu <= 0.0 || ceil.memory_mb == 0 {
+            return false;
+        }
+        if self.gpu_models.is_empty() && gpu.model.is_none() {
+            let probe = ResourceSpec {
+                vcpu: ceil.vcpu,
+                memory_mb: ceil.memory_mb,
+                disk_mb: None,
+                gpu: Some(GpuSpec {
+                    model: None,
+                    count: gpu.count,
+                    min_vram_gb: gpu.min_vram_gb,
+                }),
+            };
+            return probe.fits_within(ceil);
+        }
+        self.select_gpu_model_within_ceiling(gpu, fallback_vram_gb, Some(ceil))
+            .is_some()
+    }
+
     /// Selects the concrete canonical GPU SKU to allocate for `gpu` (`None` if unsatisfied or if
     /// the provider exposes generic unnamed local GPUs).
     pub fn select_gpu_model(&self, gpu: &GpuSpec) -> Option<String> {
-        self.select_gpu_model_with_vram_hint(gpu, None)
+        self.select_gpu_model_within_ceiling(gpu, None, None)
     }
 
     /// Variant of [`Self::select_gpu_model`] consulting `fallback_vram_gb` for custom/local GPUs.
@@ -208,11 +242,44 @@ impl CapabilityDescriptor {
         gpu: &GpuSpec,
         fallback_vram_gb: Option<u64>,
     ) -> Option<String> {
+        self.select_gpu_model_within_ceiling(gpu, fallback_vram_gb, None)
+    }
+
+    /// Selects the smallest advertised GPU SKU that satisfies both `gpu` and an optional
+    /// provider `ceiling` (`max_resources`).
+    pub fn select_gpu_model_within_ceiling(
+        &self,
+        gpu: &GpuSpec,
+        fallback_vram_gb: Option<u64>,
+        ceiling: Option<&ResourceSpec>,
+    ) -> Option<String> {
         if !self.satisfies_gpu_with_vram_hint(gpu, fallback_vram_gb) {
             return None;
         }
+
+        let fits_ceiling = |candidate_model: Option<&str>| -> bool {
+            let Some(ceil) = ceiling else {
+                return true;
+            };
+            if !ceil.vcpu.is_finite() || ceil.vcpu <= 0.0 || ceil.memory_mb == 0 {
+                return false;
+            }
+            let probe = ResourceSpec {
+                vcpu: ceil.vcpu,
+                memory_mb: ceil.memory_mb,
+                disk_mb: None,
+                gpu: Some(GpuSpec {
+                    model: candidate_model.map(str::to_string),
+                    count: gpu.count,
+                    min_vram_gb: gpu.min_vram_gb,
+                }),
+            };
+            probe.fits_within(ceil)
+        };
+
         if let Some(ref raw_model) = gpu.model {
-            return Some(canonicalize_gpu_model(raw_model));
+            let canon = canonicalize_gpu_model(raw_model);
+            return fits_ceiling(Some(&canon)).then_some(canon);
         }
         if self.gpu_models.is_empty() {
             return None;
@@ -231,6 +298,9 @@ impl CapabilityDescriptor {
         let mut best: Option<(u64, usize, String)> = None;
         for (idx, candidate) in self.gpu_models.iter().enumerate() {
             let canon = canonicalize_gpu_model(candidate);
+            if !fits_ceiling(Some(&canon)) {
+                continue;
+            }
             let vram = effective_model_vram(&canon);
             if let Some(req_vram) = gpu.min_vram_gb {
                 if !vram.is_some_and(|v| v >= req_vram) {

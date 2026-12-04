@@ -650,16 +650,15 @@ impl GatewayService {
                         Err(mut hg_err) => {
                             had_error = true;
                             let exec_ms = started.elapsed().as_millis() as u64;
-                            let rcpt = hg_err.receipt().cloned().unwrap_or_else(|| {
-                                build_gateway_exec_receipt(
-                                    &catalog,
-                                    &provider_id_owned,
-                                    &sandbox_id_owned,
-                                    &tracked_spec,
-                                    exec_ms,
-                                    hg_err.to_receipt_outcome(),
-                                )
-                            });
+                            let rcpt = enrich_gateway_stream_error_receipt(
+                                hg_err.receipt(),
+                                &catalog,
+                                &provider_id_owned,
+                                &sandbox_id_owned,
+                                &tracked_spec,
+                                exec_ms,
+                                hg_err.to_receipt_outcome(),
+                            );
                             let _ = sink.emit(&rcpt).await;
                             hg_err = hg_err.with_receipt(rcpt);
                             let _ = tx
@@ -854,16 +853,15 @@ impl GatewayService {
         provider_id: &str,
         spec: &ResourceSpec,
     ) -> HourglassError {
-        let receipt = err.receipt().cloned().unwrap_or_else(|| {
-            build_gateway_exec_receipt(
-                &self.catalog,
-                provider_id,
-                sandbox_id,
-                spec,
-                0,
-                err.to_receipt_outcome(),
-            )
-        });
+        let receipt = enrich_gateway_stream_error_receipt(
+            err.receipt(),
+            &self.catalog,
+            provider_id,
+            sandbox_id,
+            spec,
+            0,
+            err.to_receipt_outcome(),
+        );
         let _ = self.sink.emit(&receipt).await;
         err.with_receipt(receipt)
     }
@@ -932,6 +930,80 @@ impl GatewayService {
             outcome,
         )
     }
+}
+
+fn enrich_gateway_stream_error_receipt(
+    existing: Option<&Receipt>,
+    catalog: &PricingCatalog,
+    provider_id: &str,
+    sandbox_id: &str,
+    tracked_spec: &ResourceSpec,
+    elapsed_exec_ms: u64,
+    outcome: ReceiptOutcome,
+) -> Receipt {
+    let Some(ex) = existing else {
+        return build_gateway_exec_receipt(
+            catalog,
+            provider_id,
+            sandbox_id,
+            tracked_spec,
+            elapsed_exec_ms,
+            outcome,
+        );
+    };
+
+    let metered_ms = ex
+        .timings
+        .exec_ms
+        .map(|ms| ms.max(elapsed_exec_ms))
+        .unwrap_or(elapsed_exec_ms);
+
+    let mut effective_spec = tracked_spec.clone();
+    if ex.resources.vcpu.is_finite()
+        && ex.resources.vcpu > 0.0
+        && ex.resources.memory_mb > 0
+        && ((ex.resources.vcpu - 1.0).abs() >= f64::EPSILON || ex.resources.memory_mb != 512)
+    {
+        effective_spec.vcpu = ex.resources.vcpu;
+        effective_spec.memory_mb = ex.resources.memory_mb;
+    }
+    if let Some(count) = ex.resources.gpu_count.filter(|&c| c > 0) {
+        effective_spec.gpu = Some(hourglass_core::GpuSpec {
+            model: ex
+                .resources
+                .gpu_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| hourglass_core::is_safe_gpu_model_id(m))
+                .map(hourglass_core::canonicalize_gpu_model)
+                .or_else(|| effective_spec.gpu.as_ref().and_then(|g| g.model.clone())),
+            count,
+            min_vram_gb: effective_spec.gpu.as_ref().and_then(|g| g.min_vram_gb),
+        });
+    }
+
+    let mut rcpt = build_gateway_exec_receipt(
+        catalog,
+        provider_id,
+        sandbox_id,
+        &effective_spec,
+        metered_ms,
+        outcome,
+    );
+    if hourglass_core::telemetry::is_safe_receipt_identifier(&ex.receipt_id, false) {
+        rcpt.receipt_id = ex.receipt_id.clone();
+    }
+    rcpt.resources = rcpt
+        .resources
+        .with_peak_memory_mb(ex.resources.peak_memory_mb);
+    if let Some(rep) = ex
+        .cost
+        .provider_reported_cost_usd
+        .filter(|v| v.is_finite() && *v >= 0.0)
+    {
+        rcpt.cost.provider_reported_cost_usd = Some(rep);
+    }
+    rcpt
 }
 
 fn build_gateway_exec_receipt(

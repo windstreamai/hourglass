@@ -103,7 +103,8 @@ pub const fn scrubbed_message_for_error(err: &HourglassError) -> &'static str {
             | ConfigErrorKind::IoReadFailed
             | ConfigErrorKind::EmptyPricingCatalogVersion
             | ConfigErrorKind::EmptyPricingCatalogProviders
-            | ConfigErrorKind::InvalidCatalogRate { .. } => "invalid server configuration",
+            | ConfigErrorKind::InvalidCatalogRate { .. }
+            | ConfigErrorKind::InvalidProviderConfig { .. } => "invalid server configuration",
         };
     }
 

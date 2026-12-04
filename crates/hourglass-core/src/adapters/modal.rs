@@ -19,9 +19,9 @@ use futures::stream::{self, Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 
 use crate::adapters::common::{
-    build_provider_receipt, encode_rel_path_segments, format_colon_gpu_spec,
+    build_provider_receipt, encode_rel_path_segments, format_colon_gpu_spec, is_valid_sandbox_id,
     map_reqwest_transport_error, map_upstream_http_status, normalize_workspace_path,
-    require_valid_sandbox_id, resolve_provider_gpu_allocation, validate_exec_argv,
+    require_valid_sandbox_id, resolve_provider_gpu_allocation_with_ceiling, validate_exec_argv,
 };
 use crate::config::PricingCatalog;
 use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError};
@@ -426,6 +426,19 @@ impl SandboxProvider for ModalProvider {
         self.max_resources.clone()
     }
 
+    fn seed_known_sandbox(&self, sandbox_id: &str, mode: WorkloadMode, resources: &ResourceSpec) {
+        if is_valid_sandbox_id(sandbox_id) {
+            if let Ok(mut guard) = self.sandboxes.lock() {
+                guard
+                    .entry(sandbox_id.to_string())
+                    .or_insert_with(|| TrackedModalSandbox {
+                        mode,
+                        resources: resources.clone(),
+                    });
+            }
+        }
+    }
+
     async fn create(
         &self,
         req: &CreateSandboxRequest,
@@ -477,13 +490,14 @@ impl SandboxProvider for ModalProvider {
             .as_ref()
             .and_then(|c| c.gpu.as_ref())
             .and_then(|g| g.min_vram_gb);
-        let allocated_gpu = resolve_provider_gpu_allocation(
+        let allocated_gpu = resolve_provider_gpu_allocation_with_ceiling(
             &self.capabilities,
             BillingModel::ActiveCpu,
             self.pricing_catalog.as_ref(),
             req,
             operation,
             vram_hint,
+            self.max_resources.as_ref(),
         )?;
 
         let mut allocated_resources = req.resources.clone();
@@ -1830,5 +1844,58 @@ mod tests {
         let err = provider.create(&unsupported).await.unwrap_err();
         assert_eq!(err.failure_code(), FailureCode::CapabilityUnsatisfied);
         assert_eq!(err.diagnostic_step(), DiagnosticStep::CapabilityGate);
+    }
+
+    #[tokio::test]
+    async fn modal_provider_selects_ceiling_compatible_gpu_sku_for_any_model_requests() {
+        let server = MockServer::start().await;
+
+        struct CeilingGpuCreateResponder;
+        impl Respond for CeilingGpuCreateResponder {
+            fn respond(&self, request: &WireRequest) -> ResponseTemplate {
+                let v: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                assert_eq!(
+                    v["gpu"],
+                    json!("H100"),
+                    "any-GPU request under H100 max_resources ceiling must select H100 instead of T4"
+                );
+                ResponseTemplate::new(201).set_body_json(json!({
+                    "id": "sb_modal_ceiling_h100",
+                    "status": "running",
+                    "cold_start": true,
+                    "provision_ms": 200
+                }))
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path("/v1/sandbox"))
+            .and(bearer_token(TEST_MODAL_API_KEY))
+            .respond_with(CeilingGpuCreateResponder)
+            .mount(&server)
+            .await;
+
+        let capped_provider = modal_provider_for(&server.uri()).with_max_resources(
+            ResourceSpec::new(16.0, 65_536).with_gpu(crate::types::GpuSpec::new("H100", 2)),
+        );
+
+        let mut any_req = CreateSandboxRequest::command("nvidia/cuda:12.6.0-base-ubuntu24.04");
+        any_req.resources = ResourceSpec::new(4.0, 16_384).with_gpu(crate::types::GpuSpec::any(1));
+        assert!(capped_provider.supports_request(&any_req));
+
+        let created = capped_provider
+            .create(&any_req)
+            .await
+            .expect("create any-GPU sandbox under H100 ceiling");
+        assert_eq!(created.receipt.resources.gpu_model.as_deref(), Some("H100"));
+        assert_eq!(created.receipt.resources.gpu_count, Some(1));
+
+        // Requesting T4 explicitly must be rejected by the H100-only ceiling.
+        let mut t4_req = CreateSandboxRequest::command("nvidia/cuda:12.6.0-base-ubuntu24.04");
+        t4_req.resources =
+            ResourceSpec::new(4.0, 16_384).with_gpu(crate::types::GpuSpec::new("T4", 1));
+        assert!(!capped_provider.supports_request(&t4_req));
+        let err = capped_provider.create(&t4_req).await.unwrap_err();
+        assert_eq!(err.failure_code(), FailureCode::CapabilityUnsatisfied);
     }
 }

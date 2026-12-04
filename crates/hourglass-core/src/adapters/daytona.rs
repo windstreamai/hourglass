@@ -29,10 +29,11 @@ use crate::config::{DaytonaProviderConfig, PricingCatalog};
 use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError};
 use crate::traits::{CredentialSource, ProviderCredentials, RequestAuthContext, SandboxProvider};
 use crate::types::{
-    BillingModel, CapabilityDescriptor, CreateSandboxRequest, EgressCapability, EgressPolicy,
-    ExecOutput, ExecRequest, FileReadResponse, FileWriteRequest, GpuSpec, IsolationTier,
-    OsEnvironment, OutcomeEnvelope, Receipt, ReceiptOutcome, ReceiptTimings, ResourceSpec,
-    SandboxHandle, SandboxOperation, SandboxState, SandboxStatus, WorkloadMode,
+    canonicalize_gpu_model, known_gpu_model_vram_gb, BillingModel, CapabilityDescriptor,
+    CreateSandboxRequest, EgressCapability, EgressPolicy, ExecOutput, ExecRequest,
+    FileReadResponse, FileWriteRequest, GpuSpec, IsolationTier, OsEnvironment, OutcomeEnvelope,
+    Receipt, ReceiptOutcome, ReceiptTimings, ResourceSpec, SandboxHandle, SandboxOperation,
+    SandboxState, SandboxStatus, WorkloadMode,
 };
 
 /// Canonical provider identifier for Daytona Sandboxes.
@@ -46,7 +47,8 @@ struct PartialDaytonaResources {
     vcpu: Option<f64>,
     memory_mb: Option<u64>,
     disk_mb: Option<u64>,
-    gpu: Option<GpuSpec>,
+    /// `None` = omitted upstream; `Some(None)` = explicit `gpu: 0`; `Some(Some(spec))` = observed GPU.
+    gpu: Option<Option<GpuSpec>>,
 }
 
 impl PartialDaytonaResources {
@@ -60,17 +62,32 @@ impl PartialDaytonaResources {
         if newer.disk_mb.is_some() {
             self.disk_mb = newer.disk_mb;
         }
-        if newer.gpu.is_some() {
-            self.gpu = newer.gpu;
+        match (self.gpu.as_mut(), newer.gpu) {
+            (_, Some(None)) => self.gpu = Some(None),
+            (Some(Some(existing_gpu)), Some(Some(mut newer_gpu))) => {
+                if newer_gpu.model.is_none() {
+                    newer_gpu.model = existing_gpu.model.clone();
+                }
+                if newer_gpu.min_vram_gb.is_none() {
+                    newer_gpu.min_vram_gb = existing_gpu.min_vram_gb;
+                }
+                self.gpu = Some(Some(newer_gpu));
+            }
+            (_, Some(Some(newer_gpu))) => self.gpu = Some(Some(newer_gpu)),
+            (_, None) => {}
         }
     }
 
-    fn resolve(&self) -> Option<ResourceSpec> {
+    fn resolve(&self, fallback_gpu: Option<&GpuSpec>) -> Option<ResourceSpec> {
+        let gpu = match &self.gpu {
+            Some(explicit) => explicit.clone(),
+            None => fallback_gpu.cloned(),
+        };
         Some(ResourceSpec {
             vcpu: self.vcpu?,
             memory_mb: self.memory_mb?,
             disk_mb: self.disk_mb,
-            gpu: self.gpu.clone(),
+            gpu,
         })
     }
 }
@@ -95,6 +112,7 @@ pub struct DaytonaProvider {
     teardown_poll_attempts: usize,
     teardown_poll_interval: Duration,
     sessions: RwLock<HashMap<String, DaytonaSession>>,
+    seeded_fallbacks: RwLock<HashMap<String, (WorkloadMode, ResourceSpec)>>,
 }
 
 impl std::fmt::Debug for DaytonaProvider {
@@ -163,6 +181,7 @@ impl DaytonaProvider {
             teardown_poll_attempts: DEFAULT_TEARDOWN_POLL_ATTEMPTS,
             teardown_poll_interval: DEFAULT_TEARDOWN_POLL_INTERVAL,
             sessions: RwLock::new(HashMap::new()),
+            seeded_fallbacks: RwLock::new(HashMap::new()),
         }
     }
 
@@ -279,7 +298,15 @@ impl DaytonaProvider {
             return Ok(existing);
         }
 
-        let fallback_resources = ResourceSpec::default();
+        let seeded = self
+            .seeded_fallbacks
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(sandbox_id)
+            .cloned();
+        let fallback_mode = seeded.as_ref().map(|(m, _)| *m).unwrap_or(fallback_mode);
+        let fallback_resources = seeded.as_ref().map(|(_, r)| r.clone()).unwrap_or_default();
+        let fallback_gpu = seeded.as_ref().and_then(|(_, r)| r.gpu.as_ref());
         let url = format!("{api_base}/sandbox/{sandbox_id}");
         let response = self
             .http
@@ -335,14 +362,14 @@ impl DaytonaProvider {
             parsed.disk,
             parsed.gpu,
             parsed.gpu_type.as_deref(),
-            None,
+            fallback_gpu,
         );
-        let observed_resources = parsed_partial.resolve();
+        let observed_resources = parsed_partial.resolve(fallback_gpu);
         let mut metered_resources = observed_resources
             .clone()
             .unwrap_or_else(|| fallback_resources.clone());
-        if metered_resources.gpu.is_none() {
-            metered_resources.gpu = parsed_partial.gpu.clone();
+        if let Some(explicit) = &parsed_partial.gpu {
+            metered_resources.gpu = explicit.clone();
         }
 
         let recovered = DaytonaSession {
@@ -356,10 +383,13 @@ impl DaytonaProvider {
 
         let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = guard.get_mut(sandbox_id) {
+            let fb_gpu = existing.resources.gpu.clone();
             existing.partial_resources.merge_from(parsed_partial);
-            if let Some(obs) = existing.partial_resources.resolve() {
+            if let Some(obs) = existing.partial_resources.resolve(fb_gpu.as_ref()) {
                 existing.observed_resources = Some(obs.clone());
                 existing.resources = obs;
+            } else if let Some(ref explicit) = existing.partial_resources.gpu {
+                existing.resources.gpu = explicit.clone();
             }
             if existing.toolbox_base_url.is_none() {
                 existing.toolbox_base_url = toolbox_base_url;
@@ -527,6 +557,45 @@ fn daytona_gpu_type_to_canonical(raw: &str) -> Option<&'static str> {
     }
 }
 
+fn daytona_observed_gpu_satisfies_request(
+    req_gpu: &GpuSpec,
+    observed_count: Option<u32>,
+    observed_types: Option<&[String]>,
+) -> bool {
+    if let Some(count) = observed_count {
+        if count < req_gpu.count {
+            return false;
+        }
+    }
+    if let Some(types) = observed_types.filter(|list| list.iter().any(|s| !s.trim().is_empty())) {
+        match types.iter().find_map(|s| daytona_gpu_type_to_canonical(s)) {
+            Some(obs_canon) => {
+                if let Some(ref wanted) = req_gpu.model {
+                    if canonicalize_gpu_model(wanted) != obs_canon {
+                        return false;
+                    }
+                }
+                if let (Some(req_vram), Some(obs_vram)) =
+                    (req_gpu.min_vram_gb, known_gpu_model_vram_gb(obs_canon))
+                {
+                    if obs_vram < req_vram {
+                        return false;
+                    }
+                }
+            }
+            None => {
+                // Unrecognized upstream `gpuType` strings are scrubbed and fall back to the
+                // canonical requested SKU when `observed_count` positively confirmed GPU allocation;
+                // if `observed_count` was also absent, fail closed.
+                if observed_count.is_none() {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn parse_partial_daytona_resources(
     cpu: Option<f64>,
@@ -554,19 +623,20 @@ fn parse_partial_daytona_resources(
     let observed_model = gpu_types
         .and_then(|list| list.iter().find_map(|s| daytona_gpu_type_to_canonical(s)))
         .map(str::to_string);
-    let parsed_gpu = match (gpu_count.filter(|&c| c > 0), observed_model, fallback_gpu) {
-        (Some(count), model_opt, fb) => Some(GpuSpec {
-            model: model_opt.or_else(|| fb.and_then(|g| g.model.clone())),
+    let parsed_gpu = match gpu_count {
+        Some(0) => Some(None),
+        Some(count) => Some(Some(GpuSpec {
+            model: observed_model.or_else(|| fallback_gpu.and_then(|g| g.model.clone())),
             count,
-            min_vram_gb: fb.and_then(|g| g.min_vram_gb),
+            min_vram_gb: fallback_gpu.and_then(|g| g.min_vram_gb),
+        })),
+        None => observed_model.map(|model| {
+            Some(GpuSpec {
+                model: Some(model),
+                count: fallback_gpu.map(|g| g.count).unwrap_or(1),
+                min_vram_gb: fallback_gpu.and_then(|g| g.min_vram_gb),
+            })
         }),
-        (None, Some(model), fb) => Some(GpuSpec {
-            model: Some(model),
-            count: fb.map(|g| g.count).unwrap_or(1),
-            min_vram_gb: fb.and_then(|g| g.min_vram_gb),
-        }),
-        (None, None, Some(fb)) => Some(fb.clone()),
-        (None, None, None) => None,
     };
     PartialDaytonaResources {
         vcpu: parsed_cpu,
@@ -592,6 +662,15 @@ fn map_daytona_state(raw: Option<&str>) -> SandboxState {
 impl SandboxProvider for DaytonaProvider {
     fn capabilities(&self) -> &CapabilityDescriptor {
         &self.capabilities
+    }
+
+    fn seed_known_sandbox(&self, sandbox_id: &str, mode: WorkloadMode, resources: &ResourceSpec) {
+        if is_valid_sandbox_id(sandbox_id) {
+            self.seeded_fallbacks
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(sandbox_id.to_string(), (mode, resources.clone()));
+        }
     }
 
     async fn create(
@@ -737,6 +816,34 @@ impl SandboxProvider for DaytonaProvider {
             .map(|u| u.trim().trim_end_matches('/').to_string())
             .filter(|u| !u.is_empty());
 
+        if let Some(ref req_gpu) = allocated_gpu {
+            if !daytona_observed_gpu_satisfies_request(
+                req_gpu,
+                created.gpu,
+                created.gpu_type.as_deref(),
+            ) {
+                let del_url = format!("{api_base}/sandbox/{}", created.id);
+                let _ = self
+                    .http
+                    .delete(&del_url)
+                    .bearer_auth(&api_key)
+                    .send()
+                    .await;
+                let err = HourglassError::provider(
+                    PROVIDER_ID,
+                    FailureCode::CapabilityUnsatisfied,
+                    DiagnosticStep::Provision,
+                );
+                return Err(self.attach_failure_receipt(
+                    err,
+                    Some(created.id),
+                    req.mode,
+                    operation,
+                    &requested_resources,
+                ));
+            }
+        }
+
         let created_partial = parse_partial_daytona_resources(
             created.cpu,
             created.memory_mb,
@@ -747,12 +854,12 @@ impl SandboxProvider for DaytonaProvider {
             created.gpu_type.as_deref(),
             allocated_gpu.as_ref(),
         );
-        let observed_resources = created_partial.resolve();
+        let observed_resources = created_partial.resolve(allocated_gpu.as_ref());
         let mut metered_resources = observed_resources
             .clone()
             .unwrap_or_else(|| requested_resources.clone());
-        if metered_resources.gpu.is_none() {
-            metered_resources.gpu = created_partial.gpu.clone();
+        if let Some(explicit) = &created_partial.gpu {
+            metered_resources.gpu = explicit.clone();
         }
         let provision_ms = elapsed_ms(started).max(1);
         self.sessions
@@ -853,6 +960,7 @@ impl SandboxProvider for DaytonaProvider {
                 .await?
             }
         };
+        let resources_spec = session.resources.clone();
 
         let payload = DaytonaProcessExecRequest {
             command: argv_to_posix_command(&req.argv, None),
@@ -986,6 +1094,7 @@ impl SandboxProvider for DaytonaProvider {
                 .await?
             }
         };
+        let resources_spec = session.resources.clone();
 
         let effective_toolbox = session.toolbox_base_url.as_deref().unwrap_or(&toolbox_base);
         let encoded_path = percent_encode_component(&canonical_path);
@@ -1103,6 +1212,7 @@ impl SandboxProvider for DaytonaProvider {
                 .await?
             }
         };
+        let resources_spec = session.resources.clone();
 
         let effective_toolbox = session.toolbox_base_url.as_deref().unwrap_or(&toolbox_base);
         let encoded_path = percent_encode_component(&canonical_path);
@@ -1186,13 +1296,21 @@ impl SandboxProvider for DaytonaProvider {
         sandbox_id: &str,
     ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError> {
         let session = self.session(sandbox_id);
+        let seeded = self
+            .seeded_fallbacks
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(sandbox_id)
+            .cloned();
         let mode = session
             .as_ref()
             .map(|s| s.mode)
+            .or_else(|| seeded.as_ref().map(|(m, _)| *m))
             .unwrap_or(WorkloadMode::Command);
         let resources_spec = session
             .as_ref()
             .map(|s| s.resources.clone())
+            .or_else(|| seeded.as_ref().map(|(_, r)| r.clone()))
             .unwrap_or_default();
 
         require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Status).map_err(
@@ -1263,6 +1381,10 @@ impl SandboxProvider for DaytonaProvider {
                 &resources_spec,
             )
         })?;
+        let fallback_gpu = session
+            .as_ref()
+            .and_then(|s| s.resources.gpu.as_ref())
+            .or_else(|| seeded.as_ref().and_then(|(_, r)| r.gpu.as_ref()));
         let parsed_partial = parse_partial_daytona_resources(
             parsed.cpu,
             parsed.memory_mb,
@@ -1271,7 +1393,7 @@ impl SandboxProvider for DaytonaProvider {
             parsed.disk,
             parsed.gpu,
             parsed.gpu_type.as_deref(),
-            session.as_ref().and_then(|s| s.resources.gpu.as_ref()),
+            fallback_gpu,
         );
         let recovered_toolbox = parsed
             .toolbox_proxy_url
@@ -1281,12 +1403,13 @@ impl SandboxProvider for DaytonaProvider {
         let (known_resources, metered_resources) = {
             let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = guard.get_mut(sandbox_id) {
+                let fb_gpu = existing.resources.gpu.clone();
                 existing.partial_resources.merge_from(parsed_partial);
-                if let Some(obs) = existing.partial_resources.resolve() {
+                if let Some(obs) = existing.partial_resources.resolve(fb_gpu.as_ref()) {
                     existing.observed_resources = Some(obs.clone());
                     existing.resources = obs;
-                } else if existing.resources.gpu.is_none() {
-                    existing.resources.gpu = existing.partial_resources.gpu.clone();
+                } else if let Some(ref explicit) = existing.partial_resources.gpu {
+                    existing.resources.gpu = explicit.clone();
                 }
                 if existing.toolbox_base_url.is_none() {
                     existing.toolbox_base_url = recovered_toolbox;
@@ -1296,10 +1419,10 @@ impl SandboxProvider for DaytonaProvider {
                     existing.resources.clone(),
                 )
             } else {
-                let obs = parsed_partial.resolve();
+                let obs = parsed_partial.resolve(fallback_gpu);
                 let mut metered = obs.clone().unwrap_or_else(|| resources_spec.clone());
-                if metered.gpu.is_none() {
-                    metered.gpu = parsed_partial.gpu.clone();
+                if let Some(ref explicit) = parsed_partial.gpu {
+                    metered.gpu = explicit.clone();
                 }
                 guard.insert(
                     sandbox_id.to_string(),
@@ -1440,13 +1563,21 @@ impl SandboxProvider for DaytonaProvider {
 
     async fn destroy(&self, sandbox_id: &str) -> Result<OutcomeEnvelope<()>, HourglassError> {
         let session = self.session(sandbox_id);
+        let seeded = self
+            .seeded_fallbacks
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(sandbox_id)
+            .cloned();
         let mode = session
             .as_ref()
             .map(|s| s.mode)
+            .or_else(|| seeded.as_ref().map(|(m, _)| *m))
             .unwrap_or(WorkloadMode::Command);
         let resources_spec = session
             .as_ref()
             .map(|s| s.resources.clone())
+            .or_else(|| seeded.as_ref().map(|(_, r)| r.clone()))
             .unwrap_or_default();
 
         require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Teardown).map_err(
@@ -1487,9 +1618,15 @@ impl SandboxProvider for DaytonaProvider {
                 )
             })?;
 
-        if response.status() == reqwest::StatusCode::NOT_FOUND && session.is_some() {
+        if response.status() == reqwest::StatusCode::NOT_FOUND
+            && (session.is_some() || seeded.is_some())
+        {
             let _ = response.bytes().await;
             self.sessions
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(sandbox_id);
+            self.seeded_fallbacks
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(sandbox_id);
@@ -1622,6 +1759,10 @@ impl SandboxProvider for DaytonaProvider {
         }
 
         self.sessions
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(sandbox_id);
+        self.seeded_fallbacks
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(sandbox_id);
@@ -2420,6 +2561,120 @@ mod tests {
                 .and_then(|r| r.gpu.as_ref())
                 .and_then(|g| g.model.as_deref()),
             Some("A100-40GB")
+        );
+    }
+
+    #[tokio::test]
+    async fn daytona_provider_rejects_and_cleans_up_underprovisioned_gpu_create_and_honors_zero_gpu_status(
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let server = MockServer::start().await;
+        let delete_calls = Arc::new(AtomicUsize::new(0));
+        let create_response = Arc::new(Mutex::new(json!({
+            "id": "dtn_under_gpu_01",
+            "state": "started",
+            "cpu": 8.0,
+            "memory": 32.0,
+            "gpu": 0
+        })));
+        let status_response = Arc::new(Mutex::new(json!({
+            "id": "dtn_gpu_resize_01",
+            "state": "started",
+            "cpu": 8.0,
+            "memory": 32.0,
+            "gpu": 0
+        })));
+
+        struct DynamicPost(Arc<Mutex<serde_json::Value>>);
+        impl Respond for DynamicPost {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                ResponseTemplate::new(201).set_body_json(self.0.lock().unwrap().clone())
+            }
+        }
+        struct DeleteCounter(Arc<AtomicUsize>);
+        impl Respond for DeleteCounter {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200)
+            }
+        }
+        struct DynamicStatus(Arc<Mutex<serde_json::Value>>);
+        impl Respond for DynamicStatus {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                ResponseTemplate::new(200).set_body_json(self.0.lock().unwrap().clone())
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path("/api/sandbox"))
+            .respond_with(DynamicPost(Arc::clone(&create_response)))
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/api/sandbox/dtn_under_gpu_01"))
+            .respond_with(DeleteCounter(Arc::clone(&delete_calls)))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/sandbox/dtn_gpu_resize_01"))
+            .respond_with(DynamicStatus(Arc::clone(&status_response)))
+            .mount(&server)
+            .await;
+
+        let provider = daytona_for(&server.uri());
+        let mut req = CreateSandboxRequest::command("nvidia/cuda:12.6.0-base-ubuntu24.04");
+        req.resources = ResourceSpec::new(8.0, 32_768).with_gpu(GpuSpec::new("H100", 2));
+
+        // 1. Explicit `gpu: 0` from upstream cleans up immediately and returns CapabilityUnsatisfied.
+        let err0 = provider.create(&req).await.unwrap_err();
+        assert_eq!(err0.failure_code(), FailureCode::CapabilityUnsatisfied);
+        assert_eq!(delete_calls.load(Ordering::SeqCst), 1);
+
+        // 2. Under-provisioned `gpu: 1` (when 2 requested) cleans up and fails closed.
+        *create_response.lock().unwrap() = json!({
+            "id": "dtn_under_gpu_01",
+            "state": "started",
+            "cpu": 8.0,
+            "memory": 32.0,
+            "gpu": 1,
+            "gpuType": ["H100"]
+        });
+        let err1 = provider.create(&req).await.unwrap_err();
+        assert_eq!(err1.failure_code(), FailureCode::CapabilityUnsatisfied);
+        assert_eq!(delete_calls.load(Ordering::SeqCst), 2);
+
+        // 3. Mismatched SKU `T4` (when `H100` requested) cleans up and fails closed.
+        *create_response.lock().unwrap() = json!({
+            "id": "dtn_under_gpu_01",
+            "state": "started",
+            "cpu": 8.0,
+            "memory": 32.0,
+            "gpu": 2,
+            "gpuType": ["T4"]
+        });
+        let err_sku = provider.create(&req).await.unwrap_err();
+        assert_eq!(err_sku.failure_code(), FailureCode::CapabilityUnsatisfied);
+        assert_eq!(delete_calls.load(Ordering::SeqCst), 3);
+
+        // 4. Valid `gpu: 2` succeeds; subsequent `status()` reporting `gpu: 0` clears `resources.gpu`.
+        *create_response.lock().unwrap() = json!({
+            "id": "dtn_gpu_resize_01",
+            "state": "started",
+            "cpu": 8.0,
+            "memory": 32.0,
+            "gpu": 2,
+            "gpuType": ["H100"]
+        });
+        provider.create(&req).await.expect("valid 2x H100 create");
+        let st_zero = provider
+            .status("dtn_gpu_resize_01")
+            .await
+            .expect("status with explicit gpu: 0");
+        assert_eq!(
+            st_zero.data.resources.as_ref().and_then(|r| r.gpu.as_ref()),
+            None,
+            "explicit upstream gpu: 0 must clear GPU allocation rather than retaining stale H100"
         );
     }
 }

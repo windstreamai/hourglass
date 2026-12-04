@@ -1367,3 +1367,136 @@ async fn cloudflare_provider_sse_and_midstream_error_scrubbing() {
 
     server_task.abort();
 }
+
+#[tokio::test]
+async fn modal_gpu_sse_midstream_error_records_elapsed_gpu_seconds_and_sku_cost() {
+    use hourglass_core::adapters::modal::ModalProvider;
+    use hourglass_core::{EnvConfigCredentialSource, GpuSpec, ResourceSpec};
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let canary = DEFAULT_CANARY_SECRET;
+    let bridge = MockServer::start().await;
+    let bridge_key = "modal_bridge_secret_999";
+
+    Mock::given(method("POST"))
+        .and(path("/v1/sandbox"))
+        .and(header("authorization", format!("Bearer {bridge_key}")))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": "sb_modal_sse_gpu_01",
+            "status": "running",
+            "cold_start": true,
+            "provision_ms": 200
+        })))
+        .mount(&bridge)
+        .await;
+
+    let sse_err = format!(
+        "event: stdout\ndata: {{\"data_b64\":\"{}\"}}\n\nevent: error\ndata: {{\"error\":\"gpu kernel failure {canary}\"}}\n\n",
+        BASE64_STANDARD.encode(b"step 1\n")
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/sandbox/sb_modal_sse_gpu_01/exec"))
+        .and(header("accept", "text/event-stream"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(60))
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse_err),
+        )
+        .mount(&bridge)
+        .await;
+
+    let mut cfg = HourglassConfig::default();
+    cfg.providers.modal.enabled = true;
+    cfg.default_strategy = hourglass_core::RoutingStrategySpec::Explicit {
+        provider: "modal".to_string(),
+    };
+    let cred_source = Arc::new(
+        EnvConfigCredentialSource::with_env_map(
+            cfg.clone(),
+            BTreeMap::from([
+                ("MODAL_SANDBOX_URL".to_string(), bridge.uri()),
+                ("MODAL_SANDBOX_API_KEY".to_string(), bridge_key.to_string()),
+            ]),
+        )
+        .unwrap(),
+    );
+    let catalog = PricingCatalog::builtin().unwrap();
+    let modal = Arc::new(ModalProvider::new(cred_source).with_pricing_catalog(catalog.clone()));
+    let ledger = Arc::new(LocalLedgerSink::in_memory().unwrap());
+    let service = Arc::new(
+        GatewayService::with_ledger_and_providers(
+            cfg,
+            catalog,
+            vec![Arc::clone(&modal) as Arc<dyn SandboxProvider>],
+            Arc::clone(&ledger),
+        )
+        .unwrap()
+        .with_streaming_backend("modal", modal),
+    );
+
+    let (base_url, server_task) =
+        spawn_test_gateway(service, GatewayAuthConfig::unauthenticated()).await;
+    let client = reqwest::Client::new();
+
+    let mut create_req = CreateSandboxApiRequest::command("nvidia/cuda:12.6.0-base-ubuntu24.04");
+    create_req.resources = ResourceSpec::new(8.0, 32_768).with_gpu(GpuSpec::new("H100", 2));
+    let created: OutcomeEnvelope<SandboxHandle> = client
+        .post(format!("{base_url}/v1/sandboxes"))
+        .json(&create_req)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created.data.sandbox_id, "sb_modal_sse_gpu_01");
+
+    let err_sse_text = client
+        .post(format!("{base_url}/v1/sandboxes/sb_modal_sse_gpu_01/exec"))
+        .header(reqwest::header::ACCEPT, "text/event-stream")
+        .json(&json!({ "argv": ["python3", "train.py"] }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!err_sse_text.contains(canary));
+    assert!(!err_sse_text.contains(bridge_key));
+
+    let mut buf = err_sse_text;
+    let frames = drain_complete_sse_frames(&mut buf);
+    assert!(
+        frames.iter().any(|f| f.event == "stdout"),
+        "expected initial stdout frame before mid-stream error"
+    );
+    let err_frame = frames
+        .iter()
+        .find(|f| f.event == "error")
+        .expect("mid-stream error SSE frame");
+    let parsed_err: ApiErrorResponse = serde_json::from_str(&err_frame.data).unwrap();
+    assert_eq!(parsed_err.failure_code, FailureCode::Provider5xx);
+    let rcpt = parsed_err
+        .receipt
+        .expect("enriched mid-stream GPU error receipt");
+    assert!(!rcpt.outcome.ok);
+    assert_eq!(rcpt.outcome.failure_code, Some(FailureCode::Provider5xx));
+    assert_eq!(rcpt.resources.vcpu, 8.0);
+    assert_eq!(rcpt.resources.memory_mb, 32_768);
+    assert_eq!(rcpt.resources.gpu_model.as_deref(), Some("H100"));
+    assert_eq!(rcpt.resources.gpu_count, Some(2));
+    assert!(
+        rcpt.resources.gpu_seconds.unwrap_or(0.0) > 0.0,
+        "expected non-zero elapsed gpu_seconds on mid-stream SSE error, got {:?}",
+        rcpt.resources.gpu_seconds
+    );
+    assert!(
+        rcpt.cost.catalog_estimated_cost_usd > 0.0,
+        "expected non-zero H100 catalog cost on mid-stream SSE error, got {}",
+        rcpt.cost.catalog_estimated_cost_usd
+    );
+
+    server_task.abort();
+}

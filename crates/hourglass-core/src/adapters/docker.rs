@@ -1143,16 +1143,48 @@ impl DockerProvider {
     }
 
     /// Applies `[providers.docker]` GPU passthrough settings (`enable_gpu`, `gpu_models`, `max_gpus`, `gpu_vram_gb`).
+    ///
+    /// Local Docker `--gpus count=<N>,capabilities=gpu` selects from the host's GPU pool without
+    /// per-SKU device UUID pinning, so `DockerProvider` only advertises a homogeneous single-SKU
+    /// pool (or an unnamed generic GPU pool). Heterogeneous `gpu_models` lists fail closed (`max_gpus = 0`).
     pub fn with_docker_config(mut self, cfg: &DockerProviderConfig) -> Self {
         if cfg.enable_gpu {
+            if cfg.max_gpus == Some(0) || cfg.gpu_vram_gb == Some(0) {
+                self.capabilities.max_gpus = 0;
+                self.capabilities.gpu_models.clear();
+                self.gpu_vram_gb = None;
+                return self;
+            }
+            let mut deduped = Vec::new();
+            for raw in &cfg.gpu_models {
+                let trimmed = raw.trim();
+                if trimmed != raw || !is_safe_gpu_model_id(trimmed) {
+                    self.capabilities.max_gpus = 0;
+                    self.capabilities.gpu_models.clear();
+                    self.gpu_vram_gb = None;
+                    return self;
+                }
+                let canon = canonicalize_gpu_model(trimmed);
+                if !deduped.contains(&canon) {
+                    deduped.push(canon);
+                }
+            }
+            if deduped.len() > 1 {
+                self.capabilities.max_gpus = 0;
+                self.capabilities.gpu_models.clear();
+                self.gpu_vram_gb = None;
+                return self;
+            }
+            if let (Some(only_sku), Some(vram)) = (deduped.first(), cfg.gpu_vram_gb) {
+                if crate::types::known_gpu_model_vram_gb(only_sku).is_some_and(|kv| vram > kv) {
+                    self.capabilities.max_gpus = 0;
+                    self.capabilities.gpu_models.clear();
+                    self.gpu_vram_gb = None;
+                    return self;
+                }
+            }
             self.capabilities.max_gpus = cfg.max_gpus.unwrap_or(1);
-            self.capabilities.gpu_models = cfg
-                .gpu_models
-                .iter()
-                .map(|m| m.trim())
-                .filter(|m| is_safe_gpu_model_id(m))
-                .map(canonicalize_gpu_model)
-                .collect();
+            self.capabilities.gpu_models = deduped;
             self.gpu_vram_gb = cfg.gpu_vram_gb.filter(|&v| v > 0);
         } else {
             self.capabilities.max_gpus = 0;
@@ -3461,5 +3493,43 @@ fi
         assert_eq!(created.receipt.resources.gpu_count, Some(1));
         assert!(created.receipt.resources.gpu_seconds.unwrap() > 0.0);
         assert_eq!(created.receipt.cost.catalog_estimated_cost_usd, 0.0);
+
+        // Heterogeneous GPU SKU lists, zero `max_gpus`, zero `gpu_vram_gb`, or VRAM > known SKU
+        // capacity must fail closed when constructing `DockerProvider::with_docker_config`.
+        for bad_cfg in [
+            DockerProviderConfig {
+                enabled: true,
+                enable_gpu: true,
+                gpu_models: vec!["RTX-4090".into(), "H100".into()],
+                max_gpus: Some(2),
+                gpu_vram_gb: None,
+            },
+            DockerProviderConfig {
+                enabled: true,
+                enable_gpu: true,
+                gpu_models: vec!["RTX-4090".into()],
+                max_gpus: Some(0),
+                gpu_vram_gb: None,
+            },
+            DockerProviderConfig {
+                enabled: true,
+                enable_gpu: true,
+                gpu_models: vec!["RTX-4090".into()],
+                max_gpus: Some(1),
+                gpu_vram_gb: Some(0),
+            },
+            DockerProviderConfig {
+                enabled: true,
+                enable_gpu: true,
+                gpu_models: vec!["RTX-4090".into()],
+                max_gpus: Some(1),
+                gpu_vram_gb: Some(48),
+            },
+        ] {
+            let disabled = make_mock_provider(rt.clone()).with_docker_config(&bad_cfg);
+            assert_eq!(disabled.capabilities().max_gpus, 0);
+            assert!(disabled.capabilities().gpu_models.is_empty());
+            assert!(!disabled.supports_request(&gpu_req));
+        }
     }
 }

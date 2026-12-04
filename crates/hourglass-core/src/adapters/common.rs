@@ -1240,6 +1240,28 @@ pub(crate) fn resolve_provider_gpu_allocation(
     operation: SandboxOperation,
     fallback_vram_gb: Option<u64>,
 ) -> Result<Option<GpuSpec>, HourglassError> {
+    resolve_provider_gpu_allocation_with_ceiling(
+        capabilities,
+        fallback_billing,
+        catalog,
+        req,
+        operation,
+        fallback_vram_gb,
+        None,
+    )
+}
+
+/// Variant of [`resolve_provider_gpu_allocation`] that also constrains GPU SKU selection and
+/// eligibility against an optional provider `ceiling` (`max_resources`).
+pub(crate) fn resolve_provider_gpu_allocation_with_ceiling(
+    capabilities: &CapabilityDescriptor,
+    fallback_billing: BillingModel,
+    catalog: Option<&PricingCatalog>,
+    req: &CreateSandboxRequest,
+    operation: SandboxOperation,
+    fallback_vram_gb: Option<u64>,
+    ceiling: Option<&ResourceSpec>,
+) -> Result<Option<GpuSpec>, HourglassError> {
     let provider_id = capabilities.provider_id.as_str();
     let requested = match resolve_requested_gpu(req) {
         Ok(None) => return Ok(None),
@@ -1270,7 +1292,7 @@ pub(crate) fn resolve_provider_gpu_allocation(
     let mut receipt_spec = req.resources.clone();
     receipt_spec.gpu = Some(requested.clone());
 
-    if !capabilities.satisfies_gpu_with_vram_hint(&requested, fallback_vram_gb) {
+    if !capabilities.satisfies_gpu_within_ceiling(&requested, fallback_vram_gb, ceiling) {
         let err = HourglassError::provider(
             provider_id,
             FailureCode::CapabilityUnsatisfied,
@@ -1292,7 +1314,8 @@ pub(crate) fn resolve_provider_gpu_allocation(
         return Err(err.with_receipt(receipt));
     }
 
-    let selected_model = capabilities.select_gpu_model_with_vram_hint(&requested, fallback_vram_gb);
+    let selected_model =
+        capabilities.select_gpu_model_within_ceiling(&requested, fallback_vram_gb, ceiling);
     Ok(Some(GpuSpec {
         model: selected_model,
         count: requested.count,
