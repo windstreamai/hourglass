@@ -1946,6 +1946,38 @@ pub fn build_cli_sink_and_state_store(
     Ok((configured_sink, store))
 }
 
+#[derive(Default)]
+struct DeferredCliReceiptSink {
+    buffered: std::sync::Mutex<Vec<Receipt>>,
+}
+
+impl DeferredCliReceiptSink {
+    fn take_all(&self) -> Vec<Receipt> {
+        std::mem::take(&mut *self.buffered.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+impl ReceiptSink for DeferredCliReceiptSink {
+    fn emit<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        receipt: &'life1 Receipt,
+    ) -> BoxFut<'async_trait, Result<(), HourglassError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        let cloned = receipt.clone();
+        Box::pin(async move {
+            self.buffered
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(cloned);
+            Ok(())
+        })
+    }
+}
+
 /// Executes an imperative `hourglass sandbox <subcommand>` against production providers.
 pub async fn run_sandbox_command(
     args: &SandboxCommandArgs,
@@ -1953,7 +1985,7 @@ pub async fn run_sandbox_command(
     catalog: &PricingCatalog,
 ) -> Result<String, HourglassError> {
     let explicit_provider = explicit_provider_from_action(&args.action);
-    let (sink, state_store) = build_cli_sink_and_state_store(config, args.ledger.as_deref())?;
+    let (real_sink, state_store) = build_cli_sink_and_state_store(config, args.ledger.as_deref())?;
     let mut explicit_slice: Vec<String> = explicit_provider.into_iter().collect();
     if let (Some(store), Some(target_id)) =
         (&state_store, target_sandbox_id_from_action(&args.action))
@@ -1965,15 +1997,23 @@ pub async fn run_sandbox_command(
         }
     }
     let providers = build_cli_providers(config, catalog, &explicit_slice, state_store.clone())?;
+    let deferred_sink = Arc::new(DeferredCliReceiptSink::default());
+    let router_sink: Arc<dyn ReceiptSink> = Arc::clone(&deferred_sink) as Arc<dyn ReceiptSink>;
 
     let router = SandboxRouter::builder()
         .providers(providers)
-        .receipt_sink(sink)
+        .receipt_sink(router_sink)
         .pricing_catalog(catalog.clone())
         .default_strategy(config.default_strategy.clone())
         .build();
 
-    run_sandbox_with_router(args, &router, state_store.as_ref()).await
+    run_sandbox_with_router_inner(
+        args,
+        &router,
+        state_store.as_ref(),
+        Some((&deferred_sink, &real_sink)),
+    )
+    .await
 }
 
 /// Executes an imperative `hourglass sandbox <subcommand>` against an assembled [`SandboxRouter`].
@@ -1982,13 +2022,26 @@ pub async fn run_sandbox_with_router(
     router: &SandboxRouter,
     state_store: Option<&CliSandboxStateStore>,
 ) -> Result<String, HourglassError> {
-    let _sandbox_lock = match (state_store, target_sandbox_id_from_action(&args.action)) {
-        (Some(store), Some(target_id)) => store.lock_sandbox(target_id).await?,
-        _ => None,
-    };
+    run_sandbox_with_router_inner(args, router, state_store, None).await
+}
 
-    if let Some(store) = state_store {
-        for rec in store.load_all().into_values() {
+async fn run_sandbox_with_router_inner(
+    args: &SandboxCommandArgs,
+    router: &SandboxRouter,
+    state_store: Option<&CliSandboxStateStore>,
+    deferred_sink: Option<(&DeferredCliReceiptSink, &Arc<dyn ReceiptSink>)>,
+) -> Result<String, HourglassError> {
+    // Phase 1: Acquire per-sandbox lock ONLY to load and hydrate state, then release immediately
+    // before awaiting network operations so a long-running `exec` never blocks `destroy`/`status`.
+    let target_id_opt = target_sandbox_id_from_action(&args.action).map(str::to_string);
+    let baseline_record = if let Some(store) = state_store {
+        let _load_lock = match target_id_opt.as_deref() {
+            Some(target_id) => store.lock_sandbox(target_id).await?,
+            None => None,
+        };
+        let all = store.load_all();
+        let baseline = target_id_opt.as_deref().and_then(|id| all.get(id)).cloned();
+        for rec in all.into_values() {
             let sid = rec.sandbox_id.clone();
             let gpu_rt = rec.gpu_runtime;
             router.register_sandbox_with_resources(
@@ -2001,7 +2054,10 @@ pub async fn run_sandbox_with_router(
                 router.seed_sandbox_gpu_runtime_state(&sid, state);
             }
         }
-    }
+        baseline
+    } else {
+        None
+    };
 
     let fallback_explicit = match router.default_strategy() {
         RoutingStrategySpec::Explicit { provider } => Some(provider.clone()),
@@ -2052,16 +2108,20 @@ pub async fn run_sandbox_with_router(
                         provider: p.trim().to_string(),
                     });
 
-            let envelope = match mode {
-                WorkloadMode::Command => router.create(&req, strategy_override.as_ref()).await?,
-                WorkloadMode::Worker => {
-                    router
-                        .spawn_worker(&req, strategy_override.as_ref())
-                        .await?
+            let envelope_res = match mode {
+                WorkloadMode::Command => router.create(&req, strategy_override.as_ref()).await,
+                WorkloadMode::Worker => router.spawn_worker(&req, strategy_override.as_ref()).await,
+            };
+            let envelope = match envelope_res {
+                Ok(env) => env,
+                Err(err) => {
+                    flush_deferred_sink(deferred_sink).await?;
+                    return Err(err);
                 }
             };
 
             if let Some(store) = state_store {
+                let _save_lock = store.lock_sandbox(&envelope.data.sandbox_id).await?;
                 let provisioned_gpu = envelope
                     .receipt
                     .resources
@@ -2090,6 +2150,7 @@ pub async fn run_sandbox_with_router(
                     gpu_runtime,
                 });
             }
+            flush_deferred_sink(deferred_sink).await?;
 
             format_outcome_envelope(&envelope, args.format)
         }
@@ -2105,7 +2166,7 @@ pub async fn run_sandbox_with_router(
                 exec_args.provider.as_deref(),
                 fallback_explicit.as_deref(),
             );
-            let envelope = match target_provider {
+            let mut envelope = match target_provider {
                 Some(provider_id) => {
                     router
                         .exec_on(&provider_id, &exec_args.sandbox_id, &req)
@@ -2113,7 +2174,18 @@ pub async fn run_sandbox_with_router(
                 }
                 None => router.exec(&exec_args.sandbox_id, &req).await,
             };
-            sync_persisted_sandbox_resources(state_store, router, &exec_args.sandbox_id);
+            reconcile_and_persist_cli_op(
+                state_store,
+                router,
+                &exec_args.sandbox_id,
+                baseline_record.as_ref(),
+                false,
+                false,
+                false,
+                reconcile_target(&mut envelope),
+                deferred_sink,
+            )
+            .await?;
             let envelope = envelope?;
             let cli_env = envelope.map(CliExecOutputData::from);
             format_outcome_envelope(&cli_env, args.format)
@@ -2143,7 +2215,7 @@ pub async fn run_sandbox_with_router(
                 write_args.provider.as_deref(),
                 fallback_explicit.as_deref(),
             );
-            let envelope = match target_provider {
+            let mut envelope = match target_provider {
                 Some(provider_id) => {
                     router
                         .write_file_on(&provider_id, &write_args.sandbox_id, &req)
@@ -2151,7 +2223,18 @@ pub async fn run_sandbox_with_router(
                 }
                 None => router.write_file(&write_args.sandbox_id, &req).await,
             };
-            sync_persisted_sandbox_resources(state_store, router, &write_args.sandbox_id);
+            reconcile_and_persist_cli_op(
+                state_store,
+                router,
+                &write_args.sandbox_id,
+                baseline_record.as_ref(),
+                false,
+                false,
+                false,
+                reconcile_target(&mut envelope),
+                deferred_sink,
+            )
+            .await?;
             let envelope = envelope?;
             let cli_env = envelope.map(|()| CliFileWriteAck {
                 path: write_args.path.clone(),
@@ -2166,7 +2249,7 @@ pub async fn run_sandbox_with_router(
                 read_args.provider.as_deref(),
                 fallback_explicit.as_deref(),
             );
-            let envelope = match target_provider {
+            let mut envelope = match target_provider {
                 Some(provider_id) => {
                     router
                         .read_file_on(&provider_id, &read_args.sandbox_id, &read_args.path)
@@ -2178,7 +2261,18 @@ pub async fn run_sandbox_with_router(
                         .await
                 }
             };
-            sync_persisted_sandbox_resources(state_store, router, &read_args.sandbox_id);
+            reconcile_and_persist_cli_op(
+                state_store,
+                router,
+                &read_args.sandbox_id,
+                baseline_record.as_ref(),
+                false,
+                false,
+                false,
+                reconcile_target(&mut envelope),
+                deferred_sink,
+            )
+            .await?;
             let envelope = envelope?;
             if let Some(host_out) = &read_args.output {
                 if let Some(parent) = host_out.parent() {
@@ -2200,7 +2294,7 @@ pub async fn run_sandbox_with_router(
                 target_args.provider.as_deref(),
                 fallback_explicit.as_deref(),
             );
-            let envelope = match target_provider {
+            let mut envelope = match target_provider {
                 Some(provider_id) => {
                     router
                         .status_on(&provider_id, &target_args.sandbox_id)
@@ -2208,7 +2302,21 @@ pub async fn run_sandbox_with_router(
                 }
                 None => router.status(&target_args.sandbox_id).await,
             };
-            sync_persisted_sandbox_resources(state_store, router, &target_args.sandbox_id);
+            let observed_running = envelope
+                .as_ref()
+                .is_ok_and(|env| env.data.state == SandboxState::Running);
+            reconcile_and_persist_cli_op(
+                state_store,
+                router,
+                &target_args.sandbox_id,
+                baseline_record.as_ref(),
+                false,
+                true,
+                observed_running,
+                reconcile_target(&mut envelope),
+                deferred_sink,
+            )
+            .await?;
             let envelope = envelope?;
             format_outcome_envelope(&envelope, args.format)
         }
@@ -2219,11 +2327,22 @@ pub async fn run_sandbox_with_router(
                 target_args.provider.as_deref(),
                 fallback_explicit.as_deref(),
             );
-            let envelope = match target_provider {
+            let mut envelope = match target_provider {
                 Some(provider_id) => router.drain_on(&provider_id, &target_args.sandbox_id).await,
                 None => router.drain(&target_args.sandbox_id).await,
             };
-            sync_persisted_sandbox_resources(state_store, router, &target_args.sandbox_id);
+            reconcile_and_persist_cli_op(
+                state_store,
+                router,
+                &target_args.sandbox_id,
+                baseline_record.as_ref(),
+                false,
+                true,
+                false,
+                reconcile_target(&mut envelope),
+                deferred_sink,
+            )
+            .await?;
             let envelope = envelope?;
             format_outcome_envelope(&envelope, args.format)
         }
@@ -2234,17 +2353,28 @@ pub async fn run_sandbox_with_router(
                 target_args.provider.as_deref(),
                 fallback_explicit.as_deref(),
             );
-            let envelope = match target_provider {
+            let mut envelope = match target_provider {
                 Some(provider_id) => {
                     router
                         .destroy_on(&provider_id, &target_args.sandbox_id)
-                        .await?
+                        .await
                 }
-                None => router.destroy(&target_args.sandbox_id).await?,
+                None => router.destroy(&target_args.sandbox_id).await,
             };
-            if let Some(store) = state_store {
-                store.remove(&target_args.sandbox_id);
-            }
+            let destroy_ok = envelope.is_ok();
+            reconcile_and_persist_cli_op(
+                state_store,
+                router,
+                &target_args.sandbox_id,
+                baseline_record.as_ref(),
+                destroy_ok,
+                false,
+                false,
+                reconcile_target(&mut envelope),
+                deferred_sink,
+            )
+            .await?;
+            let envelope = envelope?;
             let cli_env = envelope.map(|()| CliDestroyAck {
                 sandbox_id: target_args.sandbox_id.clone(),
                 destroyed: true,
@@ -2254,32 +2384,257 @@ pub async fn run_sandbox_with_router(
     }
 }
 
-fn sync_persisted_sandbox_resources(
+enum ReconcileReceiptTarget<'a> {
+    Ok(&'a mut Receipt),
+    Err(&'a mut HourglassError),
+}
+
+impl ReconcileReceiptTarget<'_> {
+    fn apply(
+        &mut self,
+        catalog: Option<&PricingCatalog>,
+        spec_override: Option<&ResourceSpec>,
+        duration_us: u64,
+    ) {
+        match self {
+            Self::Ok(rcpt) => {
+                apply_reconciled_duration_us(rcpt, catalog, spec_override, duration_us);
+            }
+            Self::Err(err) => {
+                if let Some(mut rcpt) = err.receipt().cloned() {
+                    apply_reconciled_duration_us(&mut rcpt, catalog, spec_override, duration_us);
+                    **err = err.clone().with_receipt(rcpt);
+                }
+            }
+        }
+    }
+}
+
+fn reconcile_target<T>(
+    envelope: &mut Result<OutcomeEnvelope<T>, HourglassError>,
+) -> ReconcileReceiptTarget<'_> {
+    match envelope {
+        Ok(env) => ReconcileReceiptTarget::Ok(&mut env.receipt),
+        Err(err) => ReconcileReceiptTarget::Err(err),
+    }
+}
+
+async fn flush_deferred_sink(
+    deferred_sink: Option<(&DeferredCliReceiptSink, &Arc<dyn ReceiptSink>)>,
+) -> Result<(), HourglassError> {
+    if let Some((deferred, real_sink)) = deferred_sink {
+        for rcpt in deferred.take_all() {
+            real_sink.emit(&rcpt).await?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn reconcile_and_persist_cli_op(
     state_store: Option<&CliSandboxStateStore>,
     router: &SandboxRouter,
     sandbox_id: &str,
+    baseline: Option<&PersistedSandboxRecord>,
+    is_destroy_success: bool,
+    authoritative_status_or_drain: bool,
+    observed_running_status: bool,
+    mut outcome_receipt: ReconcileReceiptTarget<'_>,
+    deferred_sink: Option<(&DeferredCliReceiptSink, &Arc<dyn ReceiptSink>)>,
+) -> Result<(), HourglassError> {
+    let mut deferred_receipts = deferred_sink
+        .as_ref()
+        .map(|(d, _)| d.take_all())
+        .unwrap_or_default();
+
+    if let Some(store) = state_store {
+        let _reconcile_lock = store.lock_sandbox(sandbox_id).await?;
+        let live = store.get(sandbox_id);
+        let local_res = router.sandbox_resources(sandbox_id);
+        let local_rt = router.sandbox_gpu_runtime_state(sandbox_id).or_else(|| {
+            let pid = baseline
+                .map(|b| b.provider_id.as_str())
+                .or_else(|| live.as_ref().map(|l| l.provider_id.as_str()))?;
+            router.provider(pid)?.current_gpu_runtime_state(sandbox_id)
+        });
+
+        if live.as_ref() == baseline {
+            // Uncontended path: no concurrent CLI invocation mutated `sandbox_id`.
+            if is_destroy_success {
+                store.remove(sandbox_id);
+            } else if let Some(mut rec) = live {
+                let mut dirty = false;
+                if let Some(latest) = local_res {
+                    if rec.resources != latest {
+                        rec.resources = latest;
+                        dirty = true;
+                    }
+                }
+                if let Some(latest_rt) = local_rt {
+                    if rec.gpu_runtime != Some(latest_rt) {
+                        rec.gpu_runtime = Some(latest_rt);
+                        dirty = true;
+                    }
+                }
+                if dirty {
+                    let _ = store.upsert(rec);
+                }
+            }
+        } else if baseline.is_some() && live.is_none() {
+            // Concurrent `destroy` completed while this operation was in flight: suppress post-destroy
+            // runtime charges and leave `cli_sandboxes.json` deleted.
+            outcome_receipt.apply(router.pricing_catalog(), None, 0);
+            for rcpt in &mut deferred_receipts {
+                if rcpt.sandbox_id.as_deref() == Some(sandbox_id) {
+                    apply_reconciled_duration_us(rcpt, router.pricing_catalog(), None, 0);
+                }
+            }
+        } else if let Some(mut live_rec) = live {
+            let base_rt = baseline.and_then(|b| b.gpu_runtime);
+            match (base_rt, live_rec.gpu_runtime, local_rt) {
+                (Some(b_rt), Some(lv_rt), Some(loc_rt)) => {
+                    if !lv_rt.active || lv_rt.destroyed || lv_rt.generation != b_rt.generation {
+                        outcome_receipt.apply(
+                            router.pricing_catalog(),
+                            Some(&live_rec.resources),
+                            0,
+                        );
+                        for rcpt in &mut deferred_receipts {
+                            if rcpt.sandbox_id.as_deref() == Some(sandbox_id) {
+                                apply_reconciled_duration_us(
+                                    rcpt,
+                                    router.pricing_catalog(),
+                                    Some(&live_rec.resources),
+                                    0,
+                                );
+                            }
+                        }
+                        if is_destroy_success {
+                            store.remove(sandbox_id);
+                        } else if observed_running_status && !lv_rt.destroyed {
+                            live_rec.gpu_runtime = Some(GpuRuntimeStateSnapshot {
+                                created_at_epoch_us: loc_rt.created_at_epoch_us,
+                                settled_runtime_us: lv_rt.settled_runtime_us,
+                                ttl_secs: lv_rt.ttl_secs.or(loc_rt.ttl_secs),
+                                active: true,
+                                destroyed: false,
+                                generation: lv_rt.generation.saturating_add(1),
+                            });
+                            if let Some(obs) = local_res {
+                                live_rec.resources = obs;
+                            }
+                            let _ = store.upsert(live_rec);
+                        }
+                    } else {
+                        let delta_us = loc_rt
+                            .settled_runtime_us
+                            .saturating_sub(lv_rt.settled_runtime_us);
+                        let eff_spec = if authoritative_status_or_drain {
+                            local_res.as_ref().unwrap_or(&live_rec.resources)
+                        } else {
+                            &live_rec.resources
+                        };
+                        outcome_receipt.apply(router.pricing_catalog(), Some(eff_spec), delta_us);
+                        for rcpt in &mut deferred_receipts {
+                            if rcpt.sandbox_id.as_deref() == Some(sandbox_id) {
+                                apply_reconciled_duration_us(
+                                    rcpt,
+                                    router.pricing_catalog(),
+                                    Some(eff_spec),
+                                    delta_us,
+                                );
+                            }
+                        }
+                        if is_destroy_success {
+                            store.remove(sandbox_id);
+                        } else {
+                            let merged_settled =
+                                loc_rt.settled_runtime_us.max(lv_rt.settled_runtime_us);
+                            let merged_active = loc_rt.active && lv_rt.active;
+                            let merged_gen = if !merged_active && lv_rt.active {
+                                lv_rt.generation.saturating_add(1)
+                            } else {
+                                lv_rt.generation
+                            };
+                            live_rec.gpu_runtime = Some(GpuRuntimeStateSnapshot {
+                                created_at_epoch_us: lv_rt
+                                    .created_at_epoch_us
+                                    .or(loc_rt.created_at_epoch_us),
+                                settled_runtime_us: merged_settled,
+                                ttl_secs: lv_rt.ttl_secs.or(loc_rt.ttl_secs),
+                                active: merged_active,
+                                destroyed: loc_rt.destroyed || lv_rt.destroyed,
+                                generation: merged_gen,
+                            });
+                            if authoritative_status_or_drain {
+                                if let Some(obs) = local_res {
+                                    live_rec.resources = obs;
+                                }
+                            }
+                            let _ = store.upsert(live_rec);
+                        }
+                    }
+                }
+                _ => {
+                    if is_destroy_success {
+                        store.remove(sandbox_id);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some((_, real_sink)) = deferred_sink {
+        for rcpt in deferred_receipts {
+            real_sink.emit(&rcpt).await?;
+        }
+    }
+    Ok(())
+}
+
+fn apply_reconciled_duration_us(
+    rcpt: &mut Receipt,
+    catalog: Option<&PricingCatalog>,
+    spec_override: Option<&ResourceSpec>,
+    duration_us: u64,
 ) {
-    let Some(store) = state_store else {
-        return;
-    };
-    let Some(mut persisted) = store.get(sandbox_id) else {
-        return;
-    };
-    let mut dirty = false;
-    if let Some(latest) = router.sandbox_resources(sandbox_id) {
-        if persisted.resources != latest {
-            persisted.resources = latest;
-            dirty = true;
+    let secs = (duration_us as f64) / 1_000_000.0;
+    if let Some(spec) = spec_override {
+        match &spec.gpu {
+            Some(gpu) if gpu.is_valid() => {
+                rcpt.resources.gpu_model = gpu.model.as_deref().map(canonicalize_gpu_model);
+                rcpt.resources.gpu_count = Some(gpu.count);
+                rcpt.resources.gpu_seconds = Some((gpu.count as f64) * secs);
+            }
+            _ => {
+                rcpt.resources.gpu_model = None;
+                rcpt.resources.gpu_count = None;
+                rcpt.resources.gpu_seconds = None;
+            }
+        }
+        if rcpt.cost.billing_model == BillingModel::Uptime {
+            rcpt.resources.vcpu = spec.vcpu;
+            rcpt.resources.memory_mb = spec.memory_mb;
+            rcpt.resources.vcpu_seconds = spec.vcpu * secs;
+            rcpt.resources.memory_gb_seconds = ((spec.memory_mb as f64) / 1024.0) * secs;
+            rcpt.resources.disk_gb_seconds = spec.disk_mb.map(|mb| ((mb as f64) / 1024.0) * secs);
+        }
+    } else {
+        if let Some(count) = rcpt.resources.gpu_count {
+            rcpt.resources.gpu_seconds = Some((count as f64) * secs);
+        }
+        if rcpt.cost.billing_model == BillingModel::Uptime {
+            rcpt.resources.vcpu_seconds = rcpt.resources.vcpu * secs;
+            rcpt.resources.memory_gb_seconds = ((rcpt.resources.memory_mb as f64) / 1024.0) * secs;
+            if rcpt.resources.disk_gb_seconds.is_some() && duration_us == 0 {
+                rcpt.resources.disk_gb_seconds = Some(0.0);
+            }
         }
     }
-    if let Some(latest_gpu_rt) = router.sandbox_gpu_runtime_state(sandbox_id) {
-        if persisted.gpu_runtime != Some(latest_gpu_rt) {
-            persisted.gpu_runtime = Some(latest_gpu_rt);
-            dirty = true;
+    if let Some(cat) = catalog {
+        if let Some(card) = cat.providers.get(&rcpt.provider) {
+            rcpt.cost.catalog_estimated_cost_usd = card.estimate_cost_usd(&rcpt.resources);
         }
-    }
-    if dirty {
-        let _ = store.upsert(persisted);
     }
 }
 
@@ -2900,5 +3255,277 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].len(), 73);
         assert!(entries[0].starts_with("sbx_") && entries[0].ends_with(".lock"));
+    }
+
+    #[tokio::test]
+    async fn concurrent_cli_destroy_is_not_blocked_by_inflight_exec_and_reconciles_gpu_seconds() {
+        const MODAL_KEY: &str = "hg_modal_cli_concurrency_key_99";
+
+        let server = MockServer::start().await;
+        let exec_entered = Arc::new(tokio::sync::Notify::new());
+
+        // Scenario 1: Slow `exec` (350ms) on `sb_modal_conc_1` must NOT block concurrent `destroy`,
+        // and when `exec` finishes after `destroy`, its reconciled receipt emits `gpu_seconds == 0.0`.
+        Mock::given(method("POST"))
+            .and(path("/v1/sandbox"))
+            .and(bearer_token(MODAL_KEY))
+            .respond_with({
+                let seq = std::sync::atomic::AtomicUsize::new(0);
+                move |_req: &WireRequest| {
+                    let n = seq.fetch_add(1, Ordering::SeqCst) + 1;
+                    ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                        "id": format!("sb_modal_conc_{n}"),
+                        "status": "running",
+                        "cold_start": false,
+                        "provision_ms": 10
+                    }))
+                }
+            })
+            .mount(&server)
+            .await;
+
+        let exec_entered_hook = Arc::clone(&exec_entered);
+        Mock::given(method("POST"))
+            .and(path("/v1/sandbox/sb_modal_conc_1/exec"))
+            .and(bearer_token(MODAL_KEY))
+            .respond_with(move |_req: &WireRequest| {
+                exec_entered_hook.notify_waiters();
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(350))
+                    .set_body_json(serde_json::json!({
+                        "exit_code": 0,
+                        "stdout_b64": BASE64_STANDARD.encode(b"slow-done"),
+                        "stderr_b64": "",
+                        "exec_ms": 350
+                    }))
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("DELETE"))
+            .and(path("/v1/sandbox/sb_modal_conc_1"))
+            .and(bearer_token(MODAL_KEY))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "teardown_ms": 5
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // Scenario 2: Concurrent `exec` (60ms) and `destroy` (160ms) on `sb_modal_conc_2` both start
+        // from the same persisted baseline (`settled == 0`), `exec` finishes first, and `destroy`
+        // reconciles against `exec`'s persisted runtime without double-charging `exec`'s slice.
+        let exec2_entered = Arc::new(tokio::sync::Notify::new());
+        let exec2_entered_hook = Arc::clone(&exec2_entered);
+        Mock::given(method("POST"))
+            .and(path("/v1/sandbox/sb_modal_conc_2/exec"))
+            .and(bearer_token(MODAL_KEY))
+            .respond_with(move |_req: &WireRequest| {
+                exec2_entered_hook.notify_waiters();
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(60))
+                    .set_body_json(serde_json::json!({
+                        "exit_code": 0,
+                        "stdout_b64": BASE64_STANDARD.encode(b"fast-done"),
+                        "stderr_b64": "",
+                        "exec_ms": 60
+                    }))
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("DELETE"))
+            .and(path("/v1/sandbox/sb_modal_conc_2"))
+            .and(bearer_token(MODAL_KEY))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(160))
+                    .set_body_json(serde_json::json!({ "teardown_ms": 5 })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let ledger_path = tmp.path().join("conc_cli.db");
+        let catalog = PricingCatalog::builtin().unwrap();
+        let uri = server.uri();
+
+        let run_fresh_cli = |args: SandboxCommandArgs| {
+            let ledger_path = ledger_path.clone();
+            let catalog = catalog.clone();
+            let uri = uri.clone();
+            async move {
+                let mut cfg = HourglassConfig::default();
+                cfg.providers.modal.enabled = true;
+                let env_map = BTreeMap::from([
+                    ("MODAL_SANDBOX_URL".to_string(), uri),
+                    ("MODAL_SANDBOX_API_KEY".to_string(), MODAL_KEY.to_string()),
+                ]);
+                let creds: Arc<dyn CredentialSource> =
+                    Arc::new(EnvConfigCredentialSource::with_env_map(cfg, env_map).unwrap());
+                let modal: Arc<dyn SandboxProvider> =
+                    Arc::new(ModalProvider::new(creds).with_pricing_catalog(catalog.clone()));
+                let real_sink: Arc<dyn ReceiptSink> =
+                    Arc::new(LocalLedgerSink::open(&ledger_path).unwrap());
+                let store = CliSandboxStateStore::from_ledger_path(&ledger_path).unwrap();
+                let deferred = Arc::new(DeferredCliReceiptSink::default());
+                let router = SandboxRouter::builder()
+                    .providers([modal])
+                    .receipt_sink(Arc::clone(&deferred) as Arc<dyn ReceiptSink>)
+                    .pricing_catalog(catalog)
+                    .default_strategy(RoutingStrategySpec::Explicit {
+                        provider: "modal".to_string(),
+                    })
+                    .build();
+                run_sandbox_with_router_inner(
+                    &args,
+                    &router,
+                    Some(&store),
+                    Some((&deferred, &real_sink)),
+                )
+                .await
+            }
+        };
+
+        let make_create_args = || SandboxCommandArgs {
+            format: EnvelopeOutputFormat::Json,
+            ledger: None,
+            action: SandboxSubcommand::Create(SandboxCreateArgs {
+                provider: Some("modal".to_string()),
+                mode: CliWorkloadMode::Command,
+                image: "nvidia/cuda:12.4.1-base-ubuntu22.04".to_string(),
+                entrypoint: Vec::new(),
+                env_vars: Vec::new(),
+                egress: CliEgressMode::None,
+                egress_allowlist: Vec::new(),
+                vcpu: 4.0,
+                memory_mb: 16_384,
+                ttl_secs: 300,
+                drain_grace_secs: None,
+                min_isolation: None,
+                os: None,
+                gpu: Some("H100:2".to_string()),
+                min_vram_gb: None,
+            }),
+        };
+
+        // --- Run Scenario 1 ---
+        let create1_json = run_fresh_cli(make_create_args()).await.expect("create #1");
+        let created1: OutcomeEnvelope<SandboxHandle> = serde_json::from_str(&create1_json).unwrap();
+        assert_eq!(created1.data.sandbox_id, "sb_modal_conc_1");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let exec1_wait = exec_entered.notified();
+        let exec1_fut = tokio::spawn(run_fresh_cli(SandboxCommandArgs {
+            format: EnvelopeOutputFormat::Json,
+            ledger: None,
+            action: SandboxSubcommand::Exec(SandboxExecArgs {
+                sandbox_id: "sb_modal_conc_1".to_string(),
+                provider: None,
+                cwd: None,
+                env_vars: Vec::new(),
+                timeout_ms: None,
+                argv: vec!["sleep".to_string(), "1".to_string()],
+            }),
+        }));
+        exec1_wait.await;
+
+        // `exec` is now mid-flight (350ms HTTP delay). Concurrent `destroy` must complete well
+        // before `exec` finishes, proving `lock_sandbox` is NOT held across network I/O.
+        let destroy1_json = tokio::time::timeout(
+            Duration::from_millis(180),
+            run_fresh_cli(SandboxCommandArgs {
+                format: EnvelopeOutputFormat::Json,
+                ledger: None,
+                action: SandboxSubcommand::Destroy(SandboxTargetArgs {
+                    sandbox_id: "sb_modal_conc_1".to_string(),
+                    provider: None,
+                }),
+            }),
+        )
+        .await
+        .expect("concurrent CLI destroy must not block on in-flight exec")
+        .expect("destroy #1");
+        let destroy1_env: OutcomeEnvelope<CliDestroyAck> =
+            serde_json::from_str(&destroy1_json).unwrap();
+        assert!(destroy1_env.data.destroyed);
+        assert!(destroy1_env.receipt.resources.gpu_seconds.unwrap() > 0.0);
+
+        let exec1_json = exec1_fut.await.unwrap().expect("exec #1");
+        let exec1_env: OutcomeEnvelope<CliExecOutputData> =
+            serde_json::from_str(&exec1_json).unwrap();
+        assert_eq!(exec1_env.receipt.resources.gpu_seconds, Some(0.0));
+
+        let store = CliSandboxStateStore::from_ledger_path(&ledger_path).unwrap();
+        assert!(store.get("sb_modal_conc_1").is_none());
+
+        // --- Run Scenario 2 (`exec` finishes BEFORE `destroy`, both starting from same baseline) ---
+        let create2_started = Instant::now();
+        let create2_json = run_fresh_cli(make_create_args()).await.expect("create #2");
+        let created2: OutcomeEnvelope<SandboxHandle> = serde_json::from_str(&create2_json).unwrap();
+        assert_eq!(created2.data.sandbox_id, "sb_modal_conc_2");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let exec2_wait = exec2_entered.notified();
+        let exec2_fut = tokio::spawn(run_fresh_cli(SandboxCommandArgs {
+            format: EnvelopeOutputFormat::Json,
+            ledger: None,
+            action: SandboxSubcommand::Exec(SandboxExecArgs {
+                sandbox_id: "sb_modal_conc_2".to_string(),
+                provider: None,
+                cwd: None,
+                env_vars: Vec::new(),
+                timeout_ms: None,
+                argv: vec!["echo".to_string(), "fast".to_string()],
+            }),
+        }));
+        exec2_wait.await;
+
+        // Launch `destroy` while `exec` is still in flight (so `destroy` loads `settled == 0`).
+        let destroy2_fut = tokio::spawn(run_fresh_cli(SandboxCommandArgs {
+            format: EnvelopeOutputFormat::Json,
+            ledger: None,
+            action: SandboxSubcommand::Destroy(SandboxTargetArgs {
+                sandbox_id: "sb_modal_conc_2".to_string(),
+                provider: None,
+            }),
+        }));
+
+        let exec2_json = exec2_fut.await.unwrap().expect("exec #2");
+        let destroy2_json = destroy2_fut.await.unwrap().expect("destroy #2");
+        let wall_secs = create2_started.elapsed().as_secs_f64();
+
+        let exec2_env: OutcomeEnvelope<CliExecOutputData> =
+            serde_json::from_str(&exec2_json).unwrap();
+        let destroy2_env: OutcomeEnvelope<CliDestroyAck> =
+            serde_json::from_str(&destroy2_json).unwrap();
+        let exec2_gpu = exec2_env.receipt.resources.gpu_seconds.unwrap();
+        let destroy2_gpu = destroy2_env.receipt.resources.gpu_seconds.unwrap();
+        assert!(exec2_gpu >= 0.18, "exec2_gpu={exec2_gpu}");
+        assert!(destroy2_gpu > 0.0, "destroy2_gpu={destroy2_gpu}");
+        // Without post-teardown cursor reconciliation, `destroy` would have billed the full ~0.20s*2
+        // ON TOP OF `exec`'s ~0.10s*2 (~0.60 GPU-s total). Reconciled total stays bounded by 2 * wall_secs.
+        assert!(
+            exec2_gpu + destroy2_gpu <= (2.0 * wall_secs) + 0.05,
+            "expected reconciled sum <= 2*wall ({:.3}), got exec={exec2_gpu:.4} + destroy={destroy2_gpu:.4}",
+            2.0 * wall_secs
+        );
+        assert!(store.get("sb_modal_conc_2").is_none());
+
+        let ledger = LocalLedgerSink::open(&ledger_path).unwrap();
+        let all_rcpts = ledger
+            .list_receipts(&hourglass_core::telemetry::ReceiptFilter::default())
+            .unwrap();
+        let sbx1_exec = all_rcpts
+            .iter()
+            .find(|r| {
+                r.sandbox_id.as_deref() == Some("sb_modal_conc_1")
+                    && r.operation == SandboxOperation::Exec
+            })
+            .expect("sb_modal_conc_1 exec receipt in ledger");
+        assert_eq!(sbx1_exec.resources.gpu_seconds, Some(0.0));
     }
 }

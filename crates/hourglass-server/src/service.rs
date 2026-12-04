@@ -1079,33 +1079,103 @@ fn enrich_gateway_stream_error_receipt(
         );
     };
 
-    let metered_ms = ex
+    let timing_exec_ms = ex
         .timings
         .exec_ms
         .map(|ms| ms.max(elapsed_exec_ms))
         .unwrap_or(elapsed_exec_ms);
 
-    let mut rcpt = build_gateway_exec_receipt(
-        catalog,
-        provider_id,
-        sandbox_id,
-        tracked_spec,
-        metered_ms,
-        gpu_seconds_override,
+    // When the adapter already attached `timings.exec_ms` (e.g. Modal pre-header 502 on an
+    // already-stopped sandbox where `vcpu_seconds == 0.0` while `exec_ms > 0`), preserve the
+    // adapter's metered compute duration rather than re-inflating CPU/memory from request latency.
+    let mut resources = if ex.timings.exec_ms.is_some() {
+        let adapter_active_secs = if ex.resources.vcpu.is_finite() && ex.resources.vcpu > 0.0 {
+            (ex.resources.vcpu_seconds / ex.resources.vcpu).max(0.0)
+        } else {
+            0.0
+        };
+        let memory_gb = (tracked_spec.memory_mb as f64) / 1024.0;
+        let disk_gb_seconds = tracked_spec
+            .disk_mb
+            .map(|mb| ((mb as f64) / 1024.0) * adapter_active_secs)
+            .or(ex.resources.disk_gb_seconds);
+        let (gpu_model, gpu_count, default_gpu_secs) = match &tracked_spec.gpu {
+            Some(gpu) if gpu.is_valid() => (
+                gpu.model
+                    .as_deref()
+                    .map(hourglass_core::canonicalize_gpu_model),
+                Some(gpu.count),
+                Some((gpu.count as f64) * adapter_active_secs),
+            ),
+            _ => (
+                ex.resources.gpu_model.clone(),
+                ex.resources.gpu_count,
+                ex.resources.gpu_seconds,
+            ),
+        };
+        ReceiptResources {
+            vcpu: tracked_spec.vcpu,
+            memory_mb: tracked_spec.memory_mb,
+            vcpu_seconds: tracked_spec.vcpu * adapter_active_secs,
+            memory_gb_seconds: memory_gb * adapter_active_secs,
+            disk_gb_seconds,
+            peak_memory_mb: ex.resources.peak_memory_mb,
+            gpu_model,
+            gpu_count,
+            gpu_seconds: gpu_seconds_override
+                .or(ex.resources.gpu_seconds)
+                .or(default_gpu_secs),
+        }
+    } else {
+        let mut r = ReceiptResources::from_spec_and_duration_ms(tracked_spec, timing_exec_ms)
+            .with_peak_memory_mb(ex.resources.peak_memory_mb);
+        if let Some(gpu_secs) = gpu_seconds_override {
+            if r.gpu_count.is_some() {
+                r.gpu_seconds = Some(gpu_secs);
+            }
+        }
+        r
+    };
+    if resources.gpu_count.is_none() {
+        resources.gpu_seconds = None;
+    }
+
+    let provider_reported_cost_usd = ex
+        .cost
+        .provider_reported_cost_usd
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    let cost = catalog
+        .build_receipt_cost(provider_id, &resources, provider_reported_cost_usd)
+        .unwrap_or(ReceiptCost {
+            billing_model: BillingModel::Local,
+            pricing_catalog_version: catalog.pricing_catalog_version.clone(),
+            catalog_estimated_cost_usd: 0.0,
+            provider_reported_cost_usd,
+        });
+    let safe_sandbox_id = hourglass_core::telemetry::is_safe_receipt_identifier(sandbox_id, false)
+        .then(|| sandbox_id.to_string());
+    let safe_provider = if hourglass_core::telemetry::is_safe_receipt_identifier(provider_id, false)
+    {
+        provider_id
+    } else {
+        GATEWAY_PROVIDER_ID
+    };
+    let mut rcpt = Receipt::new(
+        safe_sandbox_id,
+        safe_provider,
+        WorkloadMode::Command,
+        SandboxOperation::Exec,
+        false,
+        ReceiptTimings {
+            exec_ms: Some(timing_exec_ms),
+            ..ReceiptTimings::default()
+        },
+        resources,
+        cost,
         outcome,
     );
     if hourglass_core::telemetry::is_safe_receipt_identifier(&ex.receipt_id, false) {
         rcpt.receipt_id = ex.receipt_id.clone();
-    }
-    rcpt.resources = rcpt
-        .resources
-        .with_peak_memory_mb(ex.resources.peak_memory_mb);
-    if let Some(rep) = ex
-        .cost
-        .provider_reported_cost_usd
-        .filter(|v| v.is_finite() && *v >= 0.0)
-    {
-        rcpt.cost.provider_reported_cost_usd = Some(rep);
     }
     rcpt
 }

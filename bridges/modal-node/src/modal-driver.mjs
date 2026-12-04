@@ -157,17 +157,16 @@ export function createModalBridgeDriver({
       watchTimer: null,
       destroying: false,
     };
-    if (typeof sb.wait === "function") {
-      Promise.resolve()
-        .then(() => sb.wait())
-        .then((code) => {
-          if (Number.isInteger(code) && entry.stoppedAt === null) {
-            entry.stoppedAt = performance.now();
-            entry.exitCode = code;
-          }
-        })
-        .catch(() => {});
-    } else if (exitWatchIntervalMs > 0 && typeof sb.poll === "function") {
+    function startPollExitWatcher() {
+      if (
+        exitWatchIntervalMs <= 0 ||
+        typeof sb.poll !== "function" ||
+        entry.watchTimer !== null ||
+        entry.stoppedAt !== null ||
+        entry.destroying
+      ) {
+        return;
+      }
       let pollInFlight = false;
       const timer = setInterval(() => {
         if (pollInFlight || entry.stoppedAt !== null || entry.destroying) {
@@ -191,6 +190,28 @@ export function createModalBridgeDriver({
       }, exitWatchIntervalMs);
       timer.unref?.();
       entry.watchTimer = timer;
+    }
+
+    if (typeof sb.wait === "function") {
+      Promise.resolve()
+        .then(() => sb.wait())
+        .then((code) => {
+          if (Number.isInteger(code) && entry.stoppedAt === null) {
+            entry.stoppedAt = performance.now();
+            entry.exitCode = code;
+            if (entry.watchTimer !== null) {
+              clearInterval(entry.watchTimer);
+              entry.watchTimer = null;
+            }
+          } else if (entry.stoppedAt === null && !entry.destroying) {
+            startPollExitWatcher();
+          }
+        })
+        .catch(() => {
+          startPollExitWatcher();
+        });
+    } else {
+      startPollExitWatcher();
     }
     sessions.set(id, entry);
 

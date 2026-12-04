@@ -794,11 +794,20 @@ impl SandboxProvider for ModalProvider {
     }
 
     fn current_gpu_runtime_state(&self, sandbox_id: &str) -> Option<GpuRuntimeStateSnapshot> {
-        self.sandboxes
+        if let Some(snap) = self
+            .sandboxes
             .lock()
             .ok()?
             .get(sandbox_id)
             .map(|entry| entry.gpu_cursor.snapshot())
+        {
+            return Some(snap);
+        }
+        self.closed_gpu_cursors
+            .lock()
+            .ok()?
+            .get(sandbox_id)
+            .map(|cursor| cursor.snapshot())
     }
 
     async fn create(

@@ -395,3 +395,42 @@ test("Modal bridge propagates frozen active_duration_ms when exec fails on an ea
     `expected frozen active_duration_ms <65ms on stopped exec 502, got ${parsed.active_duration_ms}ms`,
   );
 });
+
+test("Modal bridge falls back to poll() exit watcher when sb.wait() rejects transiently", async () => {
+  const createdMono = performance.now();
+  const modalClient = {
+    apps: { async fromName(name) { return { appId: `ap_${name}` }; } },
+    images: { fromRegistry(tag) { return { tag }; } },
+    sandboxes: {
+      async create() {
+        return {
+          sandboxId: "sb-wait-reject-fallback",
+          async exec() {
+            return {
+              stdout: { async readText() { return ""; } },
+              stderr: { async readText() { return ""; } },
+              async wait() { return 0; },
+            };
+          },
+          async terminate() {},
+          async poll() {
+            return performance.now() - createdMono >= 20 ? 0 : null;
+          },
+          async wait() {
+            throw new Error("transient gRPC stream reset");
+          },
+          detach() {},
+        };
+      },
+    },
+  };
+  const driver = createModalBridgeDriver({ modalClient });
+  const created = await driver.createSandbox({ mode: "worker", gpu: "H100" });
+  await new Promise((r) => setTimeout(r, 160));
+  const st = await driver.getStatus(created.id);
+  assert.equal(st.status, "stopped");
+  assert.ok(
+    st.active_duration_ms < 65,
+    `expected poll() fallback to latch 20ms exit (<65ms) after wait() rejection, got ${st.active_duration_ms}ms`,
+  );
+});

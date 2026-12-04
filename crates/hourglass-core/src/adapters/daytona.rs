@@ -11,7 +11,7 @@
 //! - Guest `SecretEnvMap` values are injected exclusively into guest `env`; `DAYTONA_API_KEY`
 //!   never enters guest payloads, and non-2xx upstream response bodies are discarded immediately.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -347,7 +347,7 @@ pub struct DaytonaProvider {
     sessions: RwLock<HashMap<String, DaytonaSession>>,
     seeded_fallbacks: RwLock<HashMap<String, (WorkloadMode, ResourceSpec)>>,
     seeded_runtime_states: RwLock<HashMap<String, SeededDaytonaRuntime>>,
-    destroyed_sessions: RwLock<HashSet<String>>,
+    destroyed_sessions: RwLock<HashMap<String, GpuRuntimeStateSnapshot>>,
 }
 
 impl std::fmt::Debug for DaytonaProvider {
@@ -418,7 +418,7 @@ impl DaytonaProvider {
             sessions: RwLock::new(HashMap::new()),
             seeded_fallbacks: RwLock::new(HashMap::new()),
             seeded_runtime_states: RwLock::new(HashMap::new()),
-            destroyed_sessions: RwLock::new(HashSet::new()),
+            destroyed_sessions: RwLock::new(HashMap::new()),
         }
     }
 
@@ -556,7 +556,7 @@ impl DaytonaProvider {
             .destroyed_sessions
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .contains(sandbox_id)
+            .contains_key(sandbox_id)
         {
             return (fallback_resources.clone(), 0, Vec::new());
         }
@@ -705,17 +705,26 @@ impl DaytonaProvider {
     ) -> (ResourceSpec, u64, Vec<(ResourceSpec, u64)>) {
         let now = Instant::now();
         let teardown_us = teardown_ms.saturating_mul(1_000);
+        let provisional_snap = GpuRuntimeStateSnapshot {
+            created_at_epoch_us: None,
+            settled_runtime_us: 0,
+            ttl_secs: None,
+            active: false,
+            destroyed: true,
+            generation: 1,
+        };
         {
             let mut tombstones = self
                 .destroyed_sessions
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
-            if tombstones.len() >= MAX_DESTROYED_TOMBSTONES {
-                if let Some(evict) = tombstones.iter().next().cloned() {
+            if tombstones.len() >= MAX_DESTROYED_TOMBSTONES && !tombstones.contains_key(sandbox_id)
+            {
+                if let Some(evict) = tombstones.keys().next().cloned() {
                     tombstones.remove(&evict);
                 }
             }
-            tombstones.insert(sandbox_id.to_string());
+            tombstones.insert(sandbox_id.to_string(), provisional_snap);
         }
         let removed = self
             .sessions
@@ -731,10 +740,16 @@ impl DaytonaProvider {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(sandbox_id);
-        match removed {
+        let (settled_spec, current_us, prior_segments, final_settled_us, final_gen) = match removed
+        {
             Some(mut s) => {
+                let before_snap = s.runtime_snapshot(now);
                 let settled_spec = s.resources.clone();
                 let prior_segments = std::mem::take(&mut s.pending_prior_settlements);
+                let prior_us: u64 = prior_segments
+                    .iter()
+                    .map(|(_, u)| *u)
+                    .fold(0u64, u64::saturating_add);
                 let current_us = if s.active_since.is_some() {
                     s.unbilled_carry_us.saturating_add(
                         s.last_billed_at
@@ -744,10 +759,21 @@ impl DaytonaProvider {
                 } else {
                     0
                 };
-                (settled_spec, current_us, prior_segments)
+                let final_settled = before_snap
+                    .settled_runtime_us
+                    .saturating_add(prior_us)
+                    .saturating_add(current_us);
+                (
+                    settled_spec,
+                    current_us,
+                    prior_segments,
+                    final_settled,
+                    s.generation.saturating_add(1),
+                )
             }
             None => match removed_seeded_rt {
                 Some(rt) => {
+                    let before_snap = rt.snapshot(now);
                     let current_us = if !rt.destroyed && rt.active_since.is_some() {
                         rt.unbilled_carry_us.saturating_add(
                             rt.last_billed_at
@@ -757,11 +783,39 @@ impl DaytonaProvider {
                     } else {
                         0
                     };
-                    (fallback_resources.clone(), current_us, Vec::new())
+                    let final_settled = before_snap.settled_runtime_us.saturating_add(current_us);
+                    (
+                        fallback_resources.clone(),
+                        current_us,
+                        Vec::new(),
+                        final_settled,
+                        rt.generation.saturating_add(1),
+                    )
                 }
-                None => (fallback_resources.clone(), teardown_us, Vec::new()),
+                None => (
+                    fallback_resources.clone(),
+                    teardown_us,
+                    Vec::new(),
+                    teardown_us,
+                    1,
+                ),
             },
-        }
+        };
+        self.destroyed_sessions
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                sandbox_id.to_string(),
+                GpuRuntimeStateSnapshot {
+                    created_at_epoch_us: None,
+                    settled_runtime_us: final_settled_us,
+                    ttl_secs: None,
+                    active: false,
+                    destroyed: true,
+                    generation: final_gen,
+                },
+            );
+        (settled_spec, current_us, prior_segments)
     }
 
     async fn ensure_session(
@@ -1313,16 +1367,18 @@ impl SandboxProvider for DaytonaProvider {
         let now = Instant::now();
         let seeded_rt = SeededDaytonaRuntime::from_snapshot(state, now);
         if seeded_rt.destroyed {
+            let snap = seeded_rt.snapshot(now);
             let mut tombstones = self
                 .destroyed_sessions
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
-            if tombstones.len() >= MAX_DESTROYED_TOMBSTONES {
-                if let Some(evict) = tombstones.iter().next().cloned() {
+            if tombstones.len() >= MAX_DESTROYED_TOMBSTONES && !tombstones.contains_key(sandbox_id)
+            {
+                if let Some(evict) = tombstones.keys().next().cloned() {
                     tombstones.remove(&evict);
                 }
             }
-            tombstones.insert(sandbox_id.to_string());
+            tombstones.insert(sandbox_id.to_string(), snap);
         }
         let mut sessions = self.sessions.write().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = sessions.get_mut(sandbox_id) {
@@ -1338,20 +1394,14 @@ impl SandboxProvider for DaytonaProvider {
 
     fn current_gpu_runtime_state(&self, sandbox_id: &str) -> Option<GpuRuntimeStateSnapshot> {
         let now = Instant::now();
-        if self
+        if let Some(snap) = self
             .destroyed_sessions
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .contains(sandbox_id)
+            .get(sandbox_id)
+            .copied()
         {
-            return Some(GpuRuntimeStateSnapshot {
-                created_at_epoch_us: None,
-                settled_runtime_us: 0,
-                ttl_secs: None,
-                active: false,
-                destroyed: true,
-                generation: 0,
-            });
+            return Some(snap);
         }
         if let Some(session) = self
             .sessions

@@ -1565,6 +1565,7 @@ async fn modal_gpu_sse_midstream_error_records_elapsed_gpu_seconds_and_sku_cost(
                 .set_delay(Duration::from_millis(35))
                 .set_body_string(multi_chunk_line.repeat(8)),
         )
+        .up_to_n_times(1)
         .mount(&bridge)
         .await;
 
@@ -1600,6 +1601,39 @@ async fn modal_gpu_sse_midstream_error_records_elapsed_gpu_seconds_and_sku_cost(
         "disconnected SSE exec receipt must record elapsed GPU-seconds, got {:?}",
         last_rcpt.resources.gpu_seconds
     );
+
+    // 5. SSE `exec` 502 on an already-stopped Modal sandbox preserves zero compute usage
+    //    (`vcpu_seconds == 0.0`, `memory_gb_seconds == 0.0`) rather than charging request latency.
+    Mock::given(method("POST"))
+        .and(path("/v1/sandbox/sb_modal_sse_gpu_01/exec"))
+        .respond_with(
+            ResponseTemplate::new(502)
+                .set_delay(Duration::from_millis(50))
+                .set_body_json(json!({
+                    "error": "provider_5xx",
+                    "failure_code": "provider_5xx",
+                    "diagnostic_step": "exec",
+                    "sandbox_stopped": true,
+                    "active_duration_ms": 10
+                })),
+        )
+        .up_to_n_times(1)
+        .mount(&bridge)
+        .await;
+    let stopped_sse_resp = client
+        .post(format!("{base_url}/v1/sandboxes/sb_modal_sse_gpu_01/exec"))
+        .header(reqwest::header::ACCEPT, "text/event-stream")
+        .json(&json!({ "argv": ["python3", "after_stop.py"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stopped_sse_resp.status(), 502);
+    let stopped_sse_err: ApiErrorResponse = stopped_sse_resp.json().await.unwrap();
+    let stopped_sse_rcpt = stopped_sse_err.receipt.expect("stopped SSE 502 receipt");
+    assert_eq!(stopped_sse_rcpt.resources.vcpu_seconds, 0.0);
+    assert_eq!(stopped_sse_rcpt.resources.memory_gb_seconds, 0.0);
+    assert_eq!(stopped_sse_rcpt.resources.gpu_seconds, Some(0.0));
+    assert_eq!(stopped_sse_rcpt.cost.catalog_estimated_cost_usd, 0.0);
 
     server_task.abort();
 }
