@@ -406,6 +406,8 @@ pub struct PersistedSandboxRecord {
     pub provider_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fly_target: Option<hourglass_core::adapters::fly::FlyPersistedTarget>,
     pub mode: WorkloadMode,
     pub resources: ResourceSpec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2524,6 +2526,39 @@ async fn run_sandbox_with_router_inner(
                     if rec.cleanup_only && !allow_cleanup_only {
                         continue;
                     }
+                    if rec.provider_id == "fly" {
+                        if let Some(ref fly_target) = rec.fly_target {
+                            hourglass_core::adapters::fly::stage_fly_hydration_target(
+                                &rec.sandbox_id,
+                                fly_target.clone(),
+                                rec.drain_grace_secs,
+                                rec.cleanup_only,
+                            );
+                        } else if let Some(ref mid) = rec.provider_instance_id {
+                            if let Some(p) = router.provider("fly") {
+                                let _ = p;
+                            }
+                            let short: String = rec
+                                .sandbox_id
+                                .strip_prefix("sbx_")
+                                .unwrap_or(&rec.sandbox_id)
+                                .chars()
+                                .filter(|c| c.is_ascii_alphanumeric())
+                                .take(16)
+                                .collect::<String>()
+                                .to_ascii_lowercase();
+                            hourglass_core::adapters::fly::stage_fly_hydration_target(
+                                &rec.sandbox_id,
+                                hourglass_core::adapters::fly::FlyPersistedTarget {
+                                    app_name: format!("hg-sbx-{short}"),
+                                    ephemeral_app: true,
+                                    machine_id: Some(mid.clone()),
+                                },
+                                rec.drain_grace_secs,
+                                rec.cleanup_only,
+                            );
+                        }
+                    }
                     let sid = rec.sandbox_id.clone();
                     let gpu_rt = rec.gpu_runtime;
                     router.register_sandbox_with_resources(
@@ -2636,10 +2671,18 @@ async fn run_sandbox_with_router_inner(
                     gpu: provisioned_gpu,
                 };
                 let gpu_runtime = router.sandbox_gpu_runtime_state(&envelope.data.sandbox_id);
+                let fly_target = (envelope.data.provider_id == "fly")
+                    .then(|| {
+                        hourglass_core::adapters::fly::lookup_fly_persisted_target(
+                            &envelope.data.sandbox_id,
+                        )
+                    })
+                    .flatten();
                 let record = PersistedSandboxRecord {
                     sandbox_id: envelope.data.sandbox_id.clone(),
                     provider_id: envelope.data.provider_id.clone(),
                     provider_instance_id: envelope.data.provider_instance_id.clone(),
+                    fly_target,
                     mode: envelope.data.mode,
                     resources: provisioned_resources,
                     drain_grace_secs: req.drain_grace_secs,
@@ -3542,12 +3585,28 @@ async fn persist_failed_create_cleanup_record(
                                 gpu,
                             }
                         });
+                    let fly_target = (rcpt.provider == "fly")
+                        .then(|| hourglass_core::adapters::fly::lookup_fly_persisted_target(sid))
+                        .flatten();
+                    if let Some(ref ft) = fly_target {
+                        hourglass_core::adapters::fly::stage_fly_hydration_target(
+                            sid,
+                            ft.clone(),
+                            req.drain_grace_secs,
+                            true,
+                        );
+                    }
                     if provider.seed_known_sandbox(sid, rcpt.mode, &cleanup_resources) {
                         if let Ok(lock) = store.lock_sandbox(sid).await {
+                            let provider_instance_id = fly_target
+                                .as_ref()
+                                .and_then(|ft| ft.machine_id.clone())
+                                .or_else(|| Some(sid.clone()));
                             let record = PersistedSandboxRecord {
                                 sandbox_id: sid.clone(),
                                 provider_id: rcpt.provider.clone(),
-                                provider_instance_id: Some(sid.clone()),
+                                provider_instance_id,
+                                fly_target,
                                 mode: rcpt.mode,
                                 resources: cleanup_resources,
                                 drain_grace_secs: req.drain_grace_secs,
@@ -5718,8 +5777,8 @@ mod tests {
         ));
         assert_eq!(toolbox_calls.load(Ordering::SeqCst), 0);
 
-        // Fresh process `destroy` tears down Daytona orphan, settles cross-process 1x H100 uptime,
-        // and removes the cleanup_only record!
+        // Fresh process `destroy` tears down Daytona orphan, settles remaining cross-process 1x H100
+        // uptime (non-overlapping with Create's metered inline cleanup window), and removes record!
         tokio::time::sleep(Duration::from_millis(25)).await;
         let del_json = run_cli(SandboxCommandArgs {
             format: EnvelopeOutputFormat::Json,
@@ -5736,7 +5795,268 @@ mod tests {
         assert_eq!(delete_calls.load(Ordering::SeqCst), 4);
         assert_eq!(del_env.receipt.resources.gpu_count, Some(1));
         assert_eq!(del_env.receipt.resources.gpu_model.as_deref(), Some("H100"));
-        assert!(del_env.receipt.resources.gpu_seconds.unwrap_or(0.0) >= 0.15);
+        assert!(
+            create_err
+                .receipt()
+                .unwrap()
+                .resources
+                .gpu_seconds
+                .unwrap_or(0.0)
+                >= 0.14,
+            "Daytona create failure receipt meters inline cleanup window"
+        );
+        assert!(
+            del_env.receipt.resources.gpu_seconds.unwrap_or(0.0) >= 0.02,
+            "Daytona destroy receipt meters post-create orphan window"
+        );
         assert!(store.get("dtn_cli_orphan_01").is_none());
+    }
+
+    #[tokio::test]
+    async fn fly_cli_subprocesses_recover_and_tear_down_failed_gpu_allocation_across_os_processes()
+    {
+        use std::sync::atomic::AtomicUsize;
+
+        const FLY_SUBPROC_TOKEN: &str = "fly_cli_subproc_orphan_token_77";
+        const MARKER_OK: &str = "<<<HG_FLY_OK>>>";
+        const MARKER_ERR: &str = "<<<HG_FLY_ERR>>>";
+        const MARKER_END: &str = "<<<HG_FLY_END>>>";
+
+        if let Ok(op) = std::env::var("HG_FLY_SUBPROC_OP") {
+            let cfg_path = PathBuf::from(std::env::var("HG_FLY_CONFIG_PATH").unwrap());
+            let ledger_str = std::env::var("HG_FLY_LEDGER_PATH").unwrap();
+            let cfg = HourglassConfig::from_path(&cfg_path).unwrap();
+            let catalog = PricingCatalog::builtin().unwrap();
+            let action = match op.as_str() {
+                "create" => SandboxSubcommand::Create(SandboxCreateArgs {
+                    provider: Some("fly".to_string()),
+                    mode: CliWorkloadMode::Command,
+                    image: "nvidia/cuda:12.6.0-base-ubuntu24.04".to_string(),
+                    entrypoint: Vec::new(),
+                    env_vars: Vec::new(),
+                    egress: CliEgressMode::Full,
+                    egress_allowlist: Vec::new(),
+                    vcpu: 4.0,
+                    memory_mb: 16_384,
+                    ttl_secs: 300,
+                    drain_grace_secs: None,
+                    min_isolation: None,
+                    os: None,
+                    gpu: Some("A10G:2".to_string()),
+                    min_vram_gb: None,
+                }),
+                "exec" => SandboxSubcommand::Exec(SandboxExecArgs {
+                    sandbox_id: std::env::var("HG_FLY_SANDBOX_ID").unwrap(),
+                    provider: Some("fly".to_string()),
+                    cwd: None,
+                    env_vars: Vec::new(),
+                    timeout_ms: None,
+                    argv: vec!["echo".to_string(), "blocked".to_string()],
+                }),
+                "destroy" => SandboxSubcommand::Destroy(SandboxTargetArgs {
+                    sandbox_id: std::env::var("HG_FLY_SANDBOX_ID").unwrap(),
+                    provider: None,
+                }),
+                other => panic!("unknown HG_FLY_SUBPROC_OP `{other}`"),
+            };
+            let res = run_sandbox_command(
+                &SandboxCommandArgs {
+                    format: EnvelopeOutputFormat::Json,
+                    ledger: Some(ledger_str),
+                    action,
+                },
+                &cfg,
+                &catalog,
+            )
+            .await;
+            match res {
+                Ok(out) => println!("{MARKER_OK}{out}{MARKER_END}"),
+                Err(err) => {
+                    let body = serde_json::json!({
+                        "failure_code": err.failure_code(),
+                        "sandbox_id": err.receipt().and_then(|r| r.sandbox_id.clone()),
+                        "is_not_found": matches!(err.config_error, Some(ConfigErrorKind::SandboxNotFound { .. })),
+                    });
+                    println!("{MARKER_ERR}{body}{MARKER_END}");
+                }
+            }
+            return;
+        }
+
+        let server = MockServer::start().await;
+        let machine_deletes = Arc::new(AtomicUsize::new(0));
+        let app_deletes = Arc::new(AtomicUsize::new(0));
+        let exec_hits = Arc::new(AtomicUsize::new(0));
+
+        Mock::given(method("POST"))
+            .and(path("/v1/apps"))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({ "ok": true })),
+            )
+            .mount(&server)
+            .await;
+
+        // Fly allocates 1x A10G instead of requested 2x A10G -> GPU mismatch!
+        Mock::given(method("POST"))
+            .and(wiremock::matchers::path_regex(
+                r"^/v1/apps/hg-sbx-[a-z0-9]+/machines$",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "fly_subproc_orphan_m1",
+                "state": "started",
+                "config": {
+                    "guest": {
+                        "cpus": 4,
+                        "memory_mb": 16384,
+                        "gpus": 1,
+                        "gpu_kind": "a10"
+                    }
+                },
+                "events": []
+            })))
+            .mount(&server)
+            .await;
+
+        // Inline cleanup DELETEs fail 3 times in child #1, then succeed in child #3 (`destroy`)!
+        let m_del = Arc::clone(&machine_deletes);
+        Mock::given(method("DELETE"))
+            .and(wiremock::matchers::path_regex(
+                r"^/v1/apps/hg-sbx-[a-z0-9]+/machines/fly_subproc_orphan_m1$",
+            ))
+            .respond_with(move |_req: &WireRequest| {
+                let n = m_del.fetch_add(1, Ordering::SeqCst) + 1;
+                if n <= 3 {
+                    ResponseTemplate::new(503)
+                } else {
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({ "ok": true }))
+                }
+            })
+            .mount(&server)
+            .await;
+
+        let a_del = Arc::clone(&app_deletes);
+        Mock::given(method("DELETE"))
+            .and(wiremock::matchers::path_regex(
+                r"^/v1/apps/hg-sbx-[a-z0-9]+$",
+            ))
+            .respond_with(move |_req: &WireRequest| {
+                let n = a_del.fetch_add(1, Ordering::SeqCst) + 1;
+                if n <= 3 {
+                    ResponseTemplate::new(503)
+                } else {
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({ "ok": true }))
+                }
+            })
+            .mount(&server)
+            .await;
+
+        let ex_counter = Arc::clone(&exec_hits);
+        Mock::given(method("POST"))
+            .and(wiremock::matchers::path_regex(
+                r"^/v1/apps/hg-sbx-[a-z0-9]+/machines/fly_subproc_orphan_m1/exec$",
+            ))
+            .respond_with(move |_req: &WireRequest| {
+                ex_counter.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "exit_code": 0 }))
+            })
+            .mount(&server)
+            .await;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg_path = tmp.path().join("hourglass.toml");
+        let ledger_path = tmp.path().join("fly_orphan.db");
+        let toml_text = format!(
+            "[providers.fly]\nenabled = false\nenable_gpu = true\norg_slug = \"test-org\"\nregion = \"ord\"\napi_base_url = \"{}/v1\"\n",
+            server.uri()
+        );
+        fs::write(&cfg_path, toml_text).expect("write temp hourglass.toml");
+
+        let exe = std::env::current_exe().expect("current test executable");
+        let run_child = |op: &str, sandbox_id: Option<&str>| {
+            let exe = exe.clone();
+            let cfg_str = cfg_path.to_str().unwrap().to_string();
+            let ledger_str = ledger_path.to_str().unwrap().to_string();
+            let op_owned = op.to_string();
+            let sbx_owned = sandbox_id.map(str::to_string);
+            async move {
+                let mut cmd = tokio::process::Command::new(exe);
+                cmd.arg("--exact")
+                    .arg("commands::tests::fly_cli_subprocesses_recover_and_tear_down_failed_gpu_allocation_across_os_processes")
+                    .arg("--nocapture")
+                    .env("FLY_API_TOKEN", FLY_SUBPROC_TOKEN)
+                    .env("HG_FLY_SUBPROC_OP", &op_owned)
+                    .env("HG_FLY_CONFIG_PATH", &cfg_str)
+                    .env("HG_FLY_LEDGER_PATH", &ledger_str);
+                if let Some(id) = &sbx_owned {
+                    cmd.env("HG_FLY_SANDBOX_ID", id);
+                }
+                let output = cmd.output().await.expect("spawn child test process");
+                let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+                let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+                assert!(
+                    output.status.success(),
+                    "child `{op_owned}` crashed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+                );
+                stdout
+            }
+        };
+
+        // OS Process #1: `create --provider fly --gpu A10G:2` fails inline cleanup and exits (dropping FlyProvider)!
+        let out1 = run_child("create", None).await;
+        let err1_str = out1
+            .split_once(MARKER_ERR)
+            .and_then(|(_, r)| r.split_once(MARKER_END))
+            .map(|(b, _)| b.trim())
+            .expect("child #1 create must return structured error");
+        let err1_json: serde_json::Value = serde_json::from_str(err1_str).unwrap();
+        assert_eq!(err1_json["failure_code"], "capability_unsatisfied");
+        let orphan_id = err1_json["sandbox_id"]
+            .as_str()
+            .expect("orphan sbx_ id")
+            .to_string();
+        assert_eq!(machine_deletes.load(Ordering::SeqCst), 3);
+        assert_eq!(app_deletes.load(Ordering::SeqCst), 3);
+
+        let store = CliSandboxStateStore::from_ledger_path(&ledger_path).unwrap();
+        let persisted = store
+            .get(&orphan_id)
+            .expect("Fly cleanup_only record persisted across OS processes");
+        assert!(persisted.cleanup_only);
+        assert_eq!(
+            persisted
+                .fly_target
+                .as_ref()
+                .and_then(|t| t.machine_id.as_deref()),
+            Some("fly_subproc_orphan_m1")
+        );
+
+        // OS Process #2: `exec <id> --provider fly` MUST fail closed with SandboxNotFound!
+        let out2 = run_child("exec", Some(&orphan_id)).await;
+        let err2_str = out2
+            .split_once(MARKER_ERR)
+            .and_then(|(_, r)| r.split_once(MARKER_END))
+            .map(|(b, _)| b.trim())
+            .expect("child #2 exec must fail");
+        let err2_json: serde_json::Value = serde_json::from_str(err2_str).unwrap();
+        assert_eq!(err2_json["is_not_found"], true);
+        assert_eq!(exec_hits.load(Ordering::SeqCst), 0);
+
+        // OS Process #3: `destroy <id>` WITHOUT `--provider` rehydrates Fly app + machine ID from
+        // `cli_sandboxes.json`, deletes both on Fly, meters cross-process 1x A10G uptime, and cleans state!
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let out3 = run_child("destroy", Some(&orphan_id)).await;
+        let ok3_str = out3
+            .split_once(MARKER_OK)
+            .and_then(|(_, r)| r.split_once(MARKER_END))
+            .map(|(b, _)| b.trim())
+            .expect("child #3 destroy must succeed");
+        let del_env: OutcomeEnvelope<CliDestroyAck> = serde_json::from_str(ok3_str).unwrap();
+        assert!(del_env.data.destroyed);
+        assert_eq!(machine_deletes.load(Ordering::SeqCst), 4);
+        assert_eq!(app_deletes.load(Ordering::SeqCst), 4);
+        assert_eq!(del_env.receipt.resources.gpu_count, Some(1));
+        assert_eq!(del_env.receipt.resources.gpu_model.as_deref(), Some("A10G"));
+        assert!(del_env.receipt.resources.gpu_seconds.unwrap_or(0.0) >= 0.03);
+        assert!(store.get(&orphan_id).is_none());
     }
 }

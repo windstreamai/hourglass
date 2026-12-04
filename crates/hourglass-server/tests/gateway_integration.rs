@@ -1726,13 +1726,18 @@ async fn daytona_gateway_recovers_and_tears_down_unconfirmed_gpu_mismatch_orphan
     assert_eq!(create_resp.status(), 422);
     let create_err: ApiErrorResponse = create_resp.json().await.unwrap();
     assert_eq!(create_err.failure_code, FailureCode::CapabilityUnsatisfied);
-    let orphan_id = create_err
-        .receipt
-        .as_ref()
-        .and_then(|r| r.sandbox_id.clone())
+    let create_rcpt = create_err.receipt.expect("422 receipt");
+    let orphan_id = create_rcpt
+        .sandbox_id
+        .clone()
         .expect("422 receipt carries orphan sandbox_id");
     assert_eq!(orphan_id, "dtn_gw_orphan_01");
     assert_eq!(delete_calls.load(Ordering::SeqCst), 3);
+    assert!(
+        create_rcpt.resources.gpu_seconds.unwrap_or(0.0) >= 0.14,
+        "422 receipt meters [started, inline_cleanup_end], got {:?}",
+        create_rcpt.resources.gpu_seconds
+    );
 
     // 2. Execution and file I/O against the rejected orphan remain blocked with 404.
     let exec_resp = client
@@ -1743,7 +1748,7 @@ async fn daytona_gateway_recovers_and_tears_down_unconfirmed_gpu_mismatch_orphan
         .unwrap();
     assert_eq!(exec_resp.status(), 404);
 
-    // 3. Gateway DELETE /v1/sandboxes/{id} contacts Daytona, confirms teardown, and meters 1x H100!
+    // 3. Gateway DELETE /v1/sandboxes/{id} contacts Daytona, confirms teardown, and meters remaining 1x H100!
     tokio::time::sleep(Duration::from_millis(25)).await;
     let del_resp = client
         .delete(format!("{base_url}/v1/sandboxes/{orphan_id}"))
@@ -1756,7 +1761,7 @@ async fn daytona_gateway_recovers_and_tears_down_unconfirmed_gpu_mismatch_orphan
     assert_eq!(delete_calls.load(Ordering::SeqCst), 4);
     assert_eq!(del_env.receipt.resources.gpu_count, Some(1));
     assert_eq!(del_env.receipt.resources.gpu_model.as_deref(), Some("H100"));
-    assert!(del_env.receipt.resources.gpu_seconds.unwrap_or(0.0) >= 0.15);
+    assert!(del_env.receipt.resources.gpu_seconds.unwrap_or(0.0) >= 0.02);
     assert!(del_env.receipt.cost.catalog_estimated_cost_usd > 0.0);
 
     // 4. Subsequent DELETE returns 404 once teardown is confirmed.

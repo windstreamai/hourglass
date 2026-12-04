@@ -1906,13 +1906,17 @@ impl SandboxProvider for DaytonaProvider {
                 created.gpu,
                 created.gpu_type.as_deref(),
             ) {
+                let created_state = map_daytona_state(created.state.as_deref());
+                let created_inactive =
+                    matches!(created_state, SandboxState::Stopped | SandboxState::Failed);
                 let confirmed = self
                     .confirm_create_cleanup(&api_base, &api_key, &created.id)
                     .await;
+                let cleanup_done_at = Instant::now();
+                let elapsed_us = duration_us_between(started, cleanup_done_at).max(1_000);
+                let provision_ms = (elapsed_us / 1_000).max(1);
+                let metered_us = if created_inactive { 0 } else { elapsed_us };
                 if !confirmed {
-                    let created_state = map_daytona_state(created.state.as_deref());
-                    let created_inactive =
-                        matches!(created_state, SandboxState::Stopped | SandboxState::Failed);
                     let nonce = Uuid::new_v4().as_u128();
                     {
                         let mut sessions = self.sessions.write().unwrap_or_else(|e| e.into_inner());
@@ -1945,12 +1949,12 @@ impl SandboxProvider for DaytonaProvider {
                                 resources: metered_resources.clone(),
                                 partial_resources: created_partial,
                                 observed_resources,
-                                accumulated_active_us: 0,
+                                accumulated_active_us: metered_us,
                                 unbilled_carry_us: 0,
                                 pending_prior_settlements: Vec::new(),
-                                active_since: (!created_inactive).then_some(started),
-                                last_billed_at: (!created_inactive).then_some(started),
-                                paused_at: created_inactive.then_some(started),
+                                active_since: (!created_inactive).then_some(cleanup_done_at),
+                                last_billed_at: (!created_inactive).then_some(cleanup_done_at),
+                                paused_at: created_inactive.then_some(cleanup_done_at),
                                 generation: 0,
                                 cleanup_only: true,
                                 reaper_confirmed: false,
@@ -1965,13 +1969,20 @@ impl SandboxProvider for DaytonaProvider {
                     FailureCode::CapabilityUnsatisfied,
                     DiagnosticStep::Provision,
                 );
-                return Err(self.attach_failure_receipt(
-                    err,
+                let rcpt = self.make_receipt_us(
                     Some(created.id),
                     req.mode,
                     operation,
+                    true,
                     &metered_resources,
-                ));
+                    metered_us,
+                    ReceiptTimings {
+                        provision_ms: Some(provision_ms),
+                        ..ReceiptTimings::default()
+                    },
+                    err.to_receipt_outcome(),
+                );
+                return Err(err.with_receipt(rcpt));
             }
         }
 
@@ -4199,7 +4210,8 @@ mod tests {
             ResourceSpec::new(8.0, 32_768).with_gpu(GpuSpec::any(2).with_min_vram_gb(40));
 
         // 1. Unrecognized explicit `gpuType` on `create` fails closed, cleans up, scrubs the
-        //    unrecognized string, and leaves `gpu_model: None` on the 0ms rejection receipt.
+        //    unrecognized string, and leaves `gpu_model: None` while metering observed allocation
+        //    duration through inline cleanup confirmation.
         let bad_err = provider
             .create(&req)
             .await
@@ -4214,7 +4226,7 @@ mod tests {
         let bad_rcpt = bad_err.receipt().unwrap();
         assert_eq!(bad_rcpt.resources.gpu_model, None);
         assert_eq!(bad_rcpt.resources.gpu_count, Some(2));
-        assert_eq!(bad_rcpt.resources.gpu_seconds, Some(0.0));
+        assert!(bad_rcpt.resources.gpu_seconds.unwrap_or(0.0) > 0.0);
 
         // 2. Recognized canonical alias `a100-40gb` succeeds and prices as `A100-40GB`.
         let created = provider
@@ -4320,8 +4332,10 @@ mod tests {
         assert_eq!(delete_calls.load(Ordering::SeqCst), 1);
         assert_eq!(err0.receipt().unwrap().resources.gpu_count, None);
         assert_eq!(err0.receipt().unwrap().resources.gpu_model, None);
+        assert!(err0.receipt().unwrap().resources.vcpu_seconds > 0.0);
 
-        // 2. Under-provisioned `gpu: 1` (when 2 requested) cleans up and fails closed.
+        // 2. Under-provisioned `gpu: 1` (when 2 requested) cleans up, meters observed 1x H100
+        //    allocation through inline deletion, and fails closed.
         *create_response.lock().unwrap() = json!({
             "id": "dtn_under_gpu_01",
             "state": "started",
@@ -4333,8 +4347,15 @@ mod tests {
         let err1 = provider.create(&req).await.unwrap_err();
         assert_eq!(err1.failure_code(), FailureCode::CapabilityUnsatisfied);
         assert_eq!(delete_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(err1.receipt().unwrap().resources.gpu_count, Some(1));
+        assert_eq!(
+            err1.receipt().unwrap().resources.gpu_model.as_deref(),
+            Some("H100")
+        );
+        assert!(err1.receipt().unwrap().resources.gpu_seconds.unwrap_or(0.0) > 0.0);
+        assert!(err1.receipt().unwrap().cost.catalog_estimated_cost_usd > 0.0);
 
-        // 3. Mismatched SKU `T4` (when `H100` requested) cleans up and fails closed.
+        // 3. Mismatched SKU `T4` (when `H100` requested) cleans up, meters observed 2x T4, and fails closed.
         *create_response.lock().unwrap() = json!({
             "id": "dtn_under_gpu_01",
             "state": "started",
@@ -4346,6 +4367,19 @@ mod tests {
         let err_sku = provider.create(&req).await.unwrap_err();
         assert_eq!(err_sku.failure_code(), FailureCode::CapabilityUnsatisfied);
         assert_eq!(delete_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            err_sku.receipt().unwrap().resources.gpu_model.as_deref(),
+            Some("T4")
+        );
+        assert!(
+            err_sku
+                .receipt()
+                .unwrap()
+                .resources
+                .gpu_seconds
+                .unwrap_or(0.0)
+                > 0.0
+        );
 
         // 4. Valid `gpu: 2` succeeds; repeated `status()` polls meter ONLY incremental uptime delta
         //    (never double-counting cumulative lifetime), and subsequent `gpu: 0` clears `resources.gpu`.
@@ -5398,6 +5432,11 @@ mod tests {
             create_err.receipt().unwrap().sandbox_id.as_deref(),
             Some("dtn_orphan_01")
         );
+        let create_gpu_secs = create_err.receipt().unwrap().resources.gpu_seconds.unwrap();
+        assert!(
+            create_gpu_secs >= 0.14,
+            "create failure receipt meters [started, cleanup_done_at], got {create_gpu_secs}"
+        );
         assert_eq!(provider.active_session_count(), 0);
 
         // Cleanup-only session MUST block exec / write_file / read_file with SandboxNotFound.
@@ -5422,7 +5461,11 @@ mod tests {
             destroyed.receipt.resources.gpu_model.as_deref(),
             Some("H100")
         );
-        assert!(destroyed.receipt.resources.gpu_seconds.unwrap_or(0.0) >= 0.15);
+        let destroy_gpu_secs = destroyed.receipt.resources.gpu_seconds.unwrap_or(0.0);
+        assert!(
+            (0.025..0.14).contains(&destroy_gpu_secs),
+            "destroy meters non-overlapping [cleanup_done_at, destroy_done_at], got {destroy_gpu_secs}"
+        );
 
         // Part 2: Background reaper automatically deletes orphaned GPU sandbox when caller never retries immediately.
         let reaped = Arc::new(AtomicBool::new(false));
