@@ -1819,5 +1819,180 @@ mod tests {
                 "Start-Sleep -Seconds 30".to_string()
             ]]
         );
+
+        // Verify real `NamespaceWindowsProvider` `CreateInstance` wire payloads from `hourglass bench`:
+        // 1) Default `BenchCommandArgs` (`image: "alpine:3.20"`) omits `imageRef` so Namespace runs
+        //    the native Windows host PowerShell entrypoint rather than requesting a Linux image.
+        // 2) Explicit `--image` override is forwarded verbatim in `applications[0].imageRef`.
+        let ns_server = wiremock::MockServer::start().await;
+        let captured_create_payloads: Arc<Mutex<Vec<serde_json::Value>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let ns_destroyed = Arc::new(Mutex::new(false));
+        struct CaptureCreate {
+            payloads: Arc<Mutex<Vec<serde_json::Value>>>,
+            destroyed: Arc<Mutex<bool>>,
+        }
+        impl wiremock::Respond for CaptureCreate {
+            fn respond(&self, req: &wiremock::Request) -> wiremock::ResponseTemplate {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                *self.destroyed.lock().unwrap() = false;
+                self.payloads.lock().unwrap().push(body);
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "metadata": {
+                        "instanceId": "nsc_bench_win_worker",
+                        "status": "READY",
+                        "documentedPurpose": "hourglass ephemeral Windows sandbox [mode=worker]",
+                        "shape": { "virtualCpu": 2, "memoryMegabytes": 4_096 },
+                        "applications": [
+                            { "name": "hourglass-worker", "status": "RUNNING" }
+                        ]
+                    }
+                }))
+            }
+        }
+        struct BenchNsDescribe(Arc<Mutex<bool>>);
+        impl wiremock::Respond for BenchNsDescribe {
+            fn respond(&self, _req: &wiremock::Request) -> wiremock::ResponseTemplate {
+                let st = if *self.0.lock().unwrap() {
+                    "DESTROYED"
+                } else {
+                    "READY"
+                };
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "metadata": {
+                        "instanceId": "nsc_bench_win_worker",
+                        "status": st,
+                        "documentedPurpose": "hourglass ephemeral Windows sandbox [mode=worker]",
+                        "shape": { "virtualCpu": 2, "memoryMegabytes": 4_096 },
+                        "applications": [
+                            { "name": "hourglass-worker", "status": "RUNNING" }
+                        ]
+                    }
+                }))
+            }
+        }
+        struct BenchNsDestroy(Arc<Mutex<bool>>);
+        impl wiremock::Respond for BenchNsDestroy {
+            fn respond(&self, _req: &wiremock::Request) -> wiremock::ResponseTemplate {
+                *self.0.lock().unwrap() = true;
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({}))
+            }
+        }
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/namespace.cloud.compute.v1beta.ComputeService/CreateInstance",
+            ))
+            .respond_with(CaptureCreate {
+                payloads: Arc::clone(&captured_create_payloads),
+                destroyed: Arc::clone(&ns_destroyed),
+            })
+            .mount(&ns_server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/namespace.cloud.compute.v1beta.ComputeService/DescribeInstance",
+            ))
+            .respond_with(BenchNsDescribe(Arc::clone(&ns_destroyed)))
+            .mount(&ns_server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/namespace.cloud.compute.v1beta.ComputeService/SuspendInstance",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "metadata": {
+                        "instanceId": "nsc_bench_win_worker",
+                        "status": "SUSPENDED",
+                        "documentedPurpose": "hourglass ephemeral Windows sandbox [mode=worker]",
+                        "shape": { "virtualCpu": 2, "memoryMegabytes": 4_096 }
+                    }
+                })),
+            )
+            .mount(&ns_server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/namespace.cloud.compute.v1beta.ComputeService/DestroyInstance",
+            ))
+            .respond_with(BenchNsDestroy(Arc::clone(&ns_destroyed)))
+            .mount(&ns_server)
+            .await;
+
+        struct StaticNsCreds(String);
+        impl hourglass_core::CredentialSource for StaticNsCreds {
+            fn resolve(
+                &self,
+                _provider_id: &str,
+                _ctx: &hourglass_core::RequestAuthContext,
+            ) -> Result<hourglass_core::ProviderCredentials, HourglassError> {
+                Ok(hourglass_core::ProviderCredentials::Namespace {
+                    api_token: "nsc_bench_test_tok".to_string(),
+                    api_base_url: self.0.clone(),
+                    region: None,
+                    macos_arch: "arm64".to_string(),
+                })
+            }
+        }
+
+        let real_ns_win = Arc::new(
+            hourglass_core::adapters::namespace_windows::NamespaceWindowsProvider::with_config(
+                Arc::new(StaticNsCreds(ns_server.uri())),
+                hourglass_core::NamespaceWindowsProviderConfig {
+                    enabled: true,
+                    api_base_url: Some(ns_server.uri()),
+                    region: None,
+                    windows_arch: Some("amd64".to_string()),
+                },
+                Some(catalog.clone()),
+            ),
+        );
+        let real_providers: Vec<Arc<dyn SandboxProvider>> =
+            vec![real_ns_win as Arc<dyn SandboxProvider>];
+
+        // Default bench args (`image: "alpine:3.20"`) -> omits `imageRef` on Namespace Windows!
+        run_bench_with_providers(
+            &BenchCommandArgs {
+                providers: Some(vec!["namespace_windows".into()]),
+                iterations: 1,
+                mode: CliWorkloadMode::Worker,
+                ..BenchCommandArgs::default()
+            },
+            &catalog,
+            Arc::clone(&ledger),
+            real_providers.clone(),
+        )
+        .await
+        .expect("default image worker bench on real NamespaceWindowsProvider");
+
+        // Explicit Windows container image override -> preserved in `applications[0].imageRef`!
+        let explicit_win_img = "mcr.microsoft.com/windows/nanoserver:ltsc2022";
+        run_bench_with_providers(
+            &BenchCommandArgs {
+                providers: Some(vec!["namespace_windows".into()]),
+                iterations: 1,
+                mode: CliWorkloadMode::Worker,
+                image: explicit_win_img.into(),
+                ..BenchCommandArgs::default()
+            },
+            &catalog,
+            Arc::clone(&ledger),
+            real_providers,
+        )
+        .await
+        .expect("explicit image worker bench on real NamespaceWindowsProvider");
+
+        let payloads = captured_create_payloads.lock().unwrap().clone();
+        assert_eq!(payloads.len(), 2);
+        assert_eq!(payloads[0]["shape"]["os"], "windows");
+        assert_eq!(payloads[0]["applications"][0]["command"], "powershell.exe");
+        assert!(
+            payloads[0]["applications"][0].get("imageRef").is_none(),
+            "default alpine:3.20 benchmark must omit Linux imageRef on Namespace Windows"
+        );
+        assert_eq!(
+            payloads[1]["applications"][0]["imageRef"], explicit_win_img,
+            "explicit Windows image override must be preserved on Namespace Windows"
+        );
     }
 }

@@ -263,7 +263,8 @@ async fn run_command_trial(
     explicit: &RoutingStrategySpec,
     payload_1kib: &[u8],
 ) -> Result<(), HourglassError> {
-    let mut create_req = CreateSandboxRequest::command(image);
+    let effective_image = resolve_bench_image(router, provider_id, image);
+    let mut create_req = CreateSandboxRequest::command(effective_image);
     create_req.egress = egress.clone();
 
     let created = match router.create(&create_req, Some(explicit)).await {
@@ -337,7 +338,8 @@ async fn run_worker_trial(
     } else {
         vec!["sh".to_string(), "-lc".to_string(), "sleep 30".to_string()]
     };
-    let mut worker_req = CreateSandboxRequest::worker(image, entrypoint);
+    let effective_image = resolve_bench_image(router, provider_id, image);
+    let mut worker_req = CreateSandboxRequest::worker(effective_image, entrypoint);
     worker_req.egress = egress.clone();
     worker_req.drain_grace_secs = Some(5);
 
@@ -351,6 +353,23 @@ async fn run_worker_trial(
         let _ = router.drain(&sandbox_id).await;
     }
     let _ = router.destroy(&sandbox_id).await;
+}
+
+const DEFAULT_BENCH_IMAGE: &str = "alpine:3.20";
+
+fn resolve_bench_image(router: &SandboxRouter, provider_id: &str, image: &str) -> String {
+    let trimmed = image.trim();
+    if is_windows_provider(router, provider_id)
+        && (trimmed.is_empty() || trimmed.eq_ignore_ascii_case(DEFAULT_BENCH_IMAGE))
+    {
+        if provider_id == "daytona_windows" {
+            "windows-small".to_string()
+        } else {
+            String::new()
+        }
+    } else {
+        image.to_string()
+    }
 }
 
 fn is_windows_provider(router: &SandboxRouter, provider_id: &str) -> bool {

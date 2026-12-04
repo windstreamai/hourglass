@@ -1532,7 +1532,7 @@ fn resolve_namespace_status_and_diagnostics(
                 .map(str::trim)
                 .is_some_and(|e| !e.is_empty());
             let is_graceful_drained_stop = was_drained
-                && vm_state == SandboxState::Stopped
+                && matches!(vm_state, SandboxState::Stopped | SandboxState::Draining)
                 && !app_is_explicit_fail
                 && !app_error_present
                 && matches!(app.exit_code, None | Some(0 | 143));
@@ -1555,12 +1555,15 @@ fn resolve_namespace_status_and_diagnostics(
                         classify_namespace_failed_state(WorkloadMode::Worker, lifecycle, env, ec);
                     return (SandboxState::Failed, ec, Some(fc));
                 }
+                if vm_state == SandboxState::Draining {
+                    return (SandboxState::Draining, None, None);
+                }
                 return (SandboxState::Stopped, ec, None);
             }
         }
     }
 
-    let ec = if vm_state == SandboxState::Running {
+    let ec = if matches!(vm_state, SandboxState::Running | SandboxState::Draining) {
         None
     } else {
         extract_namespace_app_exit_code(env, mode)
@@ -1770,7 +1773,8 @@ impl SandboxProvider for NamespaceWindowsProvider {
 
         let sanitized_guest_env = sanitize_windows_guest_env(req.env.expose_for_guest_injection());
         let guest_env_ref = &sanitized_guest_env;
-        let image_ref = Some(req.image.trim()).filter(|s| !s.is_empty());
+        let image_ref = Some(req.image.trim())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("alpine:3.20"));
         let applications = if !req.entrypoint.is_empty() && !req.entrypoint[0].trim().is_empty() {
             let app_name = match req.mode {
                 WorkloadMode::Worker => "hourglass-worker",
@@ -7378,5 +7382,126 @@ mod tests {
             Some(FailureCode::WorkerEntrypointFailed)
         );
         assert!(!post_unpolled_st.receipt.outcome.ok);
+
+        // 8. Transitional graceful drain (`READY/RUNNING -> SUSPENDING/EXITED(143) -> SUSPENDED/EXITED(143)`):
+        //    an intermediate `SUSPENDING` response where `hourglass-worker` already terminated with 143
+        //    must NOT poison `failed_details`; once `SUSPENDED` is observed, both `drain()` and `status()`
+        //    report `SandboxState::Stopped` with a successful receipt.
+        *create_body.lock().unwrap() = json!({
+            "metadata": {
+                "instanceId": "nsc_win_transitional_143",
+                "status": "READY",
+                "documentedPurpose": DOCUMENTED_PURPOSE_WORKER,
+                "shape": { "virtualCpu": 4, "memoryMegabytes": 8_192 },
+                "applications": [
+                    { "name": "hourglass-worker", "status": "RUNNING" }
+                ]
+            }
+        });
+        *desc_body.lock().unwrap() = create_body.lock().unwrap().clone();
+        router
+            .spawn_worker(&worker_req, Some(&explicit_ns))
+            .await
+            .expect("spawn worker nsc_win_transitional_143");
+
+        *suspend_body.lock().unwrap() = json!({
+            "metadata": {
+                "instanceId": "nsc_win_transitional_143",
+                "status": "SUSPENDING",
+                "documentedPurpose": DOCUMENTED_PURPOSE_WORKER,
+                "shape": { "virtualCpu": 4, "memoryMegabytes": 8_192 },
+                "applications": [
+                    {
+                        "name": "hourglass-worker",
+                        "status": "EXITED",
+                        "exitCode": 143
+                    }
+                ]
+            }
+        });
+        let describe_calls_for_transitional = Arc::new(Mutex::new(0usize));
+        struct SequencedTransitionalDescribe(Arc<Mutex<usize>>);
+        impl Respond for SequencedTransitionalDescribe {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                let mut g = self.0.lock().unwrap();
+                *g += 1;
+                let body = match *g {
+                    // Call 1: pre-suspend warm DescribeInstance -> still READY/RUNNING.
+                    1 => json!({
+                        "metadata": {
+                            "instanceId": "nsc_win_transitional_143",
+                            "status": "READY",
+                            "documentedPurpose": DOCUMENTED_PURPOSE_WORKER,
+                            "shape": { "virtualCpu": 4, "memoryMegabytes": 8_192 },
+                            "applications": [
+                                { "name": "hourglass-worker", "status": "RUNNING" }
+                            ]
+                        }
+                    }),
+                    // Call 2: first post-suspend poll -> still SUSPENDING with EXITED/143.
+                    2 => json!({
+                        "metadata": {
+                            "instanceId": "nsc_win_transitional_143",
+                            "status": "SUSPENDING",
+                            "documentedPurpose": DOCUMENTED_PURPOSE_WORKER,
+                            "shape": { "virtualCpu": 4, "memoryMegabytes": 8_192 },
+                            "applications": [
+                                {
+                                    "name": "hourglass-worker",
+                                    "status": "EXITED",
+                                    "exitCode": 143
+                                }
+                            ]
+                        }
+                    }),
+                    // Call 3+: reaches SUSPENDED with EXITED/143.
+                    _ => json!({
+                        "metadata": {
+                            "instanceId": "nsc_win_transitional_143",
+                            "status": "SUSPENDED",
+                            "documentedPurpose": DOCUMENTED_PURPOSE_WORKER,
+                            "shape": { "virtualCpu": 4, "memoryMegabytes": 8_192 },
+                            "applications": [
+                                {
+                                    "name": "hourglass-worker",
+                                    "status": "EXITED",
+                                    "exitCode": 143
+                                }
+                            ]
+                        }
+                    }),
+                };
+                ResponseTemplate::new(200).set_body_json(body)
+            }
+        }
+        server.reset().await;
+        Mock::given(method("POST"))
+            .and(path(SUSPEND_INSTANCE_PATH))
+            .respond_with(DynamicJson(Arc::clone(&suspend_body)))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(DESCRIBE_INSTANCE_PATH))
+            .respond_with(SequencedTransitionalDescribe(Arc::clone(
+                &describe_calls_for_transitional,
+            )))
+            .mount(&server)
+            .await;
+
+        let transitional_drained = router
+            .drain("nsc_win_transitional_143")
+            .await
+            .expect("drain across SUSPENDING/EXITED(143) -> SUSPENDED/EXITED(143)");
+        assert_eq!(transitional_drained.data.state, SandboxState::Stopped);
+        assert_eq!(transitional_drained.data.failure_code, None);
+        assert!(transitional_drained.receipt.outcome.ok);
+
+        let transitional_post_st = router
+            .status("nsc_win_transitional_143")
+            .await
+            .expect("status after transitional 143 drain");
+        assert_eq!(transitional_post_st.data.state, SandboxState::Stopped);
+        assert_eq!(transitional_post_st.data.failure_code, None);
+        assert!(transitional_post_st.receipt.outcome.ok);
     }
 }
