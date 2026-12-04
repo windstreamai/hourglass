@@ -730,6 +730,9 @@ impl NamespaceWindowsProvider {
                 .as_ref()
                 .and_then(|em| em.command_service_endpoint.clone()),
         );
+        let already_suspended = raw_lifecycle
+            .map(str::trim)
+            .is_some_and(|s| s.eq_ignore_ascii_case("SUSPENDED"));
         let now = Instant::now();
         let recovered = NamespaceWindowsSession {
             mode: observed_mode,
@@ -739,7 +742,11 @@ impl NamespaceWindowsProvider {
             observed_resources: observed_resources.clone(),
             guest_env: BTreeMap::new(),
             guest_env_loaded: observed_mode != Some(WorkloadMode::Command),
-            drain_provenance: DrainProvenance::None,
+            drain_provenance: if already_suspended {
+                DrainProvenance::ConfirmedInactive
+            } else {
+                DrainProvenance::None
+            },
             accumulated_active_ms: 0,
             active_since: should_meter.then_some(now),
             last_billed_at: should_meter.then_some(now),
@@ -873,11 +880,14 @@ impl NamespaceWindowsProvider {
         resources: ResourceSpec,
         partial_resources: PartialNamespaceResources,
         observed_resources: Option<ResourceSpec>,
+        mark_drained: bool,
     ) -> (Option<u64>, u64) {
         let now = Instant::now();
         let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = guard.get_mut(sandbox_id) {
-            existing.drain_provenance = DrainProvenance::ConfirmedInactive;
+            if mark_drained {
+                existing.drain_provenance = DrainProvenance::ConfirmedInactive;
+            }
             existing.partial_resources.merge_from(partial_resources);
             if let Some(obs) = existing.partial_resources.resolve().or(observed_resources) {
                 existing.observed_resources = Some(obs);
@@ -913,7 +923,11 @@ impl NamespaceWindowsProvider {
                     observed_resources,
                     guest_env: BTreeMap::new(),
                     guest_env_loaded: true,
-                    drain_provenance: DrainProvenance::ConfirmedInactive,
+                    drain_provenance: if mark_drained {
+                        DrainProvenance::ConfirmedInactive
+                    } else {
+                        DrainProvenance::None
+                    },
                     accumulated_active_ms: drain_ms.max(1),
                     active_since: None,
                     last_billed_at: None,
@@ -2816,6 +2830,8 @@ impl SandboxProvider for NamespaceWindowsProvider {
             }
         };
         self.require_worker_mode(sandbox_id, session.mode, &session.resources)?;
+        let allow_graceful_sigterm =
+            !(session.paused_at.is_some() && session.drain_provenance == DrainProvenance::None);
         let mut partial_acc = session.partial_resources;
         let mut observed_resources = session.observed_resources;
         let resources_spec = session.resources;
@@ -2880,7 +2896,12 @@ impl SandboxProvider for NamespaceWindowsProvider {
                     .unwrap_or_else(|| extract_resources_from_envelope(&env, &resources_spec));
                 let lc = env.metadata.as_ref().and_then(|m| m.lifecycle.as_deref());
                 let (resolved_st, resolved_ec, resolved_fc) =
-                    resolve_namespace_status_and_diagnostics(WorkloadMode::Worker, lc, &env, true);
+                    resolve_namespace_status_and_diagnostics(
+                        WorkloadMode::Worker,
+                        lc,
+                        &env,
+                        allow_graceful_sigterm,
+                    );
                 if resolved_st == SandboxState::Failed {
                     failed_details = Some((
                         resolved_fc.unwrap_or(FailureCode::WorkerEntrypointFailed),
@@ -2939,7 +2960,12 @@ impl SandboxProvider for NamespaceWindowsProvider {
                     .unwrap_or_else(|| extract_resources_from_envelope(&env, &resources_spec));
                 let lc = env.metadata.as_ref().and_then(|m| m.lifecycle.as_deref());
                 let (resolved_st, resolved_ec, resolved_fc) =
-                    resolve_namespace_status_and_diagnostics(WorkloadMode::Worker, lc, &env, true);
+                    resolve_namespace_status_and_diagnostics(
+                        WorkloadMode::Worker,
+                        lc,
+                        &env,
+                        allow_graceful_sigterm,
+                    );
                 if resolved_st == SandboxState::Failed {
                     failed_details = Some((
                         resolved_fc.unwrap_or(FailureCode::WorkerEntrypointFailed),
@@ -2971,6 +2997,7 @@ impl SandboxProvider for NamespaceWindowsProvider {
                 resources_spec.clone(),
                 partial_acc,
                 observed_resources.clone(),
+                allow_graceful_sigterm,
             )
         } else {
             self.record_draining_session_ms(
