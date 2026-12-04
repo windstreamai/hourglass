@@ -33,6 +33,27 @@ pub trait SandboxProvider: Send + Sync {
         None
     }
 
+    /// Request-aware eligibility check invoked by [`crate::router::filter_eligible_providers`].
+    ///
+    /// By default, enforces [`Self::max_resources`] against `req.resources` and
+    /// `req.capabilities.min_resources`. Providers whose effective resource ceiling depends on
+    /// request fields (such as an explicit snapshot tier versus a configured default snapshot)
+    /// can override this method so Stage 1 filtering neither over-clamps explicit overrides nor
+    /// admits generic requests that exceed built-in tiers.
+    fn supports_request(&self, req: &CreateSandboxRequest) -> bool {
+        if let Some(ceiling) = self.max_resources() {
+            if !req.resources.fits_within(&ceiling) {
+                return false;
+            }
+            if let Some(min_res) = &req.capabilities.min_resources {
+                if !min_res.fits_within(&ceiling) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// Provisions a sandbox in `Command` or `Worker` mode according to `req.mode`.
     async fn create(
         &self,

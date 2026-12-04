@@ -1835,11 +1835,49 @@ mod tests {
             let argv = build_powershell_encoded_argv(script);
             let mut cmd = std::process::Command::new(&argv[0]);
             cmd.args(&argv[1..]);
+            cmd.current_dir(std::env::temp_dir());
             for (k, v) in env_pairs {
                 cmd.env(k, v);
             }
             cmd.output().expect("spawn powershell.exe")
         };
+
+        // 0. Before any file I/O touches C:\workspace, verify PS_EXEC_BOOTSTRAP_SCRIPT launched
+        //    outside C:\workspace creates C:\workspace, scrubs HG_EXEC_* env vars, and pipes stdin.
+        let mut boot_env = BTreeMap::new();
+        let mapped_cwd = populate_windows_exec_env(
+            &mut boot_env,
+            &BTreeMap::from([("USER_VISIBLE_KEY".to_string(), "ok-val".to_string())]),
+            &[
+                "powershell.exe".to_string(),
+                "-NoProfile".to_string(),
+                "-NonInteractive".to_string(),
+                "-Command".to_string(),
+                "$inText = [Console]::In.ReadToEnd(); $leaked = @(Get-ChildItem Env: | Where-Object { $_.Name -match '^(?i)HG_(EXEC|IO)_' }).Count; [Console]::Write(\"$((Get-Location).Path)|$env:USER_VISIBLE_KEY|$leaked|$inText\")".to_string(),
+            ],
+            None,
+            WindowsStdinSource::Inline(b"live-stdin"),
+        );
+        assert_eq!(mapped_cwd, r"C:\workspace");
+        let boot_pairs: Vec<(&str, &str)> = boot_env
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let boot_out = run_ps(PS_EXEC_BOOTSTRAP_SCRIPT, &boot_pairs);
+        assert!(
+            boot_out.status.success(),
+            "PS_EXEC_BOOTSTRAP_SCRIPT failed: stderr={}",
+            String::from_utf8_lossy(&boot_out.stderr)
+        );
+        let boot_stdout = String::from_utf8_lossy(&boot_out.stdout);
+        let boot_parts: Vec<&str> = boot_stdout.split('|').collect();
+        assert_eq!(
+            boot_parts.len(),
+            4,
+            "unexpected bootstrap output: {boot_stdout}"
+        );
+        assert!(boot_parts[0].eq_ignore_ascii_case(r"C:\workspace"));
+        assert_eq!(&boot_parts[1..], &["ok-val", "0", "live-stdin"]);
 
         let sub = format!("hg_live_ps_{}", std::process::id());
         let guest_empty = format!(r"C:\workspace\{sub}\empty.txt");

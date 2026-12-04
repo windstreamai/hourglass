@@ -231,11 +231,10 @@ impl DaytonaWindowsProvider {
             .len()
     }
 
-    fn select_and_validate_snapshot<'a>(
+    fn resolve_snapshot_and_tier<'a>(
         &'a self,
         req: &'a CreateSandboxRequest,
-        operation: SandboxOperation,
-    ) -> Result<(&'a str, Option<ResourceSpec>), HourglassError> {
+    ) -> Result<(&'a str, Option<ResourceSpec>), ResourceSpec> {
         let baseline = default_daytona_windows_resources();
         let valid_spec = |s: &ResourceSpec| s.vcpu.is_finite() && s.vcpu > 0.0 && s.memory_mb > 0;
         if !valid_spec(&req.resources)
@@ -245,12 +244,7 @@ impl DaytonaWindowsProvider {
                 .as_ref()
                 .is_some_and(|m| !valid_spec(m))
         {
-            let err = HourglassError::provider(
-                PROVIDER_ID,
-                FailureCode::CapabilityUnsatisfied,
-                DiagnosticStep::CapabilityGate,
-            );
-            return Err(self.attach_failure_receipt(err, None, req.mode, operation, &baseline));
+            return Err(baseline);
         }
 
         let stripped = strip_daytona_scheme(&req.image);
@@ -273,12 +267,7 @@ impl DaytonaWindowsProvider {
                     return Ok((tier_name, Some(tier_spec.clone())));
                 }
             }
-            let err = HourglassError::provider(
-                PROVIDER_ID,
-                FailureCode::CapabilityUnsatisfied,
-                DiagnosticStep::CapabilityGate,
-            );
-            return Err(self.attach_failure_receipt(err, None, req.mode, operation, &baseline));
+            return Err(baseline);
         }
 
         let explicit = if stripped.is_empty() || stripped == "alpine:3.20" {
@@ -295,17 +284,28 @@ impl DaytonaWindowsProvider {
                 .as_ref()
                 .is_none_or(|m| m.fits_within(&tier_spec));
             if !fits_req || !fits_min {
-                let err = HourglassError::provider(
-                    PROVIDER_ID,
-                    FailureCode::CapabilityUnsatisfied,
-                    DiagnosticStep::CapabilityGate,
-                );
-                return Err(self.attach_failure_receipt(err, None, req.mode, operation, &tier_spec));
+                return Err(tier_spec);
             }
             Ok((explicit, Some(tier_spec)))
         } else {
             Ok((explicit, None))
         }
+    }
+
+    fn select_and_validate_snapshot<'a>(
+        &'a self,
+        req: &'a CreateSandboxRequest,
+        operation: SandboxOperation,
+    ) -> Result<(&'a str, Option<ResourceSpec>), HourglassError> {
+        self.resolve_snapshot_and_tier(req)
+            .map_err(|metered_resources| {
+                let err = HourglassError::provider(
+                    PROVIDER_ID,
+                    FailureCode::CapabilityUnsatisfied,
+                    DiagnosticStep::CapabilityGate,
+                );
+                self.attach_failure_receipt(err, None, req.mode, operation, &metered_resources)
+            })
     }
 
     fn record_active_operation_ms(
@@ -756,7 +756,6 @@ impl DaytonaWindowsProvider {
             format!("powershell.exe -NoProfile -NonInteractive -EncodedCommand {encoded_ps}");
         let payload = DaytonaProcessExecRequest {
             command,
-            cwd: None,
             env: io_env,
             timeout: Some(timeout_secs.max(1)),
         };
@@ -882,7 +881,6 @@ impl DaytonaWindowsProvider {
             format!("powershell.exe -NoProfile -NonInteractive -EncodedCommand {encoded_ps}");
         let payload = DaytonaProcessExecRequest {
             command,
-            cwd: None,
             env: &cleanup_env,
             timeout: Some(5),
         };
@@ -1029,8 +1027,6 @@ struct DaytonaCreateResponse {
 #[derive(Serialize)]
 struct DaytonaProcessExecRequest<'a> {
     command: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    cwd: Option<&'a str>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     env: &'a BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1261,17 +1257,8 @@ impl SandboxProvider for DaytonaWindowsProvider {
         &self.capabilities
     }
 
-    fn max_resources(&self) -> Option<ResourceSpec> {
-        match self
-            .config
-            .default_snapshot
-            .as_deref()
-            .map(strip_daytona_scheme)
-            .filter(|s| !s.is_empty())
-        {
-            None => known_windows_snapshot_resources("windows-xlarge"),
-            Some(configured) => known_windows_snapshot_resources(configured),
-        }
+    fn supports_request(&self, req: &CreateSandboxRequest) -> bool {
+        self.resolve_snapshot_and_tier(req).is_ok()
     }
 
     async fn create(
@@ -1749,17 +1736,28 @@ impl SandboxProvider for DaytonaWindowsProvider {
             if bytes.len() > WINDOWS_MAX_INLINE_PAYLOAD_BYTES {
                 let temp_filename = format!(".hourglass_stdin_{}.tmp", Uuid::new_v4());
                 let temp_guest_path = format!(r"{WINDOWS_WORKSPACE_ROOT}\{temp_filename}");
-                self.write_guest_file_chunked(
-                    effective_toolbox,
-                    sandbox_id,
-                    &api_key,
-                    &temp_guest_path,
-                    bytes,
-                    DiagnosticStep::Exec,
-                    SandboxOperation::Exec,
-                    &metered_spec,
-                )
-                .await?;
+                if let Err(err) = self
+                    .write_guest_file_chunked(
+                        effective_toolbox,
+                        sandbox_id,
+                        &api_key,
+                        &temp_guest_path,
+                        bytes,
+                        DiagnosticStep::Exec,
+                        SandboxOperation::Exec,
+                        &metered_spec,
+                    )
+                    .await
+                {
+                    self.best_effort_delete_guest_file(
+                        effective_toolbox,
+                        sandbox_id,
+                        &api_key,
+                        &temp_guest_path,
+                    )
+                    .await;
+                    return Err(err);
+                }
                 staged_stdin_path = Some(temp_guest_path);
             }
         }
@@ -1771,7 +1769,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
         };
 
         let mut merged_env = session.guest_env.clone();
-        let mapped_cwd = populate_windows_exec_env(
+        let _mapped_cwd = populate_windows_exec_env(
             &mut merged_env,
             req.env.expose_for_guest_injection(),
             &req.argv,
@@ -1784,7 +1782,6 @@ impl SandboxProvider for DaytonaWindowsProvider {
 
         let payload = DaytonaProcessExecRequest {
             command,
-            cwd: Some(mapped_cwd.as_str()),
             env: &merged_env,
             timeout: req.timeout_ms.map(|ms| (ms / 1000).max(1)),
         };
@@ -2953,7 +2950,10 @@ mod tests {
                 }
 
                 assert_eq!(decoded_ps, PS_EXEC_BOOTSTRAP_SCRIPT);
-                assert_eq!(v["cwd"], r"C:\workspace");
+                assert!(
+                    v.get("cwd").is_none(),
+                    "exec must omit outer toolbox cwd so PS_EXEC_BOOTSTRAP_SCRIPT can create C:\\workspace first"
+                );
                 assert_eq!(v["env"]["HOURGLASS_WORKSPACE"], r"C:\workspace");
                 assert_eq!(v["env"]["HG_EXEC_CWD"], r"C:\workspace");
                 assert_eq!(v["env"]["HG_EXEC_EXE"], "powershell.exe");
@@ -3242,14 +3242,20 @@ mod tests {
             .await;
 
         let provider = daytona_windows_for(&server.uri());
-        assert_eq!(
-            provider.max_resources(),
-            Some(ResourceSpec {
-                vcpu: 8.0,
-                memory_mb: 32_768,
-                disk_mb: Some(245_760),
-            })
-        );
+        assert_eq!(provider.max_resources(), None);
+        let mut generic_xl = CreateSandboxRequest::command("alpine:3.20");
+        generic_xl.resources = ResourceSpec {
+            vcpu: 8.0,
+            memory_mb: 32_768,
+            disk_mb: Some(245_760),
+        };
+        assert!(provider.supports_request(&generic_xl));
+        let mut generic_over = CreateSandboxRequest::command("alpine:3.20");
+        generic_over.resources = ResourceSpec::new(16.0, 65_536);
+        assert!(!provider.supports_request(&generic_over));
+        let mut custom_over = CreateSandboxRequest::command("custom-win-reported");
+        custom_over.resources = ResourceSpec::new(16.0, 65_536);
+        assert!(provider.supports_request(&custom_over));
 
         // 1. Default image ("alpine:3.20") with 2 vCPU auto-selects "windows-medium".
         let mut med_req = CreateSandboxRequest::command("alpine:3.20");
@@ -5383,5 +5389,333 @@ mod tests {
                 "truncate".to_string()
             )
         );
+    }
+
+    #[tokio::test]
+    async fn daytona_windows_router_allows_explicit_larger_and_custom_snapshots_with_small_default_and_gates_generic_overflow(
+    ) {
+        use crate::conformance::FakeSandboxProvider;
+        use crate::types::{CapabilityDescriptor, EgressCapability, IsolationTier, OsEnvironment};
+
+        let server = MockServer::start().await;
+        let recorded_snapshots: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        struct DefaultOverrideCreateResponder(Arc<Mutex<Vec<String>>>);
+        impl Respond for DefaultOverrideCreateResponder {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let snap = v["snapshot"].as_str().unwrap().to_string();
+                let mut guard = self.0.lock().unwrap();
+                guard.push(snap.clone());
+                let idx = guard.len();
+                if snap == "org-win-16vcpu" {
+                    ResponseTemplate::new(201).set_body_json(json!({
+                        "id": format!("dtn_def_override_{idx}"),
+                        "state": "started",
+                        "snapshot": snap,
+                        "cpu": 16.0,
+                        "memory": 64.0
+                    }))
+                } else {
+                    ResponseTemplate::new(201).set_body_json(json!({
+                        "id": format!("dtn_def_override_{idx}"),
+                        "state": "started",
+                        "snapshot": snap
+                    }))
+                }
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path("/api/sandbox"))
+            .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+            .respond_with(DefaultOverrideCreateResponder(Arc::clone(
+                &recorded_snapshots,
+            )))
+            .mount(&server)
+            .await;
+
+        let mut cfg = HourglassConfig::default();
+        cfg.providers.daytona_windows.enabled = true;
+        cfg.providers.daytona_windows.default_snapshot = Some("windows-small".to_string());
+        cfg.providers.daytona.api_base_url = Some(format!("{}/api", server.uri()));
+        cfg.providers.daytona.toolbox_base_url = Some(format!("{}/toolbox", server.uri()));
+        cfg.providers.daytona.target = Some("us".to_string());
+        let env_map = BTreeMap::from([(
+            "DAYTONA_API_KEY".to_string(),
+            TEST_DAYTONA_WIN_KEY.to_string(),
+        )]);
+        let creds =
+            Arc::new(EnvConfigCredentialSource::with_env_map(cfg.clone(), env_map).unwrap());
+        let daytona_win = Arc::new(
+            DaytonaWindowsProvider::with_config(
+                creds,
+                cfg.providers.daytona_windows,
+                PricingCatalog::builtin().ok(),
+            )
+            .with_provision_poll_policy(2, Duration::from_millis(5)),
+        );
+
+        let fallback_caps = CapabilityDescriptor {
+            provider_id: "win_fallback".to_string(),
+            os_environment: OsEnvironment::Windows,
+            isolation_tier: IsolationTier::MicroVm,
+            egress_modes: vec![EgressCapability::None, EgressCapability::Full],
+            secret_proxy_supported: false,
+            zero_ambient_credentials: true,
+            warm_pool_supported: false,
+            snapshot_pause_supported: false,
+            command_mode: true,
+            worker_mode: true,
+        };
+        let win_fallback = Arc::new(FakeSandboxProvider::with_capabilities(
+            fallback_caps,
+            BillingModel::Local,
+        ));
+
+        let router = SandboxRouter::builder()
+            .provider(Arc::clone(&daytona_win) as Arc<dyn SandboxProvider>)
+            .provider(win_fallback as Arc<dyn SandboxProvider>)
+            .default_strategy(RoutingStrategySpec::FallbackChain {
+                providers: vec![PROVIDER_ID.to_string(), "win_fallback".to_string()],
+            })
+            .build();
+
+        // 1. Explicit `windows-large` (`4 vCPU / 16 GiB`) succeeds on `daytona_windows` despite `default_snapshot = "windows-small"`.
+        let mut explicit_large = CreateSandboxRequest::command("windows-large");
+        explicit_large.resources = ResourceSpec::new(4.0, 16_384);
+        explicit_large.capabilities.os_environment = Some(OsEnvironment::Windows);
+        let large_out = router
+            .create(&explicit_large, None)
+            .await
+            .expect("explicit windows-large must not be clamped by windows-small default");
+        assert_eq!(large_out.data.provider_id, PROVIDER_ID);
+        assert_eq!(large_out.receipt.resources.vcpu, 4.0);
+        assert_eq!(large_out.receipt.resources.memory_mb, 16_384);
+
+        // 2. Explicit custom snapshot (`16 vCPU / 64 GiB`) also passes Stage 1 and verifies post-create resources.
+        let mut explicit_custom = CreateSandboxRequest::command("daytona://org-win-16vcpu");
+        explicit_custom.resources = ResourceSpec::new(16.0, 65_536);
+        explicit_custom.capabilities.os_environment = Some(OsEnvironment::Windows);
+        let custom_out = router
+            .create(&explicit_custom, None)
+            .await
+            .expect("explicit custom snapshot > windows-xlarge must pass router gate");
+        assert_eq!(custom_out.data.provider_id, PROVIDER_ID);
+        assert_eq!(custom_out.receipt.resources.vcpu, 16.0);
+        assert_eq!(custom_out.receipt.resources.memory_mb, 65_536);
+
+        // 3. Generic image (`"alpine:3.20"`) with `4 vCPU / 16 GiB` resolves against `default_snapshot = "windows-small"`
+        //    (`1 vCPU / 4 GiB`), is filtered out at Stage 1 without hitting Daytona HTTP, and routes to `win_fallback`.
+        let mut generic_large = CreateSandboxRequest::command("alpine:3.20");
+        generic_large.resources = ResourceSpec::new(4.0, 16_384);
+        generic_large.capabilities.os_environment = Some(OsEnvironment::Windows);
+        let fallback_out = router
+            .create(&generic_large, None)
+            .await
+            .expect("generic 4 vCPU request must skip windows-small default to win_fallback");
+        assert_eq!(fallback_out.data.provider_id, "win_fallback");
+
+        assert_eq!(
+            *recorded_snapshots.lock().unwrap(),
+            vec!["windows-large".to_string(), "org-win-16vcpu".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn daytona_windows_first_exec_succeeds_on_clean_snapshot_before_workspace_exists() {
+        let server = MockServer::start().await;
+        let workspace_exists = Arc::new(Mutex::new(false));
+
+        Mock::given(method("POST"))
+            .and(path("/api/sandbox"))
+            .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "id": "dtn_clean_ws_01",
+                "state": "started",
+                "snapshot": "windows-small",
+                "labels": { "hourglass.mode": "command" }
+            })))
+            .mount(&server)
+            .await;
+
+        struct CleanSnapshotToolboxResponder(Arc<Mutex<bool>>);
+        impl Respond for CleanSnapshotToolboxResponder {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let mut ws_guard = self.0.lock().unwrap();
+                if let Some(outer_cwd) = v.get("cwd").and_then(|c| c.as_str()) {
+                    if !*ws_guard && outer_cwd.to_ascii_lowercase().starts_with(r"c:\workspace") {
+                        return ResponseTemplate::new(500).set_body_json(json!({
+                            "message": format!("The directory name is invalid: {outer_cwd}")
+                        }));
+                    }
+                }
+                assert!(
+                    v.get("cwd").is_none(),
+                    "Daytona Windows toolbox execute must omit outer cwd"
+                );
+                let b64_script = v["command"]
+                    .as_str()
+                    .unwrap()
+                    .strip_prefix("powershell.exe -NoProfile -NonInteractive -EncodedCommand ")
+                    .unwrap();
+                let decoded_ps = decode_powershell_utf16le_b64(b64_script).unwrap();
+                assert_eq!(decoded_ps, PS_EXEC_BOOTSTRAP_SCRIPT);
+                assert!(decoded_ps
+                    .contains("[void][System.IO.Directory]::CreateDirectory('C:\\workspace')"));
+                *ws_guard = true;
+                assert_eq!(v["env"]["HG_EXEC_CWD"], r"C:\workspace");
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "exitCode": 0,
+                    "result": "C:\\workspace\r\n"
+                }))
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path("/toolbox/dtn_clean_ws_01/process/execute"))
+            .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+            .respond_with(CleanSnapshotToolboxResponder(Arc::clone(&workspace_exists)))
+            .mount(&server)
+            .await;
+
+        let provider = daytona_windows_for(&server.uri());
+        let created = provider
+            .create(&CreateSandboxRequest::command("windows-small"))
+            .await
+            .expect("create clean snapshot");
+        assert!(!*workspace_exists.lock().unwrap());
+
+        let out = provider
+            .exec(
+                &created.data.sandbox_id,
+                &ExecRequest::new(["cmd.exe", "/c", "cd"]),
+            )
+            .await
+            .expect("first exec without prior file I/O must succeed on clean snapshot");
+        assert_eq!(out.data.exit_code, 0);
+        assert_eq!(out.data.stdout_utf8_lossy(), "C:\\workspace\r\n");
+        assert!(*workspace_exists.lock().unwrap());
+    }
+
+    #[tokio::test]
+    async fn daytona_windows_failed_chunked_stdin_staging_deletes_partial_temp_file() {
+        const TWO_CHUNK_LEN: usize = 32 * 1024;
+
+        let server = MockServer::start().await;
+        let uploaded_files: Arc<Mutex<BTreeMap<String, Vec<u8>>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+        let deleted_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let append_failure_mode: Arc<Mutex<&'static str>> = Arc::new(Mutex::new("http_502"));
+
+        Mock::given(method("POST"))
+            .and(path("/api/sandbox"))
+            .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "id": "dtn_stdin_partial_01",
+                "state": "started",
+                "snapshot": "windows-small",
+                "labels": { "hourglass.mode": "command" }
+            })))
+            .mount(&server)
+            .await;
+
+        struct PartialStdinFailureResponder {
+            uploaded_files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+            deleted_paths: Arc<Mutex<Vec<String>>>,
+            append_failure_mode: Arc<Mutex<&'static str>>,
+        }
+        impl Respond for PartialStdinFailureResponder {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let b64_script = v["command"]
+                    .as_str()
+                    .unwrap()
+                    .strip_prefix("powershell.exe -NoProfile -NonInteractive -EncodedCommand ")
+                    .unwrap();
+                let decoded_ps = decode_powershell_utf16le_b64(b64_script).unwrap();
+                let env_obj = v["env"].as_object().unwrap();
+
+                if decoded_ps == PS_WRITE_FILE_SCRIPT {
+                    let target = env_obj["HG_IO_PATH"].as_str().unwrap().to_string();
+                    let mode = env_obj["HG_IO_MODE"].as_str().unwrap();
+                    if mode == "truncate" {
+                        let chunk = BASE64_STANDARD
+                            .decode(env_obj["HG_IO_B64"].as_str().unwrap().as_bytes())
+                            .unwrap();
+                        self.uploaded_files.lock().unwrap().insert(target, chunk);
+                        return ResponseTemplate::new(200).set_body_json(json!({
+                            "exitCode": 0,
+                            "result": ""
+                        }));
+                    }
+                    assert_eq!(mode, "append");
+                    return match *self.append_failure_mode.lock().unwrap() {
+                        "http_502" => {
+                            ResponseTemplate::new(502).set_body_string("chunk2 gateway error")
+                        }
+                        "nonzero_exit" => ResponseTemplate::new(200).set_body_json(json!({
+                            "exitCode": 1,
+                            "result": ""
+                        })),
+                        other => panic!("unexpected failure mode: {other}"),
+                    };
+                }
+
+                if decoded_ps == PS_DELETE_FILE_SCRIPT {
+                    let target = env_obj["HG_IO_PATH"].as_str().unwrap().to_string();
+                    self.uploaded_files.lock().unwrap().remove(&target);
+                    self.deleted_paths.lock().unwrap().push(target);
+                    return ResponseTemplate::new(200).set_body_json(json!({
+                        "exitCode": 0,
+                        "result": ""
+                    }));
+                }
+
+                panic!("PS_EXEC_BOOTSTRAP_SCRIPT must not run after failed stdin staging");
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path("/toolbox/dtn_stdin_partial_01/process/execute"))
+            .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+            .respond_with(PartialStdinFailureResponder {
+                uploaded_files: Arc::clone(&uploaded_files),
+                deleted_paths: Arc::clone(&deleted_paths),
+                append_failure_mode: Arc::clone(&append_failure_mode),
+            })
+            .mount(&server)
+            .await;
+
+        let provider = daytona_windows_for(&server.uri());
+        let created = provider
+            .create(&CreateSandboxRequest::command("windows-small"))
+            .await
+            .expect("create");
+        let sbx_id = &created.data.sandbox_id;
+
+        let mut exec_req = ExecRequest::new(["powershell.exe", "-Command", "read-stdin"]);
+        exec_req.stdin = Some(vec![0xAB; TWO_CHUNK_LEN]);
+
+        // 1. Chunk 1 succeeds (`truncate`), chunk 2 fails with HTTP 502 -> partial temp file is deleted.
+        let err_502 = provider.exec(sbx_id, &exec_req).await.unwrap_err();
+        assert_eq!(err_502.failure_code(), FailureCode::Provider5xx);
+        assert!(
+            uploaded_files.lock().unwrap().is_empty(),
+            "partial .hourglass_stdin_*.tmp must be removed after chunk 2 HTTP 502"
+        );
+        assert_eq!(deleted_paths.lock().unwrap().len(), 1);
+        assert!(deleted_paths.lock().unwrap()[0].starts_with(r"C:\workspace\.hourglass_stdin_"));
+
+        // 2. Chunk 1 succeeds (`truncate`), chunk 2 fails with guest exitCode != 0 -> partial temp file is deleted.
+        *append_failure_mode.lock().unwrap() = "nonzero_exit";
+        let err_io = provider.exec(sbx_id, &exec_req).await.unwrap_err();
+        assert_eq!(err_io.failure_code(), FailureCode::FileIoError);
+        assert!(
+            uploaded_files.lock().unwrap().is_empty(),
+            "partial .hourglass_stdin_*.tmp must be removed after chunk 2 FileIoError"
+        );
+        assert_eq!(deleted_paths.lock().unwrap().len(), 2);
     }
 }
