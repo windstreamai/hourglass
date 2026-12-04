@@ -345,6 +345,37 @@ export function createModalBridgeDriver({
     };
   }
 
+  async function observeStoppedDurationMs(id) {
+    const entry = sessions.get(id);
+    if (!entry) {
+      return null;
+    }
+    let pollCode = entry.exitCode;
+    if (!Number.isInteger(pollCode) && typeof entry.sb.poll === "function") {
+      try {
+        pollCode = await entry.sb.poll();
+      } catch {
+        pollCode = null;
+      }
+      if (Number.isInteger(pollCode)) {
+        entry.exitCode = pollCode;
+        if (entry.stoppedAt === null) {
+          entry.stoppedAt = performance.now();
+        }
+        if (entry.watchTimer !== null) {
+          clearInterval(entry.watchTimer);
+          entry.watchTimer = null;
+        }
+      }
+    }
+    if (!Number.isInteger(pollCode)) {
+      return null;
+    }
+    const effectiveEnd = entry.stoppedAt ?? performance.now();
+    const rawActiveMs = Math.max(1, Math.round(effectiveEnd - entry.createdAt));
+    return Math.min(rawActiveMs, entry.ttlMs);
+  }
+
   return {
     createSandbox,
     execCommand,
@@ -353,6 +384,7 @@ export function createModalBridgeDriver({
     getStatus,
     drainSandbox,
     destroySandbox,
+    observeStoppedDurationMs,
   };
 }
 
@@ -382,6 +414,7 @@ function sendJson(res, status, payload, extraHeaders = {}) {
 export function createModalBridgeRequestListener({ driver, apiKey }) {
   return async (req, res) => {
     let pathname = "/";
+    let targetSandboxId = null;
     try {
       const rawUrl = req.url || "/";
       // Reject raw `..` segments before URL normalization collapses them.
@@ -427,6 +460,7 @@ export function createModalBridgeRequestListener({ driver, apiKey }) {
       const slashIdx = rest.indexOf("/");
       if (slashIdx === -1) {
         const id = validateSandboxId(rest);
+        targetSandboxId = id;
         if (req.method === "GET") {
           sendJson(res, 200, await driver.getStatus(id));
           return;
@@ -439,6 +473,7 @@ export function createModalBridgeRequestListener({ driver, apiKey }) {
       }
 
       const id = validateSandboxId(rest.slice(0, slashIdx));
+      targetSandboxId = id;
       const subroute = rest.slice(slashIdx + 1);
 
       if (subroute === "exec" && req.method === "POST") {
@@ -491,11 +526,26 @@ export function createModalBridgeRequestListener({ driver, apiKey }) {
 
       throw new BridgeHttpError(404, "not_found", "routing");
     } catch (err) {
+      let stoppedMeta = {};
+      if (targetSandboxId && typeof driver.observeStoppedDurationMs === "function") {
+        try {
+          const stoppedActiveMs = await driver.observeStoppedDurationMs(targetSandboxId);
+          if (Number.isInteger(stoppedActiveMs) && stoppedActiveMs > 0) {
+            stoppedMeta = {
+              sandbox_stopped: true,
+              active_duration_ms: stoppedActiveMs,
+            };
+          }
+        } catch {
+          // Best-effort stop probe only.
+        }
+      }
       if (err instanceof BridgeHttpError) {
         sendJson(res, err.status, {
           error: err.code,
           failure_code: err.code,
           diagnostic_step: err.step,
+          ...stoppedMeta,
         });
         return;
       }
@@ -511,6 +561,7 @@ export function createModalBridgeRequestListener({ driver, apiKey }) {
         error: "provider_5xx",
         failure_code: "provider_5xx",
         diagnostic_step: step,
+        ...stoppedMeta,
       });
     }
   };

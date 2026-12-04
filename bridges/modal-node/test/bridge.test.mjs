@@ -326,3 +326,72 @@ test("Modal bridge latches early exit duration continuously before delayed statu
     );
   }
 });
+
+test("Modal bridge propagates frozen active_duration_ms when exec fails on an early-exited sandbox", async () => {
+  const createdMono = performance.now();
+  const modalClient = {
+    apps: { async fromName(name) { return { appId: `ap_${name}` }; } },
+    images: { fromRegistry(tag) { return { tag }; } },
+    sandboxes: {
+      async create() {
+        return {
+          sandboxId: "sb-early-exec-502",
+          async exec() {
+            throw new Error(`Modal sandbox exited early (${CANARY_MODAL_SECRET})`);
+          },
+          async terminate() {},
+          async poll() {
+            return performance.now() - createdMono >= 20 ? 1 : null;
+          },
+          wait: () => new Promise((r) => setTimeout(() => r(1), 20)),
+          detach() {},
+        };
+      },
+    },
+  };
+  const driver = createModalBridgeDriver({ modalClient });
+  const listener = createModalBridgeRequestListener({ driver, apiKey: TEST_BRIDGE_KEY });
+  const call = async (path, init = {}) => {
+    const reqChunks = init.body ? [Buffer.from(init.body)] : [];
+    const req = Object.assign(
+      (async function* () {
+        for (const c of reqChunks) yield c;
+      })(),
+      { method: init.method || "GET", url: path, headers: init.headers || {} },
+    );
+    let status = 200;
+    const outChunks = [];
+    const res = {
+      writeHead(s) { status = s; },
+      write(c) { outChunks.push(Buffer.from(c)); },
+      end(c) { if (c) outChunks.push(Buffer.from(c)); },
+    };
+    await listener(req, res);
+    return { status, text: async () => Buffer.concat(outChunks).toString("utf8") };
+  };
+
+  const headers = {
+    authorization: `Bearer ${TEST_BRIDGE_KEY}`,
+    "content-type": "application/json",
+  };
+  await call("/v1/sandbox", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ mode: "command", gpu: "H100" }),
+  });
+  await new Promise((r) => setTimeout(r, 140));
+  const execResp = await call("/v1/sandbox/sb-early-exec-502/exec", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ argv: ["nvidia-smi"] }),
+  });
+  assert.equal(execResp.status, 502);
+  const raw = await execResp.text();
+  assert.ok(!raw.includes(CANARY_MODAL_SECRET), "canary secret must never leak");
+  const parsed = JSON.parse(raw);
+  assert.equal(parsed.sandbox_stopped, true);
+  assert.ok(
+    parsed.active_duration_ms < 65,
+    `expected frozen active_duration_ms <65ms on stopped exec 502, got ${parsed.active_duration_ms}ms`,
+  );
+});

@@ -305,30 +305,37 @@ impl ModalProvider {
         }
 
         let started = std::time::Instant::now();
-        let response = builder.send().await.map_err(|err| {
-            let elapsed_ms = started.elapsed().as_millis() as u64;
-            let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Exec);
-            if err.is_connect() {
-                return self.attach_failure_receipt(
+        let response = match builder.send().await {
+            Ok(resp) => resp,
+            Err(err) => {
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Exec);
+                if err.is_connect() {
+                    return Err(self.attach_failure_receipt(
+                        hg_err,
+                        Some(sandbox_id.to_string()),
+                        WorkloadMode::Command,
+                        SandboxOperation::Exec,
+                        resources_spec,
+                    ));
+                }
+                let stopped_ms = self
+                    .probe_stopped_duration_ms(&base_url, &api_key, sandbox_id)
+                    .await;
+                return Err(self.attach_metered_exec_failure_receipt(
                     hg_err,
-                    Some(sandbox_id.to_string()),
-                    WorkloadMode::Command,
-                    SandboxOperation::Exec,
+                    sandbox_id,
                     resources_spec,
-                );
+                    op_generation,
+                    elapsed_ms,
+                    stopped_ms,
+                ));
             }
-            self.attach_metered_exec_failure_receipt(
-                hg_err,
-                sandbox_id,
-                resources_spec,
-                op_generation,
-                elapsed_ms,
-            )
-        })?;
+        };
 
         if !response.status().is_success() {
             let status_code = response.status().as_u16();
-            let _ = response.bytes().await;
+            let err_bytes = response.bytes().await.unwrap_or_default();
             let elapsed_ms = started.elapsed().as_millis() as u64;
             let hg_err = map_upstream_http_status(
                 PROVIDER_ID,
@@ -337,12 +344,21 @@ impl ModalProvider {
                 DiagnosticStep::Exec,
             );
             if status_code >= 500 {
+                let parsed_meta =
+                    serde_json::from_slice::<ModalBridgeErrorMeta>(&err_bytes).unwrap_or_default();
+                let stopped_ms = if parsed_meta.sandbox_stopped {
+                    Some(parsed_meta.active_duration_ms.unwrap_or(0))
+                } else {
+                    self.probe_stopped_duration_ms(&base_url, &api_key, sandbox_id)
+                        .await
+                };
                 return Err(self.attach_metered_exec_failure_receipt(
                     hg_err,
                     sandbox_id,
                     resources_spec,
                     op_generation,
                     elapsed_ms,
+                    stopped_ms,
                 ));
             }
             return Err(self.attach_failure_receipt(
@@ -357,6 +373,30 @@ impl ModalProvider {
         Ok((response, started))
     }
 
+    async fn probe_stopped_duration_ms(
+        &self,
+        base_url: &str,
+        api_key: &str,
+        sandbox_id: &str,
+    ) -> Option<u64> {
+        let url = format!("{base_url}/v1/sandbox/{sandbox_id}");
+        let resp = self
+            .client
+            .get(&url)
+            .bearer_auth(api_key)
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            let _ = resp.bytes().await;
+            return None;
+        }
+        let parsed: ModalBridgeStatusResponse = resp.json().await.ok()?;
+        matches!(parsed.status, SandboxState::Stopped | SandboxState::Failed)
+            .then_some(parsed.active_duration_ms)
+    }
+
     fn attach_metered_exec_failure_receipt(
         &self,
         err: HourglassError,
@@ -364,8 +404,16 @@ impl ModalProvider {
         resources_spec: &ResourceSpec,
         op_generation: Option<u64>,
         elapsed_ms: u64,
+        stopped_active_ms: Option<u64>,
     ) -> HourglassError {
-        let gpu_us = self.settle_gpu_operation_us(sandbox_id, op_generation, elapsed_ms);
+        let gpu_us = match stopped_active_ms {
+            Some(stop_ms) => self.settle_gpu_status_us(sandbox_id, SandboxState::Stopped, stop_ms),
+            None => self.settle_gpu_operation_us(sandbox_id, op_generation, elapsed_ms),
+        };
+        let active_cpu_ms = match stopped_active_ms {
+            Some(_) => 0,
+            None => elapsed_ms,
+        };
         let rcpt = self.make_receipt_with_gpu_us(
             Some(sandbox_id.to_string()),
             WorkloadMode::Command,
@@ -376,7 +424,7 @@ impl ModalProvider {
                 ..ReceiptTimings::default()
             },
             resources_spec,
-            elapsed_ms,
+            active_cpu_ms,
             gpu_us,
             err.to_receipt_outcome(),
         );
@@ -968,21 +1016,25 @@ impl SandboxProvider for ModalProvider {
             )
             .await?;
 
-        let parsed: ModalBridgeExecResponse = response.json().await.map_err(|_| {
-            let elapsed_ms = started.elapsed().as_millis() as u64;
-            let err = HourglassError::provider(
-                PROVIDER_ID,
-                FailureCode::Provider5xx,
-                DiagnosticStep::Exec,
-            );
-            self.attach_metered_exec_failure_receipt(
-                err,
-                sandbox_id,
-                &resources_spec,
-                op_generation,
-                elapsed_ms,
-            )
-        })?;
+        let parsed: ModalBridgeExecResponse = match response.json().await {
+            Ok(p) => p,
+            Err(_) => {
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                let err = HourglassError::provider(
+                    PROVIDER_ID,
+                    FailureCode::Provider5xx,
+                    DiagnosticStep::Exec,
+                );
+                return Err(self.attach_metered_exec_failure_receipt(
+                    err,
+                    sandbox_id,
+                    &resources_spec,
+                    op_generation,
+                    elapsed_ms,
+                    None,
+                ));
+            }
+        };
 
         let stdout = BASE64_STANDARD
             .decode(parsed.stdout_b64.as_bytes())
@@ -999,6 +1051,7 @@ impl SandboxProvider for ModalProvider {
                     &resources_spec,
                     op_generation,
                     elapsed_ms,
+                    None,
                 )
             })?;
         let stderr = BASE64_STANDARD
@@ -1016,6 +1069,7 @@ impl SandboxProvider for ModalProvider {
                     &resources_spec,
                     op_generation,
                     elapsed_ms,
+                    None,
                 )
             })?;
 
@@ -1667,6 +1721,14 @@ struct ModalBridgeDrainResponse {
 struct ModalBridgeDestroyResponse {
     #[serde(default)]
     teardown_ms: u64,
+    #[serde(default)]
+    active_duration_ms: Option<u64>,
+}
+
+#[derive(Deserialize, Default)]
+struct ModalBridgeErrorMeta {
+    #[serde(default)]
+    sandbox_stopped: bool,
     #[serde(default)]
     active_duration_ms: Option<u64>,
 }
@@ -2464,5 +2526,64 @@ mod tests {
             Some(0.0),
             "late in-flight exec finishing after destroy must emit 0.0 GPU-seconds"
         );
+
+        // 5. Failed `exec` (502) on an already-stopped Modal sandbox bounds GPU settlement at the
+        //    bridge's frozen `active_duration_ms` (and closes the cursor so subsequent polls emit 0).
+        Mock::given(method("POST"))
+            .and(path("/v1/sandbox/sb_modal_stopped_exec/exec"))
+            .respond_with(ResponseTemplate::new(502).set_body_json(json!({
+                "error": "provider_5xx",
+                "failure_code": "provider_5xx",
+                "diagnostic_step": "exec",
+                "sandbox_stopped": true,
+                "active_duration_ms": 15
+            })))
+            .mount(&stop_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/sandbox/sb_modal_stopped_exec"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "sb_modal_stopped_exec",
+                "mode": "command",
+                "status": "stopped",
+                "exit_code": 1,
+                "active_duration_ms": 15
+            })))
+            .mount(&stop_server)
+            .await;
+        assert!(stop_provider.seed_known_sandbox(
+            "sb_modal_stopped_exec",
+            WorkloadMode::Command,
+            &cmd_req.resources
+        ));
+        stop_provider.seed_gpu_runtime_state(
+            "sb_modal_stopped_exec",
+            GpuRuntimeStateSnapshot {
+                created_at_epoch_us: Some(
+                    crate::adapters::common::unix_now_us().saturating_sub(2_000_000),
+                ),
+                settled_runtime_us: 0,
+                ttl_secs: Some(300),
+                active: true,
+                destroyed: false,
+                generation: 0,
+            },
+        );
+        let stopped_exec_err = stop_provider
+            .exec("sb_modal_stopped_exec", &ExecRequest::new(["nvidia-smi"]))
+            .await
+            .expect_err("exec on stopped sandbox must fail");
+        let stopped_exec_rcpt = stopped_exec_err.receipt().unwrap();
+        let stopped_gpu_s = stopped_exec_rcpt.resources.gpu_seconds.unwrap();
+        assert!(
+            (0.029..=0.031).contains(&stopped_gpu_s),
+            "2x H100 stopped at 15ms and exec'd at 2s must settle ~0.03 GPU-s (not 4.0s), got {stopped_gpu_s}"
+        );
+        assert_eq!(stopped_exec_rcpt.resources.vcpu_seconds, 0.0);
+        let follow_st = stop_provider
+            .status("sb_modal_stopped_exec")
+            .await
+            .expect("follow-up status on closed cursor");
+        assert_eq!(follow_st.receipt.resources.gpu_seconds, Some(0.0));
     }
 }
