@@ -1571,7 +1571,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
             env: guest_env_ref,
             labels: BTreeMap::from([(HOURGLASS_MODE_LABEL_KEY, mode_label)]),
             network_block_all,
-            auto_stop_interval: (req.ttl_secs / 60).max(1),
+            auto_stop_interval: req.ttl_secs.div_ceil(60).max(1),
             target: target.as_deref(),
             entrypoint: (req.mode == WorkloadMode::Worker && !req.entrypoint.is_empty())
                 .then_some(req.entrypoint.as_slice()),
@@ -2043,7 +2043,7 @@ impl SandboxProvider for DaytonaWindowsProvider {
         let payload = DaytonaProcessExecRequest {
             command,
             env: &merged_env,
-            timeout: req.timeout_ms.map(|ms| (ms / 1000).max(1)),
+            timeout: req.timeout_ms.map(|ms| ms.div_ceil(1000).max(1)),
         };
 
         let url = format!("{effective_toolbox}/{sandbox_id}/process/execute");
@@ -6931,5 +6931,87 @@ mod tests {
         );
 
         srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn daytona_windows_rounds_exec_timeout_ms_and_ttl_secs_up_on_boundaries() {
+        let server = MockServer::start().await;
+        let seen_auto_stop: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_timeouts: Arc<Mutex<Vec<Option<u64>>>> = Arc::new(Mutex::new(Vec::new()));
+
+        struct CreateRecord(Arc<Mutex<Vec<u64>>>);
+        impl Respond for CreateRecord {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(v["autoStopInterval"].as_u64().unwrap());
+                ResponseTemplate::new(201).set_body_json(json!({
+                    "id": "dtn_timeout_bounds_01",
+                    "state": "started",
+                    "snapshot": "windows-small"
+                }))
+            }
+        }
+
+        struct ExecTimeoutRecord(Arc<Mutex<Vec<Option<u64>>>>);
+        impl Respond for ExecTimeoutRecord {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(v.get("timeout").and_then(|t| t.as_u64()));
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "exitCode": 0,
+                    "result": "ok"
+                }))
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path("/api/sandbox"))
+            .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+            .respond_with(CreateRecord(Arc::clone(&seen_auto_stop)))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/toolbox/dtn_timeout_bounds_01/process/execute"))
+            .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+            .respond_with(ExecTimeoutRecord(Arc::clone(&seen_timeouts)))
+            .mount(&server)
+            .await;
+
+        let provider = daytona_windows_for(&server.uri());
+        let mut create_req = CreateSandboxRequest::command("windows-small");
+        create_req.ttl_secs = 90;
+        let created = provider
+            .create(&create_req)
+            .await
+            .expect("create with 90s ttl");
+        assert_eq!(*seen_auto_stop.lock().unwrap(), vec![2]);
+
+        for (timeout_ms, expected_upstream_secs) in [
+            (Some(1), Some(1)),
+            (Some(1_000), Some(1)),
+            (Some(1_001), Some(2)),
+            (Some(1_999), Some(2)),
+            (Some(2_000), Some(2)),
+            (None, None),
+        ] {
+            let mut exec_req = ExecRequest::new(["cmd.exe", "/c", "echo boundary"]);
+            exec_req.timeout_ms = timeout_ms;
+            provider
+                .exec(&created.data.sandbox_id, &exec_req)
+                .await
+                .expect("exec boundary");
+            assert_eq!(
+                seen_timeouts.lock().unwrap().last().copied().flatten(),
+                expected_upstream_secs,
+                "unexpected upstream timeout seconds for timeout_ms={timeout_ms:?}"
+            );
+        }
+        assert_eq!(seen_timeouts.lock().unwrap().len(), 6);
     }
 }
