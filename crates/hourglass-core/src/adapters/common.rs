@@ -224,18 +224,23 @@ macro_rules! ps_win32_handle_io_preamble {
         "\
 $ErrorActionPreference = 'Stop'\n\
 $M = [System.Runtime.InteropServices.Marshal]\n\
-$ab = [System.Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly((New-Object System.Reflection.AssemblyName('HgIo')), [System.Reflection.Emit.AssemblyBuilderAccess]::Run)\n\
-$tb = $ab.DefineDynamicModule('M').DefineType('K', 'Public,Abstract,Sealed')\n\
+$an = New-Object System.Reflection.AssemblyName('HgIo')\n\
+$ab = if ($null -ne [System.AppDomain]::CurrentDomain.GetType().GetMethod('DefineDynamicAssembly', [Type[]]@([System.Reflection.AssemblyName], [System.Reflection.Emit.AssemblyBuilderAccess]))) {\n\
+    [System.AppDomain]::CurrentDomain.DefineDynamicAssembly($an, [System.Reflection.Emit.AssemblyBuilderAccess]::Run)\n\
+} else {\n\
+    [System.Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly($an, [System.Reflection.Emit.AssemblyBuilderAccess]::Run)\n\
+}\n\
+$tb = $ab.DefineDynamicModule('M').DefineType('K', [System.Reflection.TypeAttributes]'Public,Abstract,Sealed')\n\
 function Add-K([string]$n, [Type]$r, [Type[]]$t) {\n\
-    $fn = $tb.DefinePInvokeMethod($n, 'kernel32.dll', 'Public,Static,PinvokeImpl', [System.Reflection.CallingConventions]::Standard, $r, $t, [System.Runtime.InteropServices.CallingConvention]::Winapi, [System.Runtime.InteropServices.CharSet]::Unicode)\n\
-    $fn.SetImplementationFlags($fn.GetMethodImplementationFlags() -bor [System.Reflection.MethodImplAttributes]::PreserveSig)\n\
+    $fn = $tb.DefinePInvokeMethod($n, 'kernel32.dll', [System.Reflection.MethodAttributes]'Public,Static,PinvokeImpl', [System.Reflection.CallingConventions]::Standard, $r, $t, [System.Runtime.InteropServices.CallingConvention]::Winapi, [System.Runtime.InteropServices.CharSet]::Unicode)\n\
+    $fn.SetImplementationFlags(([System.Reflection.MethodImplAttributes]($fn.GetMethodImplementationFlags() -bor [System.Reflection.MethodImplAttributes]::PreserveSig)))\n\
 }\n\
 Add-K 'CreateDirectoryW' ([int]) @([IntPtr], [IntPtr])\n\
 Add-K 'CreateFileW' ([IntPtr]) @([IntPtr], [uint32], [uint32], [IntPtr], [uint32], [uint32], [IntPtr])\n\
 Add-K 'GetFileInformationByHandleEx' ([int]) @([IntPtr], [int], [IntPtr], [uint32])\n\
 Add-K 'GetFinalPathNameByHandleW' ([uint32]) @([IntPtr], [IntPtr], [uint32], [uint32])\n\
 Add-K 'SetFileInformationByHandle' ([int]) @([IntPtr], [int], [IntPtr], [uint32])\n\
-$K = $tb.CreateType()\n\
+$K = if ($null -ne $tb.GetType().GetMethod('CreateType', [Type[]]::Empty)) { $tb.CreateType() } else { $tb.CreateTypeInfo().AsType() }\n\
 function Ensure-Dir([string]$s) {\n\
     $u = $M::StringToHGlobalUni($s)\n\
     try { [void]$K::CreateDirectoryW($u, [IntPtr]::Zero) } finally { $M::FreeHGlobal($u) }\n\
@@ -1868,6 +1873,14 @@ mod tests {
                 decode_powershell_utf16le_b64(&build_powershell_encoded_argv(io_script)[4])
                     .unwrap();
             assert!(decoded.contains(r"[string[]]$parts = $full.Substring(13).Split([char]'\')"));
+            assert!(
+                decoded.contains("[System.AppDomain]::CurrentDomain.DefineDynamicAssembly"),
+                "preamble must support Windows PowerShell 5.1 (.NET Framework) AppDomain.DefineDynamicAssembly"
+            );
+            assert!(
+                decoded.contains("[System.Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly"),
+                "preamble must retain PowerShell 7+ (.NET) AssemblyBuilder.DefineDynamicAssembly fallback"
+            );
         }
     }
 
@@ -2131,6 +2144,51 @@ echo(!a1!^|!a2!^|!a3!^|!a4!\r\n";
             assert!(del.status.success());
             let missing = run_ps(PS_READ_FILE_SCRIPT, &[("HG_IO_PATH", target.as_str())]);
             assert_eq!(missing.status.code(), Some(44));
+        }
+
+        // 6. If PowerShell 7+ (`pwsh.exe` on .NET) is also installed on the host, verify the
+        //    `AssemblyBuilder::DefineDynamicAssembly` branch executes identically alongside PS 5.1.
+        if std::process::Command::new("pwsh.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", "exit 0"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            let run_pwsh = |script: &str, env_pairs: &[(&str, &str)]| -> std::process::Output {
+                let argv = build_powershell_encoded_argv(script);
+                let mut cmd = std::process::Command::new("pwsh.exe");
+                cmd.args(&argv[1..]);
+                cmd.current_dir(std::env::temp_dir());
+                for (k, v) in env_pairs {
+                    cmd.env(k, v);
+                }
+                cmd.output().expect("spawn pwsh.exe")
+            };
+            let pwsh_target = format!(r"C:\workspace\{sub}\pwsh7_check.txt");
+            let pwsh_write = run_pwsh(
+                PS_WRITE_FILE_SCRIPT,
+                &[
+                    ("HG_IO_PATH", pwsh_target.as_str()),
+                    ("HG_IO_B64", &BASE64_STANDARD.encode(b"pwsh7-ok")),
+                    ("HG_IO_MODE", "truncate"),
+                ],
+            );
+            assert!(
+                pwsh_write.status.success(),
+                "pwsh.exe write failed: stderr={}",
+                String::from_utf8_lossy(&pwsh_write.stderr)
+            );
+            let pwsh_read = run_pwsh(PS_READ_FILE_SCRIPT, &[("HG_IO_PATH", pwsh_target.as_str())]);
+            assert!(pwsh_read.status.success());
+            assert_eq!(
+                BASE64_STANDARD.decode(pwsh_read.stdout.as_slice()).unwrap(),
+                b"pwsh7-ok"
+            );
+            let pwsh_del = run_pwsh(
+                PS_DELETE_FILE_SCRIPT,
+                &[("HG_IO_PATH", pwsh_target.as_str())],
+            );
+            assert!(pwsh_del.status.success());
         }
 
         let _ = std::fs::remove_dir_all(format!(r"C:\workspace\{sub}"));
