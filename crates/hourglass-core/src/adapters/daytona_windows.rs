@@ -1160,7 +1160,7 @@ struct DaytonaProcessExecRequest<'a> {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DaytonaProcessExecResponse {
-    #[serde(default)]
+    #[serde(alias = "exit_code")]
     exit_code: i32,
     #[serde(default)]
     result: String,
@@ -6441,5 +6441,111 @@ mod tests {
             cmd_pull_st.receipt.outcome.failure_code,
             Some(FailureCode::ImagePullFailed)
         );
+    }
+
+    #[tokio::test]
+    async fn daytona_windows_rejects_incomplete_200_process_execute_responses_across_exec_write_and_read(
+    ) {
+        let server = MockServer::start().await;
+        let exec_body: Arc<Mutex<serde_json::Value>> = Arc::new(Mutex::new(json!({})));
+
+        struct IncompleteExecResponder(Arc<Mutex<serde_json::Value>>);
+        impl Respond for IncompleteExecResponder {
+            fn respond(&self, _req: &WireRequest) -> ResponseTemplate {
+                ResponseTemplate::new(200).set_body_json(self.0.lock().unwrap().clone())
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path("/api/sandbox"))
+            .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "dtn_incomplete_exec",
+                "state": "started",
+                "snapshot": "windows-small",
+                "toolboxProxyUrl": format!("{}/toolbox", server.uri())
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/toolbox/dtn_incomplete_exec/process/execute"))
+            .and(bearer_token(TEST_DAYTONA_WIN_KEY))
+            .respond_with(IncompleteExecResponder(Arc::clone(&exec_body)))
+            .mount(&server)
+            .await;
+
+        let provider = daytona_windows_for(&server.uri());
+        let mut create_req = CreateSandboxRequest::command("windows-small");
+        create_req.capabilities.os_environment = Some(OsEnvironment::Windows);
+        let created = provider
+            .create(&create_req)
+            .await
+            .expect("create command sandbox");
+        assert_eq!(created.data.sandbox_id, "dtn_incomplete_exec");
+
+        for bogus in [
+            json!({}),
+            json!({ "error": "upstream toolbox gateway incomplete", "result": "" }),
+        ] {
+            *exec_body.lock().unwrap() = bogus;
+
+            let exec_err = provider
+                .exec(
+                    "dtn_incomplete_exec",
+                    &ExecRequest::new(["cmd.exe", "/c", "echo ok"]),
+                )
+                .await
+                .expect_err("incomplete 200 exec response must fail closed");
+            assert_eq!(exec_err.failure_code(), FailureCode::Provider5xx);
+            let exec_rcpt = exec_err.receipt().expect("exec failure receipt");
+            assert!(!exec_rcpt.outcome.ok);
+            assert_eq!(
+                exec_rcpt.outcome.failure_code,
+                Some(FailureCode::Provider5xx)
+            );
+            assert_eq!(
+                exec_rcpt.outcome.diagnostic_step,
+                Some(DiagnosticStep::Exec)
+            );
+
+            let write_err = provider
+                .write_file(
+                    "dtn_incomplete_exec",
+                    &FileWriteRequest {
+                        path: "/workspace/out.txt".to_string(),
+                        contents: b"hello".to_vec(),
+                    },
+                )
+                .await
+                .expect_err("incomplete 200 write_file response must fail closed");
+            assert_eq!(write_err.failure_code(), FailureCode::Provider5xx);
+            let write_rcpt = write_err.receipt().expect("write_file failure receipt");
+            assert!(!write_rcpt.outcome.ok);
+            assert_eq!(
+                write_rcpt.outcome.failure_code,
+                Some(FailureCode::Provider5xx)
+            );
+            assert_eq!(
+                write_rcpt.outcome.diagnostic_step,
+                Some(DiagnosticStep::FileIo)
+            );
+
+            let read_err = provider
+                .read_file("dtn_incomplete_exec", "/workspace/out.txt")
+                .await
+                .expect_err("incomplete 200 read_file response must fail closed");
+            assert_eq!(read_err.failure_code(), FailureCode::Provider5xx);
+            let read_rcpt = read_err.receipt().expect("read_file failure receipt");
+            assert!(!read_rcpt.outcome.ok);
+            assert_eq!(
+                read_rcpt.outcome.failure_code,
+                Some(FailureCode::Provider5xx)
+            );
+            assert_eq!(
+                read_rcpt.outcome.diagnostic_step,
+                Some(DiagnosticStep::FileIo)
+            );
+        }
     }
 }

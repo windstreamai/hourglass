@@ -362,11 +362,7 @@ fn resolve_bench_image(router: &SandboxRouter, provider_id: &str, image: &str) -
     if is_windows_provider(router, provider_id)
         && (trimmed.is_empty() || trimmed.eq_ignore_ascii_case(DEFAULT_BENCH_IMAGE))
     {
-        if provider_id == "daytona_windows" {
-            "windows-small".to_string()
-        } else {
-            String::new()
-        }
+        String::new()
     } else {
         image.to_string()
     }
