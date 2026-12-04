@@ -66,8 +66,46 @@ struct SmolSession {
     peak_memory_mb: Option<u64>,
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+struct PartialSmolResources {
+    vcpu: Option<f64>,
+    memory_mb: Option<u64>,
+    disk_mb: Option<u64>,
+}
+
+impl PartialSmolResources {
+    fn from_spec(spec: &ResourceSpec) -> Self {
+        Self {
+            vcpu: Some(spec.vcpu),
+            memory_mb: Some(spec.memory_mb),
+            disk_mb: spec.disk_mb,
+        }
+    }
+
+    fn merge_from(&mut self, newer: Self) {
+        if newer.vcpu.is_some() {
+            self.vcpu = newer.vcpu;
+        }
+        if newer.memory_mb.is_some() {
+            self.memory_mb = newer.memory_mb;
+        }
+        if newer.disk_mb.is_some() {
+            self.disk_mb = newer.disk_mb;
+        }
+    }
+
+    fn resolve(&self) -> Option<ResourceSpec> {
+        Some(ResourceSpec {
+            vcpu: self.vcpu?,
+            memory_mb: self.memory_mb?,
+            disk_mb: self.disk_mb,
+        })
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 struct SmolObservedTelemetry {
+    partial_resources: PartialSmolResources,
     observed_resources: Option<ResourceSpec>,
     peak_memory_mb: Option<u64>,
 }
@@ -201,21 +239,34 @@ impl SmolMachinesProvider {
             .cloned()
     }
 
-    fn record_observed_resources(&self, sandbox_id: &str, observed: &ResourceSpec) {
-        {
+    fn record_partial_smol_resources(
+        &self,
+        sandbox_id: &str,
+        newer: PartialSmolResources,
+        session_spec: Option<&ResourceSpec>,
+    ) -> Option<ResourceSpec> {
+        let resolved = {
             let mut tel_guard = self
                 .observed_telemetry
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
-            tel_guard
-                .entry(sandbox_id.to_string())
-                .or_default()
-                .observed_resources = Some(observed.clone());
+            let entry = tel_guard.entry(sandbox_id.to_string()).or_default();
+            if let Some(spec) = session_spec {
+                if entry.observed_resources.is_none() {
+                    entry.partial_resources = PartialSmolResources::from_spec(spec);
+                }
+            }
+            entry.partial_resources.merge_from(newer);
+            entry.observed_resources = entry.partial_resources.resolve();
+            entry.observed_resources.clone()
+        };
+        if let Some(ref obs) = resolved {
+            let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.get_mut(sandbox_id) {
+                entry.resources = obs.clone();
+            }
         }
-        let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = guard.get_mut(sandbox_id) {
-            entry.resources = observed.clone();
-        }
+        resolved
     }
 
     fn current_peak_memory_mb(&self, sandbox_id: &str) -> Option<u64> {
@@ -610,10 +661,7 @@ struct SmolMachineInfo {
     resources: Option<SmolMachineResourcesInfo>,
 }
 
-fn extract_observed_smol_resources(
-    info: &SmolMachineInfo,
-    known: Option<&ResourceSpec>,
-) -> Option<ResourceSpec> {
+fn parse_partial_smol_resources(info: &SmolMachineInfo) -> PartialSmolResources {
     let parsed_cpu = info
         .resources
         .as_ref()
@@ -629,19 +677,22 @@ fn extract_observed_smol_resources(
             .filter(|&d| d > 0)
             .or_else(|| r.disk_gb.filter(|&g| g > 0).map(|g| g.saturating_mul(1024)))
     });
-    match (parsed_cpu, parsed_mem, known) {
-        (Some(vcpu), Some(memory_mb), k) => Some(ResourceSpec {
-            vcpu,
-            memory_mb,
-            disk_mb: parsed_disk.or_else(|| k.and_then(|s| s.disk_mb)),
-        }),
-        (_, _, Some(k)) => Some(ResourceSpec {
-            vcpu: parsed_cpu.unwrap_or(k.vcpu),
-            memory_mb: parsed_mem.unwrap_or(k.memory_mb),
-            disk_mb: parsed_disk.or(k.disk_mb),
-        }),
-        _ => None,
+    PartialSmolResources {
+        vcpu: parsed_cpu,
+        memory_mb: parsed_mem,
+        disk_mb: parsed_disk,
     }
+}
+
+fn extract_observed_smol_resources(
+    info: &SmolMachineInfo,
+    known: Option<&ResourceSpec>,
+) -> Option<ResourceSpec> {
+    let mut acc = known
+        .map(PartialSmolResources::from_spec)
+        .unwrap_or_default();
+    acc.merge_from(parse_partial_smol_resources(info));
+    acc.resolve()
 }
 
 fn extract_smol_resources(info: &SmolMachineInfo, fallback: &ResourceSpec) -> ResourceSpec {
@@ -1080,18 +1131,23 @@ impl SandboxProvider for SmolMachinesProvider {
         }
 
         let total_boot_ms = elapsed_ms(started).max(1);
-        let observed_at_boot = extract_observed_smol_resources(&current_info, None);
+        let partial_at_boot = parse_partial_smol_resources(&current_info);
+        let observed_at_boot = partial_at_boot.resolve();
         let allocated_resources = extract_smol_resources(&current_info, &req.resources);
         {
             let mut tel_guard = self
                 .observed_telemetry
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(obs) = observed_at_boot {
+            if partial_at_boot.vcpu.is_some()
+                || partial_at_boot.memory_mb.is_some()
+                || partial_at_boot.disk_mb.is_some()
+            {
                 tel_guard.insert(
                     machine_id.clone(),
                     SmolObservedTelemetry {
-                        observed_resources: Some(obs),
+                        partial_resources: partial_at_boot,
+                        observed_resources: observed_at_boot,
                         peak_memory_mb: None,
                     },
                 );
@@ -1651,14 +1707,14 @@ impl SandboxProvider for SmolMachinesProvider {
         })?;
 
         let rpc_ms = elapsed_ms(started).max(1);
-        let known_resources =
-            extract_observed_smol_resources(&info, prior_known_resources.as_ref());
+        let known_resources = self.record_partial_smol_resources(
+            sandbox_id,
+            parse_partial_smol_resources(&info),
+            session.as_ref().map(|s| &s.resources),
+        );
         let resolved_resources = known_resources
             .clone()
             .unwrap_or_else(|| resources_spec.clone());
-        if let Some(ref obs) = known_resources {
-            self.record_observed_resources(sandbox_id, obs);
-        }
         let active_ms = session
             .as_ref()
             .map(|s| elapsed_ms(s.created_at).max(1))
@@ -1809,10 +1865,11 @@ impl SandboxProvider for SmolMachinesProvider {
 
         let body = response.bytes().await.unwrap_or_default();
         let state = if let Ok(info) = serde_json::from_slice::<SmolMachineInfo>(&body) {
-            known_resources = extract_observed_smol_resources(&info, known_resources.as_ref());
-            if let Some(ref obs) = known_resources {
-                self.record_observed_resources(sandbox_id, obs);
-            }
+            known_resources = self.record_partial_smol_resources(
+                sandbox_id,
+                parse_partial_smol_resources(&info),
+                session.as_ref().map(|s| &s.resources),
+            );
             match info.state.trim().to_ascii_lowercase().as_str() {
                 "stopping" | "pausing" | "paused" => SandboxState::Draining,
                 _ => SandboxState::Stopped,

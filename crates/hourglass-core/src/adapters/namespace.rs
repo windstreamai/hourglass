@@ -56,11 +56,49 @@ const MACOS_WORKSPACE_ROOT: &str = "/private/tmp/hourglass-workspace";
 const DEFAULT_TEARDOWN_POLL_INTERVAL_MS: u64 = 200;
 const DEFAULT_TEARDOWN_MAX_POLLS: u32 = 100;
 
+#[derive(Debug, Default, Clone, Copy)]
+struct PartialNamespaceResources {
+    vcpu: Option<f64>,
+    memory_mb: Option<u64>,
+    disk_mb: Option<u64>,
+}
+
+impl PartialNamespaceResources {
+    fn from_spec(spec: &ResourceSpec) -> Self {
+        Self {
+            vcpu: Some(spec.vcpu),
+            memory_mb: Some(spec.memory_mb),
+            disk_mb: spec.disk_mb,
+        }
+    }
+
+    fn merge_from(&mut self, newer: Self) {
+        if newer.vcpu.is_some() {
+            self.vcpu = newer.vcpu;
+        }
+        if newer.memory_mb.is_some() {
+            self.memory_mb = newer.memory_mb;
+        }
+        if newer.disk_mb.is_some() {
+            self.disk_mb = newer.disk_mb;
+        }
+    }
+
+    fn resolve(&self) -> Option<ResourceSpec> {
+        Some(ResourceSpec {
+            vcpu: self.vcpu?,
+            memory_mb: self.memory_mb?,
+            disk_mb: self.disk_mb,
+        })
+    }
+}
+
 #[derive(Clone)]
 struct NamespaceSession {
     mode: WorkloadMode,
     command_endpoint: Option<String>,
     resources: ResourceSpec,
+    partial_resources: PartialNamespaceResources,
     observed_resources: Option<ResourceSpec>,
     guest_env: BTreeMap<String, String>,
     created_at: Instant,
@@ -368,7 +406,8 @@ impl NamespaceProvider {
             )
         })?;
 
-        let observed_resources = extract_observed_resources_from_envelope(&parsed, None);
+        let parsed_partial = parse_partial_namespace_resources(&parsed);
+        let observed_resources = parsed_partial.resolve();
         let resources = observed_resources
             .clone()
             .unwrap_or_else(|| extract_resources_from_envelope(&parsed, &fallback_resources));
@@ -379,18 +418,28 @@ impl NamespaceProvider {
         );
         let recovered = NamespaceSession {
             mode: fallback_mode,
-            command_endpoint,
-            resources,
+            command_endpoint: command_endpoint.clone(),
+            resources: resources.clone(),
+            partial_resources: parsed_partial,
             observed_resources,
             guest_env: BTreeMap::new(),
             created_at: Instant::now(),
         };
 
         let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
-        let entry = guard
-            .entry(instance_id.to_string())
-            .or_insert_with(|| recovered.clone());
-        Ok(entry.clone())
+        if let Some(existing) = guard.get_mut(instance_id) {
+            existing.partial_resources.merge_from(parsed_partial);
+            if let Some(obs) = existing.partial_resources.resolve() {
+                existing.observed_resources = Some(obs.clone());
+                existing.resources = obs;
+            }
+            if existing.command_endpoint.is_none() {
+                existing.command_endpoint = command_endpoint;
+            }
+            return Ok(existing.clone());
+        }
+        guard.insert(instance_id.to_string(), recovered.clone());
+        Ok(recovered)
     }
 
     fn session(&self, sandbox_id: &str) -> Option<NamespaceSession> {
@@ -608,36 +657,34 @@ fn provisioned_namespace_resources(requested: &ResourceSpec) -> ResourceSpec {
     }
 }
 
-fn extract_observed_resources_from_envelope(
-    env: &NamespaceInstanceEnvelope,
-    known: Option<&ResourceSpec>,
-) -> Option<ResourceSpec> {
+fn parse_partial_namespace_resources(env: &NamespaceInstanceEnvelope) -> PartialNamespaceResources {
     let shape = env
         .metadata
         .as_ref()
         .and_then(|m| m.shape.as_ref())
         .or(env.shape.as_ref());
-    let parsed_vcpu = shape
-        .and_then(|s| s.virtual_cpu)
-        .filter(|&v| v > 0)
-        .map(|v| f64::from(v.max(MIN_MACOS_VCPU)));
-    let parsed_mem = shape
-        .and_then(|s| s.memory_megabytes)
-        .filter(|&m| m > 0)
-        .map(|m| m.max(MIN_MACOS_MEMORY_MB));
-    match (parsed_vcpu, parsed_mem, known) {
-        (Some(vcpu), Some(memory_mb), k) => Some(ResourceSpec {
-            vcpu,
-            memory_mb,
-            disk_mb: k.and_then(|s| s.disk_mb),
-        }),
-        (_, _, Some(k)) => Some(ResourceSpec {
-            vcpu: parsed_vcpu.unwrap_or_else(|| k.vcpu.max(f64::from(MIN_MACOS_VCPU))),
-            memory_mb: parsed_mem.unwrap_or_else(|| k.memory_mb.max(MIN_MACOS_MEMORY_MB)),
-            disk_mb: k.disk_mb,
-        }),
-        _ => None,
+    PartialNamespaceResources {
+        vcpu: shape
+            .and_then(|s| s.virtual_cpu)
+            .filter(|&v| v > 0)
+            .map(|v| f64::from(v.max(MIN_MACOS_VCPU))),
+        memory_mb: shape
+            .and_then(|s| s.memory_megabytes)
+            .filter(|&m| m > 0)
+            .map(|m| m.max(MIN_MACOS_MEMORY_MB)),
+        disk_mb: None,
     }
+}
+
+fn extract_observed_resources_from_envelope(
+    env: &NamespaceInstanceEnvelope,
+    known: Option<&ResourceSpec>,
+) -> Option<ResourceSpec> {
+    let mut acc = known
+        .map(PartialNamespaceResources::from_spec)
+        .unwrap_or_default();
+    acc.merge_from(parse_partial_namespace_resources(env));
+    acc.resolve()
 }
 
 fn extract_resources_from_envelope(
@@ -965,6 +1012,7 @@ impl SandboxProvider for NamespaceProvider {
                     mode: req.mode,
                     command_endpoint,
                     resources: effective_resources.clone(),
+                    partial_resources: PartialNamespaceResources::from_spec(&effective_resources),
                     observed_resources: Some(effective_resources.clone()),
                     guest_env: guest_env_ref.clone(),
                     created_at: Instant::now(),
@@ -1389,10 +1437,13 @@ impl SandboxProvider for NamespaceProvider {
                 &resources_spec,
             )
         })?;
-        let observed_resources = extract_observed_resources_from_envelope(
-            &parsed,
-            session.as_ref().and_then(|s| s.observed_resources.as_ref()),
-        );
+        let parsed_partial = parse_partial_namespace_resources(&parsed);
+        let mut partial_acc = session
+            .as_ref()
+            .map(|s| s.partial_resources)
+            .unwrap_or_default();
+        partial_acc.merge_from(parsed_partial);
+        let observed_resources = partial_acc.resolve();
         resources_spec = observed_resources
             .clone()
             .unwrap_or_else(|| extract_resources_from_envelope(&parsed, &resources_spec));
@@ -1402,19 +1453,38 @@ impl SandboxProvider for NamespaceProvider {
                 .extended_metadata
                 .and_then(|em| em.command_service_endpoint),
         );
-        if session.is_none() {
-            self.sessions
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .entry(sandbox_id.to_string())
-                .or_insert_with(|| NamespaceSession {
-                    mode,
-                    command_endpoint: recovered_endpoint,
-                    resources: resources_spec.clone(),
-                    observed_resources: observed_resources.clone(),
-                    guest_env: BTreeMap::new(),
-                    created_at: Instant::now(),
-                });
+        let final_observed_resources = {
+            let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = guard.get_mut(sandbox_id) {
+                existing.partial_resources.merge_from(parsed_partial);
+                if let Some(obs) = existing.partial_resources.resolve() {
+                    existing.observed_resources = Some(obs.clone());
+                    existing.resources = obs;
+                } else {
+                    existing.resources = resources_spec.clone();
+                }
+                if existing.command_endpoint.is_none() {
+                    existing.command_endpoint = recovered_endpoint;
+                }
+                existing.observed_resources.clone()
+            } else {
+                guard.insert(
+                    sandbox_id.to_string(),
+                    NamespaceSession {
+                        mode,
+                        command_endpoint: recovered_endpoint,
+                        resources: resources_spec.clone(),
+                        partial_resources: partial_acc,
+                        observed_resources: observed_resources.clone(),
+                        guest_env: BTreeMap::new(),
+                        created_at: Instant::now(),
+                    },
+                );
+                observed_resources
+            }
+        };
+        if let Some(ref obs) = final_observed_resources {
+            resources_spec = obs.clone();
         }
         let active_ms = session
             .as_ref()
@@ -1428,7 +1498,7 @@ impl SandboxProvider for NamespaceProvider {
             exit_code: None,
             active_duration_ms: Some(active_ms),
             failure_code: None,
-            resources: observed_resources,
+            resources: final_observed_resources,
             peak_memory_mb: None,
         };
         let timings = ReceiptTimings {
