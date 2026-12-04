@@ -499,3 +499,62 @@ test("Modal bridge rearms poll() exit watcher when destroySandbox fails before c
   assert.equal(detached, true);
   assert.ok(destroyed.active_duration_ms < 90);
 });
+
+test("Modal bridge getStatus never regresses stopped->running when an older in-flight poll() resolves null", async () => {
+  let resolveWait;
+  let resolveSlowPoll;
+  let pollCalls = 0;
+  const modalClient = {
+    apps: { async fromName(name) { return { appId: `ap_${name}` }; } },
+    images: { fromRegistry(tag) { return { tag }; } },
+    sandboxes: {
+      async create() {
+        return {
+          sandboxId: "sb-stale-poll-race",
+          async exec() {
+            return {
+              stdout: { async readText() { return ""; } },
+              stderr: { async readText() { return ""; } },
+              async wait() { return 0; },
+            };
+          },
+          async terminate() {},
+          async poll() {
+            pollCalls += 1;
+            if (pollCalls === 1) {
+              return new Promise((r) => {
+                resolveSlowPoll = r;
+              });
+            }
+            return 0;
+          },
+          async wait() {
+            return new Promise((r) => {
+              resolveWait = r;
+            });
+          },
+          detach() {},
+        };
+      },
+    },
+  };
+  const driver = createModalBridgeDriver({ modalClient });
+  const created = await driver.createSandbox({ mode: "worker", gpu: "H100" });
+
+  // Start status #1 whose `sb.poll()` hangs before sandbox exit.
+  const staleStatusPromise = driver.getStatus(created.id);
+  await new Promise((r) => setTimeout(r, 10));
+
+  // Sandbox exits (`sb.wait()` resolves `0`), and status #2 sees `stopped`.
+  resolveWait(0);
+  await new Promise((r) => setTimeout(r, 10));
+  const freshStatus = await driver.getStatus(created.id);
+  assert.equal(freshStatus.status, "stopped");
+  assert.equal(freshStatus.exit_code, 0);
+
+  // Now the older in-flight `sb.poll()` resolves `null`; status #1 must STILL report `stopped`!
+  resolveSlowPoll(null);
+  const staleStatus = await staleStatusPromise;
+  assert.equal(staleStatus.status, "stopped");
+  assert.equal(staleStatus.exit_code, 0);
+});

@@ -178,12 +178,7 @@ export function createModalBridgeDriver({
         Promise.resolve()
           .then(() => sb.poll())
           .then((code) => {
-            if (Number.isInteger(code) && entry.stoppedAt === null) {
-              entry.stoppedAt = performance.now();
-              entry.exitCode = code;
-              clearInterval(timer);
-              entry.watchTimer = null;
-            }
+            latchSandboxExit(entry, code);
           })
           .catch(() => {})
           .finally(() => {
@@ -201,13 +196,8 @@ export function createModalBridgeDriver({
         .then(() => sb.wait())
         .then((code) => {
           entry.waitActive = false;
-          if (Number.isInteger(code) && entry.stoppedAt === null) {
-            entry.stoppedAt = performance.now();
-            entry.exitCode = code;
-            if (entry.watchTimer !== null) {
-              clearInterval(entry.watchTimer);
-              entry.watchTimer = null;
-            }
+          if (Number.isInteger(code)) {
+            latchSandboxExit(entry, code);
           } else if (entry.stoppedAt === null) {
             startPollExitWatcher();
           }
@@ -290,23 +280,30 @@ export function createModalBridgeDriver({
     };
   }
 
+  function latchSandboxExit(entry, code) {
+    if (!Number.isInteger(code)) {
+      return;
+    }
+    if (!Number.isInteger(entry.exitCode)) {
+      entry.exitCode = code;
+    }
+    if (entry.stoppedAt === null) {
+      entry.stoppedAt = performance.now();
+    }
+    if (entry.watchTimer !== null) {
+      clearInterval(entry.watchTimer);
+      entry.watchTimer = null;
+    }
+  }
+
   async function getStatus(id) {
     const entry = requireSession(id, "status");
-    let pollCode = entry.exitCode;
-    if (!Number.isInteger(pollCode)) {
-      pollCode = await entry.sb.poll();
-      if (Number.isInteger(pollCode)) {
-        entry.exitCode = pollCode;
-        if (entry.stoppedAt === null) {
-          entry.stoppedAt = performance.now();
-        }
-        if (entry.watchTimer !== null) {
-          clearInterval(entry.watchTimer);
-          entry.watchTimer = null;
-        }
-      }
+    if (!Number.isInteger(entry.exitCode)) {
+      const observed = await entry.sb.poll();
+      latchSandboxExit(entry, observed);
     }
-    const running = !Number.isInteger(pollCode);
+    const exitCode = entry.exitCode;
+    const running = !Number.isInteger(exitCode);
     const effectiveEnd = entry.stoppedAt ?? performance.now();
     const rawActiveMs = Math.max(1, Math.round(effectiveEnd - entry.createdAt));
     const activeDurationMs = Math.min(rawActiveMs, entry.ttlMs);
@@ -314,7 +311,7 @@ export function createModalBridgeDriver({
       id,
       mode: entry.mode,
       status: running ? "running" : "stopped",
-      exit_code: running ? null : pollCode,
+      exit_code: running ? null : exitCode,
       active_duration_ms: activeDurationMs,
     };
   }
@@ -341,14 +338,11 @@ export function createModalBridgeDriver({
     try {
       await entry.sb.terminate();
 
-      let confirmed = false;
-      for (let attempt = 0; attempt < teardownPollAttempts; attempt++) {
+      let confirmed = Number.isInteger(entry.exitCode);
+      for (let attempt = 0; !confirmed && attempt < teardownPollAttempts; attempt++) {
         const pollExit = await entry.sb.poll();
-        if (Number.isInteger(pollExit)) {
-          if (entry.stoppedAt === null) {
-            entry.stoppedAt = performance.now();
-          }
-          entry.exitCode = pollExit;
+        latchSandboxExit(entry, pollExit);
+        if (Number.isInteger(entry.exitCode)) {
           confirmed = true;
           break;
         }
@@ -394,25 +388,15 @@ export function createModalBridgeDriver({
     if (!entry) {
       return null;
     }
-    let pollCode = entry.exitCode;
-    if (!Number.isInteger(pollCode) && typeof entry.sb.poll === "function") {
+    if (!Number.isInteger(entry.exitCode) && typeof entry.sb.poll === "function") {
       try {
-        pollCode = await entry.sb.poll();
+        const observed = await entry.sb.poll();
+        latchSandboxExit(entry, observed);
       } catch {
-        pollCode = null;
-      }
-      if (Number.isInteger(pollCode)) {
-        entry.exitCode = pollCode;
-        if (entry.stoppedAt === null) {
-          entry.stoppedAt = performance.now();
-        }
-        if (entry.watchTimer !== null) {
-          clearInterval(entry.watchTimer);
-          entry.watchTimer = null;
-        }
+        // Fall through and check if a concurrent watcher latched `entry.exitCode`.
       }
     }
-    if (!Number.isInteger(pollCode)) {
+    if (!Number.isInteger(entry.exitCode)) {
       return null;
     }
     const effectiveEnd = entry.stoppedAt ?? performance.now();

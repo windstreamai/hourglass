@@ -2709,6 +2709,29 @@ fn apply_reconciled_duration_us(
     }
 }
 
+fn spec_usage_rate_per_sec(
+    card: &hourglass_core::config::ProviderRateCard,
+    spec: &ResourceSpec,
+) -> f64 {
+    let cpu_mem_disk = if card.billing_model == BillingModel::Uptime {
+        spec.vcpu * card.vcpu_per_second_usd
+            + ((spec.memory_mb as f64) / 1024.0) * card.memory_gb_per_second_usd
+            + spec
+                .disk_mb
+                .map(|mb| ((mb as f64) / 1024.0) * card.disk_gb_per_second_usd)
+                .unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    let gpu_rate = spec
+        .gpu
+        .as_ref()
+        .filter(|g| g.is_valid())
+        .map(|g| (g.count as f64) * card.gpu_rate_for_model(g.model.as_deref()))
+        .unwrap_or(0.0);
+    cpu_mem_disk + gpu_rate
+}
+
 fn subtract_settled_prefix_us(
     rcpt: &mut Receipt,
     catalog: Option<&PricingCatalog>,
@@ -2726,14 +2749,40 @@ fn subtract_settled_prefix_us(
     }
     let overlap_secs = (overlap_us as f64) / 1_000_000.0;
     let remaining_secs = (remaining_us as f64) / 1_000_000.0;
+    let total_secs = overlap_secs + remaining_secs;
+
+    // If `catalog` + `post_spec` reveal that `overlap_secs` already consumed the entire
+    // `prior_spec` segment (`overlap_secs >= t_obs`), the remaining `remaining_us` lies 100%
+    // inside the `post_spec` segment.
+    if let (Some(cat), Some(ps)) = (catalog, post_spec) {
+        if let Some(card) = cat.providers.get(&rcpt.provider) {
+            let u_prior = spec_usage_rate_per_sec(card, prior_spec);
+            let u_post = spec_usage_rate_per_sec(card, ps);
+            let orig_usage =
+                (rcpt.cost.catalog_estimated_cost_usd - card.base_invocation_usd).max(0.0);
+            if (u_prior - u_post).abs() > 1e-12 && orig_usage > 0.0 {
+                let t_obs = ((orig_usage - total_secs * u_post) / (u_prior - u_post))
+                    .clamp(0.0, total_secs);
+                if overlap_secs >= t_obs && t_obs < total_secs {
+                    apply_reconciled_duration_us(rcpt, catalog, Some(ps), remaining_us);
+                    return;
+                }
+            }
+        }
+    }
+
     let post_has_gpu = post_spec
         .and_then(|s| s.gpu.as_ref())
         .is_some_and(|g| g.is_valid());
 
+    let mut removed_gpu_secs = 0.0;
+    let mut removed_gpu_model: Option<String> = None;
     if let Some(prior_gpu) = prior_spec.gpu.as_ref().filter(|g| g.is_valid()) {
         let prior_overlap_gpu_secs = (prior_gpu.count as f64) * overlap_secs;
         let prev_gpu_secs = rcpt.resources.gpu_seconds.unwrap_or(0.0);
         let rem_gpu_secs = (prev_gpu_secs - prior_overlap_gpu_secs).max(0.0);
+        removed_gpu_secs = (prev_gpu_secs - rem_gpu_secs).max(0.0);
+        removed_gpu_model = prior_gpu.model.clone();
         if rem_gpu_secs <= 1e-12 && !post_has_gpu {
             rcpt.resources.gpu_model = None;
             rcpt.resources.gpu_count = None;
@@ -2743,28 +2792,50 @@ fn subtract_settled_prefix_us(
         }
     } else if let Some(count) = rcpt.resources.gpu_count {
         if let Some(prev_gpu_secs) = rcpt.resources.gpu_seconds {
-            rcpt.resources.gpu_seconds =
-                Some(prev_gpu_secs.min((count as f64) * remaining_secs).max(0.0));
+            let clamped = prev_gpu_secs.min((count as f64) * remaining_secs).max(0.0);
+            removed_gpu_secs = (prev_gpu_secs - clamped).max(0.0);
+            removed_gpu_model = rcpt.resources.gpu_model.clone();
+            rcpt.resources.gpu_seconds = Some(clamped);
         }
     }
 
+    let mut removed_vcpu_secs = 0.0;
+    let mut removed_mem_gb_secs = 0.0;
+    let mut removed_disk_gb_secs = 0.0;
     if rcpt.cost.billing_model == BillingModel::Uptime {
-        rcpt.resources.vcpu_seconds =
-            (rcpt.resources.vcpu_seconds - prior_spec.vcpu * overlap_secs).max(0.0);
-        rcpt.resources.memory_gb_seconds = (rcpt.resources.memory_gb_seconds
-            - ((prior_spec.memory_mb as f64) / 1024.0) * overlap_secs)
-            .max(0.0);
+        let prev_vcpu = rcpt.resources.vcpu_seconds;
+        let next_vcpu = (prev_vcpu - prior_spec.vcpu * overlap_secs).max(0.0);
+        removed_vcpu_secs = (prev_vcpu - next_vcpu).max(0.0);
+        rcpt.resources.vcpu_seconds = next_vcpu;
+
+        let prev_mem = rcpt.resources.memory_gb_seconds;
+        let next_mem =
+            (prev_mem - ((prior_spec.memory_mb as f64) / 1024.0) * overlap_secs).max(0.0);
+        removed_mem_gb_secs = (prev_mem - next_mem).max(0.0);
+        rcpt.resources.memory_gb_seconds = next_mem;
+
         if let (Some(prev_disk), Some(disk_mb)) =
             (rcpt.resources.disk_gb_seconds, prior_spec.disk_mb)
         {
-            rcpt.resources.disk_gb_seconds =
-                Some((prev_disk - ((disk_mb as f64) / 1024.0) * overlap_secs).max(0.0));
+            let next_disk = (prev_disk - ((disk_mb as f64) / 1024.0) * overlap_secs).max(0.0);
+            removed_disk_gb_secs = (prev_disk - next_disk).max(0.0);
+            rcpt.resources.disk_gb_seconds = Some(next_disk);
         }
     }
 
     if let Some(cat) = catalog {
         if let Some(card) = cat.providers.get(&rcpt.provider) {
-            rcpt.cost.catalog_estimated_cost_usd = card.estimate_cost_usd(&rcpt.resources);
+            let removed_usage_cost = (removed_vcpu_secs * card.vcpu_per_second_usd)
+                + (removed_mem_gb_secs * card.memory_gb_per_second_usd)
+                + (removed_disk_gb_secs * card.disk_gb_per_second_usd)
+                + (removed_gpu_secs * card.gpu_rate_for_model(removed_gpu_model.as_deref()));
+            let floor = if rcpt.cost.catalog_estimated_cost_usd >= card.base_invocation_usd {
+                card.base_invocation_usd
+            } else {
+                0.0
+            };
+            rcpt.cost.catalog_estimated_cost_usd =
+                (rcpt.cost.catalog_estimated_cost_usd - removed_usage_cost).max(floor);
         }
     }
 }
@@ -3980,6 +4051,93 @@ mod tests {
                 .model
                 .as_deref(),
             Some("H100")
+        );
+    }
+
+    #[test]
+    fn subtract_settled_prefix_preserves_mixed_sku_segmented_cost_arithmetic() {
+        let catalog = PricingCatalog::builtin().expect("builtin catalog");
+        let card = catalog.providers.get("daytona").expect("daytona card");
+
+        let t4_spec = ResourceSpec::new(4.0, 16_384).with_gpu(GpuSpec::new("T4", 1));
+        let h100_spec = ResourceSpec::new(4.0, 16_384).with_gpu(GpuSpec::new("H100", 1));
+
+        // Build a Daytona combined receipt for `10s T4 + 10s H100` (`total = 20s`).
+        let seg_t4_res = hourglass_core::types::ReceiptResources::from_spec_and_duration_us(
+            &t4_spec, 10_000_000,
+        );
+        let mut combined_res = hourglass_core::types::ReceiptResources::from_spec_and_duration_us(
+            &h100_spec, 10_000_000,
+        );
+        combined_res.vcpu_seconds += seg_t4_res.vcpu_seconds;
+        combined_res.memory_gb_seconds += seg_t4_res.memory_gb_seconds;
+        *combined_res.gpu_seconds.as_mut().unwrap() += seg_t4_res.gpu_seconds.unwrap();
+
+        let combined_cost = card.estimate_cost_usd(
+            &hourglass_core::types::ReceiptResources::from_spec_and_duration_us(
+                &h100_spec, 10_000_000,
+            ),
+        ) + (card.estimate_cost_usd(&seg_t4_res) - card.base_invocation_usd);
+
+        let rcpt = Receipt::new(
+            Some("dtn_mixed_sku_01".to_string()),
+            "daytona",
+            WorkloadMode::Command,
+            SandboxOperation::Exec,
+            false,
+            hourglass_core::types::ReceiptTimings::default(),
+            combined_res,
+            hourglass_core::types::ReceiptCost {
+                billing_model: card.billing_model,
+                pricing_catalog_version: catalog.pricing_catalog_version.clone(),
+                catalog_estimated_cost_usd: combined_cost,
+                provider_reported_cost_usd: None,
+            },
+            hourglass_core::types::ReceiptOutcome::success(),
+        );
+
+        // Subtract a concurrently settled `5s T4` prefix (`overlap = 5s`, `remaining = 15s`):
+        // Remaining must equal `5s T4 + 10s H100` (NOT `15s H100`!).
+        let mut rem_15 = rcpt.clone();
+        subtract_settled_prefix_us(
+            &mut rem_15,
+            Some(&catalog),
+            &t4_spec,
+            Some(&h100_spec),
+            5_000_000,
+            15_000_000,
+        );
+        assert!((rem_15.resources.gpu_seconds.unwrap() - 15.0).abs() < 1e-9);
+        let expected_rem_15_cost = card.base_invocation_usd
+            + 15.0 * 4.0 * card.vcpu_per_second_usd
+            + 15.0 * 16.0 * card.memory_gb_per_second_usd
+            + 5.0 * card.gpu_rate_for_model(Some("T4"))
+            + 10.0 * card.gpu_rate_for_model(Some("H100"));
+        assert!(
+            (rem_15.cost.catalog_estimated_cost_usd - expected_rem_15_cost).abs() < 1e-9,
+            "expected mixed-SKU cost {expected_rem_15_cost:.9}, got {:.9}",
+            rem_15.cost.catalog_estimated_cost_usd
+        );
+
+        // If `overlap = 12s` (`> 10s T4` prefix), remaining `8s` lies purely inside `H100`.
+        let mut rem_8 = rcpt;
+        subtract_settled_prefix_us(
+            &mut rem_8,
+            Some(&catalog),
+            &t4_spec,
+            Some(&h100_spec),
+            12_000_000,
+            8_000_000,
+        );
+        assert!((rem_8.resources.gpu_seconds.unwrap() - 8.0).abs() < 1e-9);
+        let expected_rem_8_cost = card.base_invocation_usd
+            + 8.0 * 4.0 * card.vcpu_per_second_usd
+            + 8.0 * 16.0 * card.memory_gb_per_second_usd
+            + 8.0 * card.gpu_rate_for_model(Some("H100"));
+        assert!(
+            (rem_8.cost.catalog_estimated_cost_usd - expected_rem_8_cost).abs() < 1e-9,
+            "expected post-prefix H100 cost {expected_rem_8_cost:.9}, got {:.9}",
+            rem_8.cost.catalog_estimated_cost_usd
         );
     }
 }

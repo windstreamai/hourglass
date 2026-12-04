@@ -549,6 +549,7 @@ impl DaytonaProvider {
         expected_generation: u64,
         op_started: Instant,
         op_us: u64,
+        allow_resume_from_paused: bool,
         fallback_resources: &ResourceSpec,
     ) -> (ResourceSpec, u64, Vec<(ResourceSpec, u64)>) {
         let now = Instant::now();
@@ -562,7 +563,8 @@ impl DaytonaProvider {
         }
         let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
         let Some(session) = guard.get_mut(sandbox_id) else {
-            return (fallback_resources.clone(), op_us, Vec::new());
+            let unseeded_us = if allow_resume_from_paused { op_us } else { 0 };
+            return (fallback_resources.clone(), unseeded_us, Vec::new());
         };
         let settled_spec = session.resources.clone();
         let prior_segments = std::mem::take(&mut session.pending_prior_settlements);
@@ -590,7 +592,7 @@ impl DaytonaProvider {
                 session.last_billed_at = Some(now);
             }
             carry.saturating_add(since_last)
-        } else if session.paused_at.is_some_and(|p| op_started < p) {
+        } else if !allow_resume_from_paused || session.paused_at.is_some_and(|p| op_started < p) {
             0
         } else {
             let origin = op_started.min(now);
@@ -1766,6 +1768,7 @@ impl SandboxProvider for DaytonaProvider {
                         op_generation,
                         started,
                         exec_us,
+                        false,
                         &resources_spec,
                     )
                 };
@@ -1805,6 +1808,7 @@ impl SandboxProvider for DaytonaProvider {
                     op_generation,
                     started,
                     exec_us,
+                    false,
                     &resources_spec,
                 );
                 let rcpt = self.make_combined_receipt_us(
@@ -1840,6 +1844,7 @@ impl SandboxProvider for DaytonaProvider {
                 op_generation,
                 started,
                 exec_us,
+                false,
                 &resources_spec,
             );
             let err = HourglassError::provider(
@@ -1870,6 +1875,7 @@ impl SandboxProvider for DaytonaProvider {
             op_generation,
             started,
             exec_us,
+            true,
             &resources_spec,
         );
 
@@ -1989,6 +1995,7 @@ impl SandboxProvider for DaytonaProvider {
                         op_generation,
                         started,
                         file_io_us,
+                        false,
                         &resources_spec,
                     )
                 };
@@ -2032,6 +2039,7 @@ impl SandboxProvider for DaytonaProvider {
                     op_generation,
                     started,
                     file_io_us,
+                    false,
                     &resources_spec,
                 );
                 let rcpt = self.make_combined_receipt_us(
@@ -2066,6 +2074,7 @@ impl SandboxProvider for DaytonaProvider {
             op_generation,
             started,
             file_io_us,
+            true,
             &resources_spec,
         );
         let timings = ReceiptTimings {
@@ -2172,6 +2181,7 @@ impl SandboxProvider for DaytonaProvider {
                         op_generation,
                         started,
                         file_io_us,
+                        false,
                         &resources_spec,
                     )
                 };
@@ -2215,6 +2225,7 @@ impl SandboxProvider for DaytonaProvider {
                     op_generation,
                     started,
                     file_io_us,
+                    false,
                     &resources_spec,
                 );
                 let rcpt = self.make_combined_receipt_us(
@@ -2253,6 +2264,7 @@ impl SandboxProvider for DaytonaProvider {
                     op_generation,
                     started,
                     file_io_us,
+                    false,
                     &resources_spec,
                 );
                 let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::FileIo);
@@ -2280,6 +2292,7 @@ impl SandboxProvider for DaytonaProvider {
             op_generation,
             started,
             file_io_us,
+            true,
             &resources_spec,
         );
         let timings = ReceiptTimings {
@@ -4493,5 +4506,82 @@ mod tests {
             total_gpu <= 1.0 + (2.0 * wall_secs) + 0.08,
             "expected seeded 1.0 GPU-s settled at most once, got {total_gpu} (wall={wall_secs})"
         );
+    }
+
+    #[tokio::test]
+    async fn daytona_failed_exec_and_file_io_do_not_reopen_paused_billing_cursor() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/sandbox"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "id": "dtn_paused_err_01",
+                "state": "stopped",
+                "cpu": 4.0,
+                "memory": 16.0,
+                "gpu": 2,
+                "gpuType": ["H100"]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/toolbox/dtn_paused_err_01/process/execute"))
+            .respond_with(ResponseTemplate::new(502).set_body_string("sandbox stopped"))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/toolbox/dtn_paused_err_01/files/upload"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("sandbox stopped"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/sandbox/dtn_paused_err_01"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "dtn_paused_err_01",
+                "state": "stopped",
+                "cpu": 4.0,
+                "memory": 16.0,
+                "gpu": 2,
+                "gpuType": ["H100"]
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = daytona_for(&server.uri());
+        let mut req = CreateSandboxRequest::command("nvidia/cuda:12.6.0-base-ubuntu24.04");
+        req.resources = ResourceSpec::new(4.0, 16_384).with_gpu(GpuSpec::new("H100", 2));
+        provider
+            .create(&req)
+            .await
+            .expect("create stopped 2x H100 sandbox");
+
+        // Failing `exec` (502) and `write_file` (500) on a paused sandbox must emit 0.0 GPU-s
+        // and MUST NOT reopen `active_since`!
+        let exec_err = provider
+            .exec("dtn_paused_err_01", &ExecRequest::new(["nvidia-smi"]))
+            .await
+            .expect_err("502 exec on stopped sandbox");
+        assert_eq!(exec_err.receipt().unwrap().resources.gpu_seconds, Some(0.0));
+
+        let write_err = provider
+            .write_file(
+                "dtn_paused_err_01",
+                &FileWriteRequest {
+                    path: "/workspace/a.txt".to_string(),
+                    contents: b"x".to_vec(),
+                },
+            )
+            .await
+            .expect_err("500 write_file on stopped sandbox");
+        assert_eq!(
+            write_err.receipt().unwrap().resources.gpu_seconds,
+            Some(0.0)
+        );
+
+        // Wait 80ms; if failed requests reopened the cursor, `status` would charge ~0.16 GPU-s!
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let st = provider.status("dtn_paused_err_01").await.unwrap();
+        assert_eq!(st.data.state, SandboxState::Stopped);
+        assert_eq!(st.receipt.resources.gpu_seconds, Some(0.0));
+        assert_eq!(st.receipt.resources.vcpu_seconds, 0.0);
     }
 }
