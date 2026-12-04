@@ -1306,5 +1306,60 @@ mod tests {
         assert_eq!(fly_cmd.max_peak_memory_mb, None);
         let fly_json = serde_json::to_value(fly_cmd).unwrap();
         assert!(fly_json.get("max_peak_memory_mb").is_none());
+
+        // 5. Concurrent legacy v0.2 opens must serialize migration cleanly without failing on
+        //    `duplicate column name: peak_memory_mb`.
+        let concurrent_path = tmp.path().join("legacy_v0_2_concurrent.db");
+        {
+            let raw_conn =
+                rusqlite::Connection::open(&concurrent_path).expect("open concurrent v0.2 db");
+            raw_conn
+                .execute_batch(
+                    r#"
+                    PRAGMA journal_mode = WAL;
+                    CREATE TABLE receipts (
+                        receipt_id TEXT PRIMARY KEY NOT NULL,
+                        sandbox_id TEXT,
+                        provider TEXT NOT NULL,
+                        mode TEXT NOT NULL,
+                        operation TEXT NOT NULL,
+                        measurement_vantage TEXT NOT NULL,
+                        cold_start INTEGER NOT NULL,
+                        ok INTEGER NOT NULL,
+                        failure_code TEXT,
+                        diagnostic_step TEXT,
+                        provision_ms INTEGER,
+                        exec_ms INTEGER,
+                        file_io_ms INTEGER,
+                        active_duration_ms INTEGER,
+                        drain_ms INTEGER,
+                        teardown_ms INTEGER,
+                        vcpu_seconds REAL NOT NULL,
+                        memory_gb_seconds REAL NOT NULL,
+                        catalog_estimated_cost_usd REAL NOT NULL,
+                        provider_reported_cost_usd REAL,
+                        timestamp_rfc3339 TEXT NOT NULL,
+                        receipt_json TEXT NOT NULL
+                    );
+                    "#,
+                )
+                .expect("create concurrent v0.2 schema");
+        }
+
+        let thread_count = 8;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(thread_count));
+        let mut handles = Vec::with_capacity(thread_count);
+        for _ in 0..thread_count {
+            let b = std::sync::Arc::clone(&barrier);
+            let p = concurrent_path.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                LocalLedgerSink::open(&p).expect("concurrent v0.2 ledger open must succeed")
+            }));
+        }
+        for h in handles {
+            let sink = h.join().expect("migration thread panicked");
+            assert_eq!(sink.list_receipts(&ReceiptFilter::new()).unwrap().len(), 0);
+        }
     }
 }

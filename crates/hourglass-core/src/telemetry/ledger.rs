@@ -538,30 +538,48 @@ impl LocalLedgerSink {
         Ok(())
     }
 
-    fn ensure_peak_memory_column(conn: &Connection) -> Result<(), HourglassError> {
-        let has_peak_memory_mb = {
-            let mut stmt = conn
-                .prepare("PRAGMA table_info(receipts)")
-                .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
-            let cols = stmt
-                .query_map([], |row| row.get::<_, String>(1))
-                .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
-            let mut found = false;
-            for col in cols {
-                let name =
-                    col.map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
-                if name == "peak_memory_mb" {
-                    found = true;
-                    break;
-                }
+    fn has_peak_memory_column(conn: &Connection) -> Result<bool, HourglassError> {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(receipts)")
+            .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+        let cols = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+        for col in cols {
+            let name = col.map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+            if name == "peak_memory_mb" {
+                return Ok(true);
             }
-            found
-        };
-        if !has_peak_memory_mb {
-            conn.execute_batch("ALTER TABLE receipts ADD COLUMN peak_memory_mb INTEGER;")
-                .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
         }
-        Ok(())
+        Ok(false)
+    }
+
+    fn ensure_peak_memory_column(conn: &Connection) -> Result<(), HourglassError> {
+        if Self::has_peak_memory_column(conn)? {
+            return Ok(());
+        }
+        conn.execute_batch("BEGIN IMMEDIATE;")
+            .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+        let migrate_res = (|| -> Result<(), HourglassError> {
+            if !Self::has_peak_memory_column(conn)?
+                && conn
+                    .execute_batch("ALTER TABLE receipts ADD COLUMN peak_memory_mb INTEGER;")
+                    .is_err()
+                && !Self::has_peak_memory_column(conn)?
+            {
+                return Err(HourglassError::telemetry(FailureCode::InternalError));
+            }
+            Ok(())
+        })();
+        match migrate_res {
+            Ok(()) => conn
+                .execute_batch("COMMIT;")
+                .map_err(|_| HourglassError::telemetry(FailureCode::InternalError)),
+            Err(err) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                Err(err)
+            }
+        }
     }
 
     /// Returns the filesystem path of the SQLite database (`None` for `:memory:`).
