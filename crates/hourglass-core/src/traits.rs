@@ -32,6 +32,10 @@ pub struct GpuRuntimeStateSnapshot {
     pub destroyed: bool,
     #[serde(default)]
     pub generation: u64,
+    /// Whether the persisted CPU/memory dimensions on `ResourceSpec` have been authoritatively
+    /// confirmed by the provider (`true` by default; `false` only prior to Daytona's first CPU/RAM observation).
+    #[serde(default = "default_gpu_runtime_active")]
+    pub cpu_memory_confirmed: bool,
 }
 
 const fn default_gpu_runtime_active() -> bool {

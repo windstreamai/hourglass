@@ -103,6 +103,7 @@ struct SeededDaytonaRuntime {
     paused_at: Option<Instant>,
     destroyed: bool,
     generation: u64,
+    cpu_memory_confirmed: bool,
 }
 
 impl SeededDaytonaRuntime {
@@ -117,6 +118,7 @@ impl SeededDaytonaRuntime {
                 paused_at: Some(now),
                 destroyed: true,
                 generation: snap.generation,
+                cpu_memory_confirmed: snap.cpu_memory_confirmed,
             };
         }
         if snap.active {
@@ -133,6 +135,7 @@ impl SeededDaytonaRuntime {
                 paused_at: None,
                 destroyed: false,
                 generation: snap.generation,
+                cpu_memory_confirmed: snap.cpu_memory_confirmed,
             }
         } else {
             Self {
@@ -143,6 +146,7 @@ impl SeededDaytonaRuntime {
                 paused_at: Some(now),
                 destroyed: false,
                 generation: snap.generation,
+                cpu_memory_confirmed: snap.cpu_memory_confirmed,
             }
         }
     }
@@ -157,6 +161,7 @@ impl SeededDaytonaRuntime {
                 active: false,
                 destroyed: true,
                 generation: self.generation,
+                cpu_memory_confirmed: self.cpu_memory_confirmed,
             };
         }
         if let Some(since) = self.active_since {
@@ -176,6 +181,7 @@ impl SeededDaytonaRuntime {
                 active: true,
                 destroyed: false,
                 generation: self.generation,
+                cpu_memory_confirmed: self.cpu_memory_confirmed,
             }
         } else {
             GpuRuntimeStateSnapshot {
@@ -185,6 +191,7 @@ impl SeededDaytonaRuntime {
                 active: false,
                 destroyed: false,
                 generation: self.generation,
+                cpu_memory_confirmed: self.cpu_memory_confirmed,
             }
         }
     }
@@ -212,12 +219,27 @@ impl DaytonaSession {
         resources: ResourceSpec,
         rt: SeededDaytonaRuntime,
     ) -> Self {
+        let confirmed = rt.cpu_memory_confirmed
+            && resources.vcpu.is_finite()
+            && resources.vcpu > 0.0
+            && resources.memory_mb > 0;
+        let partial_resources = if confirmed {
+            PartialDaytonaResources {
+                vcpu: Some(resources.vcpu),
+                memory_mb: Some(resources.memory_mb),
+                disk_mb: resources.disk_mb,
+                gpu: Some(resources.gpu.clone()),
+            }
+        } else {
+            PartialDaytonaResources::default()
+        };
+        let observed_resources = confirmed.then(|| resources.clone());
         Self {
             mode,
             toolbox_base_url: None,
             resources,
-            partial_resources: PartialDaytonaResources::default(),
-            observed_resources: None,
+            partial_resources,
+            observed_resources,
             accumulated_active_us: rt.accumulated_active_us,
             unbilled_carry_us: rt.unbilled_carry_us,
             pending_prior_settlements: Vec::new(),
@@ -236,6 +258,19 @@ impl DaytonaSession {
         self.last_billed_at = rt.last_billed_at;
         self.paused_at = rt.paused_at;
         self.generation = rt.generation;
+        if rt.cpu_memory_confirmed
+            && self.observed_resources.is_none()
+            && self.resources.vcpu.is_finite()
+            && self.resources.vcpu > 0.0
+            && self.resources.memory_mb > 0
+        {
+            self.observed_resources = Some(self.resources.clone());
+            self.partial_resources.vcpu = Some(self.resources.vcpu);
+            self.partial_resources.memory_mb = Some(self.resources.memory_mb);
+            if self.partial_resources.disk_mb.is_none() {
+                self.partial_resources.disk_mb = self.resources.disk_mb;
+            }
+        }
     }
 
     fn latch_prior_allocation_on_observation(
@@ -299,6 +334,7 @@ impl DaytonaSession {
     }
 
     fn runtime_snapshot(&self, now: Instant) -> GpuRuntimeStateSnapshot {
+        let confirmed = self.observed_resources.is_some();
         let pending_us: u64 = self
             .pending_prior_settlements
             .iter()
@@ -314,6 +350,7 @@ impl DaytonaSession {
                 active: true,
                 destroyed: false,
                 generation: self.generation,
+                cpu_memory_confirmed: confirmed,
             };
         }
         SeededDaytonaRuntime {
@@ -324,6 +361,7 @@ impl DaytonaSession {
             paused_at: self.paused_at,
             destroyed: false,
             generation: self.generation,
+            cpu_memory_confirmed: confirmed,
         }
         .snapshot(now)
     }
@@ -714,6 +752,7 @@ impl DaytonaProvider {
             active: false,
             destroyed: true,
             generation: 1,
+            cpu_memory_confirmed: true,
         };
         {
             let mut tombstones = self
@@ -815,6 +854,7 @@ impl DaytonaProvider {
                     active: false,
                     destroyed: true,
                     generation: final_gen,
+                    cpu_memory_confirmed: true,
                 },
             );
         (settled_spec, current_us, prior_segments)
@@ -4227,6 +4267,7 @@ mod tests {
                 active: true,
                 destroyed: false,
                 generation: 0,
+                cpu_memory_confirmed: true,
             },
         );
         let detach_exec = p_detach
@@ -4297,6 +4338,7 @@ mod tests {
                 active: true,
                 destroyed: false,
                 generation: 0,
+                cpu_memory_confirmed: true,
             },
         );
         let attach_exec = p_attach
@@ -4481,6 +4523,7 @@ mod tests {
                 active: true,
                 destroyed: false,
                 generation: 0,
+                cpu_memory_confirmed: true,
             },
         );
 
@@ -4583,5 +4626,81 @@ mod tests {
         assert_eq!(st.data.state, SandboxState::Stopped);
         assert_eq!(st.receipt.resources.gpu_seconds, Some(0.0));
         assert_eq!(st.receipt.resources.vcpu_seconds, 0.0);
+    }
+
+    #[tokio::test]
+    async fn daytona_stateless_reattachment_preserves_confirmed_cpu_memory_on_subsequent_tier_upgrade(
+    ) {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/sandbox"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "id": "dtn_cpu_upgrade_01",
+                "state": "started",
+                "cpu": 2.0,
+                "memory": 4.0,
+                "gpu": 1,
+                "gpuType": ["T4"]
+            })))
+            .mount(&server)
+            .await;
+        // Upstream resizes from `2 vCPU / 4 GiB` -> `8 vCPU / 16 GiB` before fresh-process status/exec.
+        Mock::given(method("GET"))
+            .and(path("/api/sandbox/dtn_cpu_upgrade_01"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "dtn_cpu_upgrade_01",
+                "state": "started",
+                "cpu": 8.0,
+                "memory": 16.0,
+                "gpu": 1,
+                "gpuType": ["T4"]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/toolbox/dtn_cpu_upgrade_01/process/execute"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "exitCode": 0,
+                "result": "ok\n"
+            })))
+            .mount(&server)
+            .await;
+
+        let p_create = daytona_for(&server.uri());
+        let mut req = CreateSandboxRequest::command("nvidia/cuda:12.6.0-base-ubuntu24.04");
+        req.resources = ResourceSpec::new(2.0, 4_096).with_gpu(GpuSpec::new("T4", 1));
+        let created = p_create.create(&req).await.expect("create 2 vCPU / 4 GiB");
+        assert_eq!(created.receipt.resources.vcpu, 2.0);
+        assert_eq!(created.receipt.resources.memory_mb, 4_096);
+        let snap = p_create
+            .current_gpu_runtime_state("dtn_cpu_upgrade_01")
+            .expect("runtime snapshot");
+        assert!(snap.cpu_memory_confirmed);
+
+        // Simulate 500ms of unbilled runtime on `2 vCPU / 4 GiB` before reattaching in a fresh process.
+        let seeded_snap = GpuRuntimeStateSnapshot {
+            created_at_epoch_us: Some(unix_now_us().saturating_sub(500_000)),
+            settled_runtime_us: 0,
+            ..snap
+        };
+        let p_reattach = daytona_for(&server.uri());
+        p_reattach.seed_known_sandbox(
+            "dtn_cpu_upgrade_01",
+            WorkloadMode::Command,
+            &ResourceSpec::new(2.0, 4_096).with_gpu(GpuSpec::new("T4", 1)),
+        );
+        p_reattach.seed_gpu_runtime_state("dtn_cpu_upgrade_01", seeded_snap);
+
+        // `status` observes `8 vCPU / 16 GiB`, but MUST settle the preceding ~500ms at `2 vCPU / 4 GiB`
+        // (`~1.0` vcpu-seconds, NOT `~4.0` vcpu-seconds!) while reporting `8 vCPU / 16 GiB` in `data.resources`.
+        let st = p_reattach.status("dtn_cpu_upgrade_01").await.unwrap();
+        assert_eq!(st.data.resources.as_ref().unwrap().vcpu, 8.0);
+        assert_eq!(st.receipt.resources.vcpu, 2.0);
+        assert_eq!(st.receipt.resources.memory_mb, 4_096);
+        assert!(
+            (0.95..=1.25).contains(&st.receipt.resources.vcpu_seconds),
+            "expected ~1.0 vcpu-seconds (2 vCPU * 0.5s), got {}",
+            st.receipt.resources.vcpu_seconds
+        );
     }
 }

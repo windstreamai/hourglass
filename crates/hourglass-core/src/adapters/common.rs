@@ -1389,6 +1389,7 @@ impl GpuRuntimeCursor {
             active: self.active,
             destroyed: self.destroyed,
             generation: self.generation,
+            cpu_memory_confirmed: true,
         }
     }
 

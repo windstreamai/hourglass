@@ -2546,7 +2546,11 @@ async fn reconcile_and_persist_cli_op(
                         }
                         if is_destroy_success {
                             store.remove(sandbox_id);
-                        } else if observed_running_status && !lv_rt.destroyed {
+                        } else if observed_running_status
+                            && !lv_rt.destroyed
+                            && lv_rt.generation == b_rt.generation
+                            && loc_rt.active
+                        {
                             live_rec.gpu_runtime = Some(GpuRuntimeStateSnapshot {
                                 created_at_epoch_us: loc_rt.created_at_epoch_us,
                                 settled_runtime_us: lv_rt.settled_runtime_us,
@@ -2554,6 +2558,8 @@ async fn reconcile_and_persist_cli_op(
                                 active: true,
                                 destroyed: false,
                                 generation: lv_rt.generation.saturating_add(1),
+                                cpu_memory_confirmed: lv_rt.cpu_memory_confirmed
+                                    || loc_rt.cpu_memory_confirmed,
                             });
                             if let Some(obs) = local_res {
                                 live_rec.resources = obs;
@@ -2634,6 +2640,8 @@ async fn reconcile_and_persist_cli_op(
                                 active: merged_active,
                                 destroyed: loc_rt.destroyed || lv_rt.destroyed,
                                 generation: merged_gen,
+                                cpu_memory_confirmed: lv_rt.cpu_memory_confirmed
+                                    || loc_rt.cpu_memory_confirmed,
                             });
                             if (authoritative_status_or_drain || multi_segment_op_resize)
                                 && loc_rt.settled_runtime_us >= lv_rt.settled_runtime_us
@@ -4139,5 +4147,188 @@ mod tests {
             "expected post-prefix H100 cost {expected_rem_8_cost:.9}, got {:.9}",
             rem_8.cost.catalog_estimated_cost_usd
         );
+    }
+
+    #[tokio::test]
+    async fn stale_cli_running_status_cannot_reopen_concurrently_drained_gpu_sandbox() {
+        const DTN_KEY: &str = "dtn_cli_stale_status_drain_key_55";
+
+        let server = MockServer::start().await;
+        let status_entered = Arc::new(tokio::sync::Notify::new());
+        let status_entered_hook = Arc::clone(&status_entered);
+
+        Mock::given(method("POST"))
+            .and(path("/api/sandbox"))
+            .and(bearer_token(DTN_KEY))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": "dtn_cli_drain_race_01",
+                "state": "started",
+                "cpu": 4.0,
+                "memory": 16.0,
+                "gpu": 2,
+                "gpuType": ["H100"]
+            })))
+            .mount(&server)
+            .await;
+
+        // Slow `status` (160ms) observes `started` from `generation == 0`.
+        Mock::given(method("GET"))
+            .and(path("/api/sandbox/dtn_cli_drain_race_01"))
+            .and(bearer_token(DTN_KEY))
+            .respond_with(move |_req: &WireRequest| {
+                status_entered_hook.notify_waiters();
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(160))
+                    .set_body_json(serde_json::json!({
+                        "id": "dtn_cli_drain_race_01",
+                        "state": "started",
+                        "cpu": 4.0,
+                        "memory": 16.0,
+                        "gpu": 2,
+                        "gpuType": ["H100"]
+                    }))
+            })
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/api/sandbox/dtn_cli_drain_race_01/stop"))
+            .and(bearer_token(DTN_KEY))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("DELETE"))
+            .and(path("/api/sandbox/dtn_cli_drain_race_01"))
+            .and(bearer_token(DTN_KEY))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let ledger_path = tmp.path().join("dtn_drain_race.db");
+        let catalog = PricingCatalog::builtin().unwrap();
+        let uri = server.uri();
+
+        let run_cli = |args: SandboxCommandArgs| {
+            let ledger_path = ledger_path.clone();
+            let catalog = catalog.clone();
+            let uri = uri.clone();
+            async move {
+                let mut cfg = HourglassConfig::default();
+                cfg.providers.daytona.enabled = true;
+                cfg.providers.daytona.api_base_url = Some(format!("{uri}/api"));
+                cfg.providers.daytona.toolbox_base_url = Some(format!("{uri}/toolbox"));
+                let env_map =
+                    BTreeMap::from([("DAYTONA_API_KEY".to_string(), DTN_KEY.to_string())]);
+                let creds: Arc<dyn CredentialSource> = Arc::new(
+                    EnvConfigCredentialSource::with_env_map(cfg.clone(), env_map).unwrap(),
+                );
+                let daytona: Arc<dyn SandboxProvider> = Arc::new(
+                    DaytonaProvider::with_config(
+                        creds,
+                        cfg.providers.daytona,
+                        Some(catalog.clone()),
+                    )
+                    .with_teardown_poll_policy(2, Duration::from_millis(5)),
+                );
+                let real_sink: Arc<dyn ReceiptSink> =
+                    Arc::new(LocalLedgerSink::open(&ledger_path).unwrap());
+                let store = CliSandboxStateStore::from_ledger_path(&ledger_path).unwrap();
+                let deferred = Arc::new(DeferredCliReceiptSink::default());
+                let router = SandboxRouter::builder()
+                    .providers([daytona])
+                    .receipt_sink(Arc::clone(&deferred) as Arc<dyn ReceiptSink>)
+                    .pricing_catalog(catalog)
+                    .default_strategy(RoutingStrategySpec::Explicit {
+                        provider: "daytona".to_string(),
+                    })
+                    .build();
+                run_sandbox_with_router_inner(
+                    &args,
+                    &router,
+                    Some(&store),
+                    Some((&deferred, &real_sink)),
+                )
+                .await
+            }
+        };
+
+        // Create Worker-mode 2x H100 Daytona sandbox (`generation = 0, active = true`).
+        run_cli(SandboxCommandArgs {
+            format: EnvelopeOutputFormat::Json,
+            ledger: None,
+            action: SandboxSubcommand::Create(SandboxCreateArgs {
+                provider: Some("daytona".to_string()),
+                mode: CliWorkloadMode::Worker,
+                image: "nvidia/cuda:12.6.0-base-ubuntu24.04".to_string(),
+                entrypoint: vec!["python3".to_string(), "worker.py".to_string()],
+                env_vars: Vec::new(),
+                egress: CliEgressMode::None,
+                egress_allowlist: Vec::new(),
+                vcpu: 4.0,
+                memory_mb: 16_384,
+                ttl_secs: 300,
+                drain_grace_secs: Some(5),
+                min_isolation: None,
+                os: None,
+                gpu: Some("H100:2".to_string()),
+                min_vram_gb: None,
+            }),
+        })
+        .await
+        .expect("create worker 2x H100");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let st_wait = status_entered.notified();
+        let st_fut = tokio::spawn(run_cli(SandboxCommandArgs {
+            format: EnvelopeOutputFormat::Json,
+            ledger: None,
+            action: SandboxSubcommand::Status(SandboxTargetArgs {
+                sandbox_id: "dtn_cli_drain_race_01".to_string(),
+                provider: None,
+            }),
+        }));
+        st_wait.await;
+
+        // While `status` (`gen == 0`) is in flight, `drain` completes and persists `{ active: false, generation: 1 }`.
+        run_cli(SandboxCommandArgs {
+            format: EnvelopeOutputFormat::Json,
+            ledger: None,
+            action: SandboxSubcommand::Drain(SandboxTargetArgs {
+                sandbox_id: "dtn_cli_drain_race_01".to_string(),
+                provider: None,
+            }),
+        })
+        .await
+        .expect("drain worker");
+
+        let st_json = st_fut.await.unwrap().expect("stale status completes");
+        let st_env: OutcomeEnvelope<SandboxStatus> = serde_json::from_str(&st_json).unwrap();
+        assert_eq!(st_env.receipt.resources.gpu_seconds, Some(0.0));
+
+        let store = CliSandboxStateStore::from_ledger_path(&ledger_path).unwrap();
+        let persisted = store.get("dtn_cli_drain_race_01").unwrap();
+        assert!(
+            !persisted.gpu_runtime.unwrap().active,
+            "stale Running status from older generation must not reopen drained allocation"
+        );
+
+        // Wait 80ms; subsequent `destroy` must bill 0.0 GPU-seconds for the paused interval!
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let del_json = run_cli(SandboxCommandArgs {
+            format: EnvelopeOutputFormat::Json,
+            ledger: None,
+            action: SandboxSubcommand::Destroy(SandboxTargetArgs {
+                sandbox_id: "dtn_cli_drain_race_01".to_string(),
+                provider: None,
+            }),
+        })
+        .await
+        .expect("destroy paused worker");
+        let del_env: OutcomeEnvelope<CliDestroyAck> = serde_json::from_str(&del_json).unwrap();
+        assert_eq!(del_env.receipt.resources.gpu_seconds, Some(0.0));
+        assert_eq!(del_env.receipt.resources.vcpu_seconds, 0.0);
     }
 }

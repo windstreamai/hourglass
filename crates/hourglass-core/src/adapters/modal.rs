@@ -2515,6 +2515,7 @@ mod tests {
                 active: true,
                 destroyed: false,
                 generation: 0,
+                cpu_memory_confirmed: true,
             },
         );
         let p_late_exec = stop_provider.clone();
@@ -2576,6 +2577,7 @@ mod tests {
                 active: true,
                 destroyed: false,
                 generation: 0,
+                cpu_memory_confirmed: true,
             },
         );
         let stopped_exec_err = stop_provider
