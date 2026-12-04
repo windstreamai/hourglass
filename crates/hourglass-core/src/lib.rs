@@ -19,8 +19,8 @@ pub use config::{
 pub use error::{ConfigErrorKind, DiagnosticStep, FailureCode, FailureFamily, HourglassError};
 pub use router::{filter_eligible_providers, CheapestStrategy};
 pub use traits::{
-    CredentialSource, EnvConfigCredentialSource, ProviderCredentials, ReceiptSink,
-    RequestAuthContext, RoutingStrategy, SandboxProvider,
+    CredentialSource, EnvConfigCredentialSource, GpuRuntimeStateSnapshot, ProviderCredentials,
+    ReceiptSink, RequestAuthContext, RoutingStrategy, SandboxProvider,
 };
 pub use types::{
     canonicalize_gpu_model, is_safe_gpu_model_id, known_gpu_model_vram_gb, resolve_requested_gpu,

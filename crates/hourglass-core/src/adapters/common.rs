@@ -2,13 +2,14 @@
 //! construction utilities for cloud sandbox provider adapters.
 
 use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
 
 use crate::config::{PricingCatalog, DEFAULT_PRICING_CATALOG_VERSION};
 use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError};
+use crate::traits::GpuRuntimeStateSnapshot;
 use crate::types::{
     resolve_requested_gpu, BillingModel, CapabilityDescriptor, CreateSandboxRequest, GpuSpec,
     Receipt, ReceiptCost, ReceiptOutcome, ReceiptResources, ReceiptTimings, ResourceSpec,
@@ -1224,9 +1225,9 @@ pub(crate) fn build_provider_receipt_with_peak_memory(
 
 /// Variant of [`build_provider_receipt`] for `BillingModel::ActiveCpu` GPU-capable providers where
 /// CPU/memory meter active operation duration (`cpu_metered_duration_ms`) while attached GPUs meter
-/// incremental allocated accelerator runtime (`gpu_metered_duration_ms`).
+/// incremental allocated accelerator runtime in microseconds (`gpu_metered_duration_us`).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn build_provider_receipt_with_gpu_duration(
+pub(crate) fn build_provider_receipt_with_gpu_duration_us(
     provider_id: &str,
     fallback_billing: BillingModel,
     catalog: Option<&PricingCatalog>,
@@ -1236,7 +1237,7 @@ pub(crate) fn build_provider_receipt_with_gpu_duration(
     cold_start: bool,
     resources_spec: &ResourceSpec,
     cpu_metered_duration_ms: u64,
-    gpu_metered_duration_ms: u64,
+    gpu_metered_duration_us: u64,
     timings: ReceiptTimings,
     outcome: ReceiptOutcome,
 ) -> Receipt {
@@ -1245,7 +1246,7 @@ pub(crate) fn build_provider_receipt_with_gpu_duration(
         ReceiptResources::from_spec_and_duration_ms(resources_spec, cpu_metered_duration_ms);
     if let Some(ref gpu) = resources_spec.gpu {
         if gpu.is_valid() {
-            let gpu_secs = (gpu_metered_duration_ms as f64) / 1000.0;
+            let gpu_secs = (gpu_metered_duration_us as f64) / 1_000_000.0;
             resources.gpu_seconds = Some((gpu.count as f64) * gpu_secs);
         }
     }
@@ -1271,115 +1272,140 @@ pub(crate) fn build_provider_receipt_with_gpu_duration(
     )
 }
 
-/// Monotonic allocated-GPU runtime cursor for `BillingModel::ActiveCpu` providers (`modal`,
-/// `tensorlake`) so background worker/daemon GPU runtime is settled across lifecycle operations
-/// (`status`, `drain`, `destroy`) without double-counting `exec` / `file_io` intervals.
+pub(crate) fn unix_now_us() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// Shared atomic allocated-GPU runtime cursor for `BillingModel::ActiveCpu` providers (`modal`,
+/// `tensorlake`).
+///
+/// Every receipt-emitting operation obtains its incremental GPU duration through
+/// [`Self::settle_delta_us`], ensuring concurrent operations (`exec` + `status`), background worker
+/// runtime, client-disconnected SSE streams, terminal/TTL expiry bounds, and stateless CLI
+/// invocations (`GpuRuntimeStateSnapshot`) conserve allocated GPU-seconds without overlap or loss.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct GpuRuntimeCursor {
-    pub active: bool,
-    pub last_billed_at: Option<Instant>,
+    created_at_epoch_us: Option<u64>,
+    settled_runtime_us: u64,
+    ttl_secs: Option<u64>,
+    active: bool,
+    monotonic_anchor: Option<(Instant, u64)>,
 }
 
 impl GpuRuntimeCursor {
-    pub(crate) fn from_provisioned(state: SandboxState, now: Instant) -> Self {
+    pub(crate) fn from_provisioned(state: SandboxState, ttl_secs: u64, now: Instant) -> Self {
+        let cur_us = unix_now_us();
         let active = !matches!(state, SandboxState::Stopped | SandboxState::Failed);
         Self {
+            created_at_epoch_us: Some(cur_us),
+            settled_runtime_us: 0,
+            ttl_secs: (ttl_secs > 0).then_some(ttl_secs),
             active,
-            last_billed_at: active.then_some(now),
+            monotonic_anchor: Some((now, cur_us)),
         }
     }
 
     pub(crate) const fn seeded() -> Self {
         Self {
+            created_at_epoch_us: None,
+            settled_runtime_us: 0,
+            ttl_secs: None,
             active: true,
-            last_billed_at: None,
+            monotonic_anchor: None,
         }
     }
 
-    fn ms_between(start: Instant, end: Instant) -> u64 {
-        end.checked_duration_since(start)
-            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-            .unwrap_or(0)
-    }
-
-    pub(crate) fn credit_operation_ms(&mut self, credited_ms: u64, now: Instant) {
-        if !self.active {
-            self.active = true;
-            self.last_billed_at = Some(now);
-            return;
-        }
-        match self.last_billed_at {
-            Some(last) => {
-                let shifted = last
-                    .checked_add(Duration::from_millis(credited_ms))
-                    .unwrap_or(now);
-                self.last_billed_at = Some(shifted.min(now));
-            }
-            None => {
-                self.last_billed_at = Some(now);
-            }
+    pub(crate) fn from_snapshot(snap: GpuRuntimeStateSnapshot, now: Instant) -> Self {
+        let cur_us = unix_now_us();
+        Self {
+            created_at_epoch_us: snap.created_at_epoch_us,
+            settled_runtime_us: snap.settled_runtime_us,
+            ttl_secs: snap.ttl_secs.filter(|&s| s > 0),
+            active: snap.active,
+            monotonic_anchor: Some((now, cur_us)),
         }
     }
 
-    pub(crate) fn settle_status_ms(&mut self, state: SandboxState, now: Instant) -> u64 {
-        let is_terminal = matches!(state, SandboxState::Stopped | SandboxState::Failed);
-        match (self.active, is_terminal) {
-            (true, false) => {
-                let delta = self
-                    .last_billed_at
-                    .map(|t| Self::ms_between(t, now))
-                    .unwrap_or(0);
-                self.last_billed_at = Some(now);
-                delta
-            }
-            (true, true) => {
-                let delta = self
-                    .last_billed_at
-                    .take()
-                    .map(|t| Self::ms_between(t, now))
-                    .unwrap_or(0);
-                self.active = false;
-                delta
-            }
-            (false, false) => {
-                self.active = true;
-                self.last_billed_at = Some(now);
-                0
-            }
-            (false, true) => 0,
+    pub(crate) const fn snapshot(&self) -> GpuRuntimeStateSnapshot {
+        GpuRuntimeStateSnapshot {
+            created_at_epoch_us: self.created_at_epoch_us,
+            settled_runtime_us: self.settled_runtime_us,
+            ttl_secs: self.ttl_secs,
+            active: self.active,
         }
     }
 
-    pub(crate) fn settle_drain_ms(
+    fn ttl_us(&self) -> Option<u64> {
+        self.ttl_secs
+            .filter(|&s| s > 0)
+            .map(|s| s.saturating_mul(1_000_000))
+    }
+
+    fn now_epoch_us(&mut self, now: Instant) -> u64 {
+        if let Some((anchor_inst, anchor_us)) = self.monotonic_anchor {
+            let elapsed_us = now
+                .checked_duration_since(anchor_inst)
+                .map(|d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
+                .unwrap_or(0);
+            anchor_us.saturating_add(elapsed_us)
+        } else {
+            let cur_us = unix_now_us();
+            self.monotonic_anchor = Some((now, cur_us));
+            cur_us
+        }
+    }
+
+    /// Atomically settles and returns the incremental allocated-GPU duration in microseconds.
+    pub(crate) fn settle_delta_us(
         &mut self,
-        state: SandboxState,
-        drain_ms: u64,
+        reported_op_ms: u64,
+        authoritative_stop_ms: Option<u64>,
+        is_terminal: bool,
         now: Instant,
     ) -> u64 {
         if !self.active {
+            if !is_terminal {
+                let cur_us = self.now_epoch_us(now);
+                self.active = true;
+                self.created_at_epoch_us = Some(cur_us);
+                self.settled_runtime_us = 0;
+            }
             return 0;
         }
-        let is_terminal = matches!(state, SandboxState::Stopped | SandboxState::Failed);
-        let delta = self
-            .last_billed_at
-            .map(|t| Self::ms_between(t, now).max(drain_ms))
-            .unwrap_or(drain_ms);
+
+        let cur_us = self.now_epoch_us(now);
+        let reported_op_us = reported_op_ms.saturating_mul(1_000);
+
+        let Some(created_us) = self.created_at_epoch_us else {
+            self.created_at_epoch_us = Some(cur_us);
+            self.settled_runtime_us = 0;
+            if is_terminal {
+                self.active = false;
+            }
+            return match self.ttl_us() {
+                Some(ttl) => reported_op_us.min(ttl),
+                None => reported_op_us,
+            };
+        };
+
+        let raw_elapsed_us = cur_us.saturating_sub(created_us);
+        let mut target_total_us = raw_elapsed_us.max(reported_op_us);
+        if let Some(ttl_us) = self.ttl_us() {
+            target_total_us = target_total_us.min(ttl_us);
+        }
+        if let Some(stop_ms) = authoritative_stop_ms.filter(|&m| m > 0) {
+            target_total_us = target_total_us.min(stop_ms.saturating_mul(1_000));
+        }
+
+        let delta_us = target_total_us.saturating_sub(self.settled_runtime_us);
+        self.settled_runtime_us = self.settled_runtime_us.saturating_add(delta_us);
         if is_terminal {
             self.active = false;
-            self.last_billed_at = None;
-        } else {
-            self.last_billed_at = Some(now);
         }
-        delta
-    }
-
-    pub(crate) fn settle_teardown_ms(self, teardown_ms: u64, now: Instant) -> u64 {
-        if !self.active {
-            return 0;
-        }
-        self.last_billed_at
-            .map(|t| Self::ms_between(t, now).max(teardown_ms))
-            .unwrap_or(teardown_ms)
+        delta_us
     }
 }
 

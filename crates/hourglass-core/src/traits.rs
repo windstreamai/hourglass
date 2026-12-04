@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 
 use crate::config::HourglassConfig;
 use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError};
@@ -12,6 +13,25 @@ use crate::types::{
     FileReadResponse, FileWriteRequest, OutcomeEnvelope, Receipt, ResourceSpec, SandboxHandle,
     SandboxStatus, WorkloadMode,
 };
+
+/// Serializable non-secret allocated-GPU runtime cursor snapshot persisted across stateless CLI
+/// invocations (`create` -> `status`/`exec`/`destroy`) so inter-command GPU allocation runtime is
+/// settled once and bounded by `ttl_secs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuRuntimeStateSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at_epoch_us: Option<u64>,
+    #[serde(default)]
+    pub settled_runtime_us: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
+    #[serde(default = "default_gpu_runtime_active")]
+    pub active: bool,
+}
+
+const fn default_gpu_runtime_active() -> bool {
+    true
+}
 
 /// Provider adapter contract supporting imperative `Command` mode and outbound `Worker` mode.
 ///
@@ -95,6 +115,16 @@ pub trait SandboxProvider: Send + Sync {
     /// allowing [`crate::router::SandboxRouter`] to synchronize its tracked allocation after
     /// operations that observe upstream hardware changes (`status`, `drain`, or stateless `exec`).
     fn current_sandbox_resources(&self, _sandbox_id: &str) -> Option<ResourceSpec> {
+        None
+    }
+
+    /// Hydrates a persisted [`GpuRuntimeStateSnapshot`] onto an `ActiveCpu` GPU adapter (`modal`,
+    /// `tensorlake`) across stateless CLI invocations.
+    fn seed_gpu_runtime_state(&self, _sandbox_id: &str, _state: GpuRuntimeStateSnapshot) {}
+
+    /// Exports the current [`GpuRuntimeStateSnapshot`] for `sandbox_id` so stateless CLI callers
+    /// can persist incremental allocated-GPU accounting across processes.
+    fn current_gpu_runtime_state(&self, _sandbox_id: &str) -> Option<GpuRuntimeStateSnapshot> {
         None
     }
 

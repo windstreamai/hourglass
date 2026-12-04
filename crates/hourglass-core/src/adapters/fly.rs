@@ -1956,8 +1956,7 @@ impl SandboxProvider for FlyProvider {
 
         let now = Instant::now();
         let active_duration_ms = elapsed_ms_at_least_one(session.created_at, now);
-        let metered_ms = self.take_incremental_uptime_ms(sandbox_id, 1);
-        let resolved_resources = {
+        let (metered_ms, prior_resources, resolved_resources) = {
             let mut guard = self.sessions.write().map_err(|_| {
                 let err = HourglassError::provider(
                     PROVIDER_ID,
@@ -1973,17 +1972,22 @@ impl SandboxProvider for FlyProvider {
                     ReceiptTimings::default(),
                 )
             })?;
-            let current_base = guard
-                .get(sandbox_id)
-                .map(|e| e.resources.clone())
-                .unwrap_or_else(|| session.resources.clone());
-            if let Some(obs) = merge_observed_fly_guest_resources(&machine, &current_base) {
-                if let Some(entry) = guard.get_mut(sandbox_id) {
+            if let Some(entry) = guard.get_mut(sandbox_id) {
+                let delta_ms = elapsed_ms_at_least_one(entry.last_billed_at, now);
+                entry.last_billed_at = now;
+                let prior = entry.resources.clone();
+                let next = if let Some(obs) = merge_observed_fly_guest_resources(&machine, &prior) {
                     entry.resources = obs.clone();
-                }
-                obs
+                    obs
+                } else {
+                    prior.clone()
+                };
+                (delta_ms, prior, next)
             } else {
-                current_base
+                let prior = session.resources.clone();
+                let next = merge_observed_fly_guest_resources(&machine, &prior)
+                    .unwrap_or_else(|| prior.clone());
+                (1, prior, next)
             }
         };
 
@@ -1995,7 +1999,7 @@ impl SandboxProvider for FlyProvider {
             exit_code,
             active_duration_ms: Some(active_duration_ms),
             failure_code,
-            resources: Some(resolved_resources.clone()),
+            resources: Some(resolved_resources),
             peak_memory_mb: None,
         };
 
@@ -2003,7 +2007,7 @@ impl SandboxProvider for FlyProvider {
             Some(sandbox_id.to_string()),
             session.mode,
             SandboxOperation::Status,
-            &resolved_resources,
+            &prior_resources,
             metered_ms,
             ReceiptTimings {
                 active_duration_ms: Some(active_duration_ms),
@@ -2047,6 +2051,7 @@ impl SandboxProvider for FlyProvider {
             target.api_base_url, session.app_name, session.machine_id
         );
         let mut snap_state_and_post_restart: Option<(SandboxState, bool)> = None;
+        let mut pre_drain_snap: Option<FlyMachineWireResponse> = None;
         if let Ok(resp) = self
             .send_fly_request::<()>(
                 &target,
@@ -2064,11 +2069,6 @@ impl SandboxProvider for FlyProvider {
                 snap_state_and_post_restart = Some((s_state, s_post_restart));
                 if let Ok(mut guard) = self.sessions.write() {
                     if let Some(entry) = guard.get_mut(sandbox_id) {
-                        if let Some(obs) =
-                            merge_observed_fly_guest_resources(&snap, &entry.resources)
-                        {
-                            entry.resources = obs;
-                        }
                         entry.observed_exit_count = count_exit_events(&snap.events);
                         if let Some(s) = extract_latest_start_identity(&snap.events) {
                             entry.observed_run_start = Some(s);
@@ -2076,6 +2076,7 @@ impl SandboxProvider for FlyProvider {
                         entry.observed_latest_exit = extract_latest_exit_identity(&snap.events);
                     }
                 }
+                pre_drain_snap = Some(snap);
             }
         }
         {
@@ -2251,13 +2252,35 @@ impl SandboxProvider for FlyProvider {
         let now = Instant::now();
         let drain_ms = elapsed_ms_at_least_one(started_at, now);
         let active_duration_ms = elapsed_ms_at_least_one(session.created_at, now);
-        let metered_ms = self.take_incremental_uptime_ms(sandbox_id, drain_ms);
-        let drain_resources = self
-            .sessions
-            .read()
-            .ok()
-            .and_then(|g| g.get(sandbox_id).map(|e| e.resources.clone()))
-            .unwrap_or_else(|| session.resources.clone());
+        let (metered_ms, prior_drain_resources, drain_resources) = {
+            if let Ok(mut guard) = self.sessions.write() {
+                if let Some(entry) = guard.get_mut(sandbox_id) {
+                    let delta_ms = elapsed_ms_at_least_one(entry.last_billed_at, now).max(drain_ms);
+                    entry.last_billed_at = now;
+                    let prior = entry.resources.clone();
+                    let next = pre_drain_snap
+                        .as_ref()
+                        .and_then(|snap| merge_observed_fly_guest_resources(snap, &prior))
+                        .inspect(|obs| {
+                            entry.resources = obs.clone();
+                        })
+                        .unwrap_or_else(|| prior.clone());
+                    (delta_ms, prior, next)
+                } else {
+                    (
+                        drain_ms,
+                        session.resources.clone(),
+                        session.resources.clone(),
+                    )
+                }
+            } else {
+                (
+                    drain_ms,
+                    session.resources.clone(),
+                    session.resources.clone(),
+                )
+            }
+        };
 
         let status_snapshot = SandboxStatus {
             sandbox_id: sandbox_id.to_string(),
@@ -2267,7 +2290,7 @@ impl SandboxProvider for FlyProvider {
             exit_code: None,
             active_duration_ms: Some(active_duration_ms),
             failure_code: None,
-            resources: Some(drain_resources.clone()),
+            resources: Some(drain_resources),
             peak_memory_mb: None,
         };
 
@@ -2275,7 +2298,7 @@ impl SandboxProvider for FlyProvider {
             Some(sandbox_id.to_string()),
             WorkloadMode::Worker,
             SandboxOperation::Drain,
-            &drain_resources,
+            &prior_drain_resources,
             metered_ms,
             ReceiptTimings {
                 active_duration_ms: Some(active_duration_ms),
@@ -4978,8 +5001,8 @@ mod tests {
             gpu: None,
         };
         assert_eq!(st_resized.data.resources, Some(expected_resized.clone()));
-        assert_eq!(st_resized.receipt.resources.vcpu, 4.0);
-        assert_eq!(st_resized.receipt.resources.memory_mb, 4096);
+        assert_eq!(st_resized.receipt.resources.vcpu, 2.0);
+        assert_eq!(st_resized.receipt.resources.memory_mb, 1024);
         assert!(st_resized
             .receipt
             .resources
@@ -5047,8 +5070,8 @@ mod tests {
                 gpu: None,
             })
         );
-        assert_eq!(drained.receipt.resources.vcpu, 8.0);
-        assert_eq!(drained.receipt.resources.memory_mb, 8192);
+        assert_eq!(drained.receipt.resources.vcpu, 2.0);
+        assert_eq!(drained.receipt.resources.memory_mb, 1024);
         *guest_override.lock().unwrap() = None;
         let w_destroyed = provider
             .destroy(&w_id)
@@ -5171,14 +5194,25 @@ mod tests {
             .build();
         let routed_created = router.create(&gpu_req, None).await.unwrap();
         let routed_id = routed_created.data.sandbox_id;
+        tokio::time::sleep(Duration::from_millis(20)).await;
         let routed_st = router.status(&routed_id).await.unwrap();
         assert_eq!(
             routed_st.data.resources,
             Some(ResourceSpec::new(4.0, 16_384))
         );
-        assert_eq!(routed_st.receipt.resources.gpu_model, None);
-        assert_eq!(routed_st.receipt.resources.gpu_count, None);
-        assert_eq!(routed_st.receipt.resources.gpu_seconds, None);
+        // Preceding `[create..status]` interval settles at the prior `2x A100-80GB` allocation,
+        // while `status.data.resources` and all subsequent intervals reflect `gpus: 0`.
+        assert_eq!(
+            routed_st.receipt.resources.gpu_model.as_deref(),
+            Some("A100-80GB")
+        );
+        assert_eq!(routed_st.receipt.resources.gpu_count, Some(2));
+        assert!(routed_st.receipt.resources.gpu_seconds.unwrap() >= 0.03);
+
+        let routed_st_after = router.status(&routed_id).await.unwrap();
+        assert_eq!(routed_st_after.receipt.resources.gpu_model, None);
+        assert_eq!(routed_st_after.receipt.resources.gpu_count, None);
+        assert_eq!(routed_st_after.receipt.resources.gpu_seconds, None);
 
         let routed_exec = router
             .exec(&routed_id, &ExecRequest::new(["echo", "ok"]))

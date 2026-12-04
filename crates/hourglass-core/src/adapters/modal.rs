@@ -19,14 +19,17 @@ use futures::stream::{self, Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 
 use crate::adapters::common::{
-    build_provider_receipt, build_provider_receipt_with_gpu_duration, encode_rel_path_segments,
+    build_provider_receipt, build_provider_receipt_with_gpu_duration_us, encode_rel_path_segments,
     format_colon_gpu_spec, is_valid_sandbox_id, map_reqwest_transport_error,
     map_upstream_http_status, normalize_workspace_path, require_valid_sandbox_id,
     resolve_provider_gpu_allocation_with_ceiling, validate_exec_argv, GpuRuntimeCursor,
 };
 use crate::config::PricingCatalog;
 use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError};
-use crate::traits::{CredentialSource, ProviderCredentials, RequestAuthContext, SandboxProvider};
+use crate::traits::{
+    CredentialSource, GpuRuntimeStateSnapshot, ProviderCredentials, RequestAuthContext,
+    SandboxProvider,
+};
 use crate::types::{
     BillingModel, CapabilityDescriptor, CreateSandboxRequest, EgressCapability, EgressPolicy,
     ExecOutput, ExecRequest, ExecStreamEvent, FileReadResponse, FileWriteRequest, IsolationTier,
@@ -138,7 +141,7 @@ impl ModalProvider {
         req: &ExecRequest,
     ) -> Result<ModalExecEventStream, HourglassError> {
         let resources_spec = self.ensure_command_resources(sandbox_id)?;
-        let (response, started) = self
+        let (response, _started) = self
             .send_modal_exec_request(sandbox_id, req, &resources_spec, "text/event-stream")
             .await?;
 
@@ -150,8 +153,6 @@ impl ModalProvider {
             sandbox_id: sandbox_id.to_string(),
             resources_spec,
             pricing_catalog: self.pricing_catalog.clone(),
-            sandboxes: Arc::clone(&self.sandboxes),
-            stream_started: started,
         };
 
         let stream = stream::unfold(state, |mut st| async move {
@@ -344,8 +345,8 @@ impl ModalProvider {
         resources_spec: &ResourceSpec,
         elapsed_ms: u64,
     ) -> HourglassError {
-        self.credit_gpu_operation_ms(sandbox_id, elapsed_ms);
-        let rcpt = self.make_receipt(
+        let gpu_us = self.settle_gpu_operation_us(sandbox_id, elapsed_ms);
+        let rcpt = self.make_receipt_with_gpu_us(
             Some(sandbox_id.to_string()),
             WorkloadMode::Command,
             SandboxOperation::Exec,
@@ -356,6 +357,7 @@ impl ModalProvider {
             },
             resources_spec,
             elapsed_ms,
+            gpu_us,
             err.to_receipt_outcome(),
         );
         err.with_receipt(rcpt)
@@ -440,49 +442,85 @@ impl ModalProvider {
         }
     }
 
-    fn credit_gpu_operation_ms(&self, sandbox_id: &str, credited_ms: u64) {
-        if credited_ms == 0 {
-            return;
-        }
-        let now = Instant::now();
-        if let Some(entry) = self
-            .sandboxes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_mut(sandbox_id)
-        {
-            entry.gpu_cursor.credit_operation_ms(credited_ms, now);
-        }
+    /// Atomically settles incremental allocated-GPU seconds for an SSE `exec_stream` lifecycle.
+    pub fn settle_stream_gpu_seconds(
+        &self,
+        sandbox_id: &str,
+        spec: &ResourceSpec,
+        reported_exec_ms: u64,
+    ) -> Option<f64> {
+        let gpu = spec.gpu.as_ref().filter(|g| g.is_valid())?;
+        let gpu_us = self.settle_gpu_operation_us(sandbox_id, reported_exec_ms);
+        Some((gpu.count as f64) * ((gpu_us as f64) / 1_000_000.0))
     }
 
-    fn settle_gpu_status_ms(&self, sandbox_id: &str, state: SandboxState) -> u64 {
+    fn settle_gpu_operation_us(&self, sandbox_id: &str, reported_op_ms: u64) -> u64 {
         let now = Instant::now();
         self.sandboxes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get_mut(sandbox_id)
-            .map(|entry| entry.gpu_cursor.settle_status_ms(state, now))
+            .map(|entry| {
+                entry
+                    .gpu_cursor
+                    .settle_delta_us(reported_op_ms, None, false, now)
+            })
+            .unwrap_or_else(|| reported_op_ms.saturating_mul(1_000))
+    }
+
+    fn settle_gpu_status_us(
+        &self,
+        sandbox_id: &str,
+        state: SandboxState,
+        active_duration_ms: u64,
+    ) -> u64 {
+        let now = Instant::now();
+        let is_terminal = matches!(state, SandboxState::Stopped | SandboxState::Failed);
+        let stop_ms = is_terminal.then_some(active_duration_ms);
+        self.sandboxes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(sandbox_id)
+            .map(|entry| {
+                entry
+                    .gpu_cursor
+                    .settle_delta_us(0, stop_ms, is_terminal, now)
+            })
             .unwrap_or(0)
     }
 
-    fn settle_gpu_drain_ms(&self, sandbox_id: &str, state: SandboxState, drain_ms: u64) -> u64 {
+    fn settle_gpu_drain_us(&self, sandbox_id: &str, state: SandboxState, drain_ms: u64) -> u64 {
         let now = Instant::now();
+        let is_terminal = matches!(state, SandboxState::Stopped | SandboxState::Failed);
         self.sandboxes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get_mut(sandbox_id)
-            .map(|entry| entry.gpu_cursor.settle_drain_ms(state, drain_ms, now))
-            .unwrap_or(drain_ms)
+            .map(|entry| {
+                entry
+                    .gpu_cursor
+                    .settle_delta_us(drain_ms, None, is_terminal, now)
+            })
+            .unwrap_or_else(|| drain_ms.saturating_mul(1_000))
     }
 
-    fn settle_gpu_teardown_ms(&self, sandbox_id: &str, teardown_ms: u64) -> u64 {
+    fn settle_gpu_teardown_us(
+        &self,
+        sandbox_id: &str,
+        teardown_ms: u64,
+        active_duration_ms: Option<u64>,
+    ) -> u64 {
         let now = Instant::now();
         self.sandboxes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(sandbox_id)
-            .map(|entry| entry.gpu_cursor.settle_teardown_ms(teardown_ms, now))
-            .unwrap_or(teardown_ms)
+            .map(|mut entry| {
+                entry
+                    .gpu_cursor
+                    .settle_delta_us(teardown_ms, active_duration_ms, true, now)
+            })
+            .unwrap_or_else(|| teardown_ms.saturating_mul(1_000))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -497,7 +535,7 @@ impl ModalProvider {
         active_cpu_ms: u64,
         outcome: ReceiptOutcome,
     ) -> Receipt {
-        self.make_receipt_with_gpu_ms(
+        self.make_receipt_with_gpu_us(
             sandbox_id,
             mode,
             operation,
@@ -505,13 +543,13 @@ impl ModalProvider {
             timings,
             resources_spec,
             active_cpu_ms,
-            active_cpu_ms,
+            active_cpu_ms.saturating_mul(1_000),
             outcome,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn make_receipt_with_gpu_ms(
+    fn make_receipt_with_gpu_us(
         &self,
         sandbox_id: Option<String>,
         mode: WorkloadMode,
@@ -520,10 +558,10 @@ impl ModalProvider {
         timings: ReceiptTimings,
         resources_spec: &ResourceSpec,
         active_cpu_ms: u64,
-        gpu_ms: u64,
+        gpu_us: u64,
         outcome: ReceiptOutcome,
     ) -> Receipt {
-        build_provider_receipt_with_gpu_duration(
+        build_provider_receipt_with_gpu_duration_us(
             PROVIDER_ID,
             BillingModel::ActiveCpu,
             self.pricing_catalog.as_ref(),
@@ -533,7 +571,7 @@ impl ModalProvider {
             cold_start,
             resources_spec,
             active_cpu_ms,
-            gpu_ms,
+            gpu_us,
             timings,
             outcome,
         )
@@ -594,6 +632,22 @@ impl SandboxProvider for ModalProvider {
                 });
         }
         true
+    }
+
+    fn seed_gpu_runtime_state(&self, sandbox_id: &str, state: GpuRuntimeStateSnapshot) {
+        if let Ok(mut guard) = self.sandboxes.lock() {
+            if let Some(entry) = guard.get_mut(sandbox_id) {
+                entry.gpu_cursor = GpuRuntimeCursor::from_snapshot(state, Instant::now());
+            }
+        }
+    }
+
+    fn current_gpu_runtime_state(&self, sandbox_id: &str) -> Option<GpuRuntimeStateSnapshot> {
+        self.sandboxes
+            .lock()
+            .ok()?
+            .get(sandbox_id)
+            .map(|entry| entry.gpu_cursor.snapshot())
     }
 
     async fn create(
@@ -758,7 +812,11 @@ impl SandboxProvider for ModalProvider {
                 TrackedModalSandbox {
                     mode: req.mode,
                     resources: allocated_resources.clone(),
-                    gpu_cursor: GpuRuntimeCursor::from_provisioned(parsed.status, now),
+                    gpu_cursor: GpuRuntimeCursor::from_provisioned(
+                        parsed.status,
+                        req.ttl_secs,
+                        now,
+                    ),
                 },
             );
 
@@ -839,7 +897,7 @@ impl SandboxProvider for ModalProvider {
                 )
             })?;
 
-        self.credit_gpu_operation_ms(sandbox_id, parsed.exec_ms);
+        let gpu_us = self.settle_gpu_operation_us(sandbox_id, parsed.exec_ms);
         let output = ExecOutput {
             exit_code: parsed.exit_code,
             stdout,
@@ -849,7 +907,7 @@ impl SandboxProvider for ModalProvider {
             exec_ms: Some(parsed.exec_ms),
             ..ReceiptTimings::default()
         };
-        let receipt = self.make_receipt(
+        let receipt = self.make_receipt_with_gpu_us(
             Some(sandbox_id.to_string()),
             WorkloadMode::Command,
             SandboxOperation::Exec,
@@ -857,6 +915,7 @@ impl SandboxProvider for ModalProvider {
             timings,
             &resources_spec,
             parsed.exec_ms,
+            gpu_us,
             ReceiptOutcome::success(),
         );
         Ok(OutcomeEnvelope::new(output, receipt))
@@ -950,12 +1009,12 @@ impl SandboxProvider for ModalProvider {
             )
         })?;
 
-        self.credit_gpu_operation_ms(sandbox_id, parsed.file_io_ms);
+        let gpu_us = self.settle_gpu_operation_us(sandbox_id, parsed.file_io_ms);
         let timings = ReceiptTimings {
             file_io_ms: Some(parsed.file_io_ms),
             ..ReceiptTimings::default()
         };
-        let receipt = self.make_receipt(
+        let receipt = self.make_receipt_with_gpu_us(
             Some(sandbox_id.to_string()),
             WorkloadMode::Command,
             SandboxOperation::WriteFile,
@@ -963,6 +1022,7 @@ impl SandboxProvider for ModalProvider {
             timings,
             &resources_spec,
             parsed.file_io_ms,
+            gpu_us,
             ReceiptOutcome::success(),
         );
         Ok(OutcomeEnvelope::new((), receipt))
@@ -1061,12 +1121,12 @@ impl SandboxProvider for ModalProvider {
             .to_vec();
 
         let io_ms = file_io_ms.unwrap_or(0);
-        self.credit_gpu_operation_ms(sandbox_id, io_ms);
+        let gpu_us = self.settle_gpu_operation_us(sandbox_id, io_ms);
         let timings = ReceiptTimings {
             file_io_ms,
             ..ReceiptTimings::default()
         };
-        let receipt = self.make_receipt(
+        let receipt = self.make_receipt_with_gpu_us(
             Some(sandbox_id.to_string()),
             WorkloadMode::Command,
             SandboxOperation::ReadFile,
@@ -1074,6 +1134,7 @@ impl SandboxProvider for ModalProvider {
             timings,
             &resources_spec,
             io_ms,
+            gpu_us,
             ReceiptOutcome::success(),
         );
         Ok(OutcomeEnvelope::new(
@@ -1181,12 +1242,13 @@ impl SandboxProvider for ModalProvider {
             resources: known_resources,
             peak_memory_mb: None,
         };
-        let gpu_ms = self.settle_gpu_status_ms(sandbox_id, parsed.status);
+        let gpu_us =
+            self.settle_gpu_status_us(sandbox_id, parsed.status, parsed.active_duration_ms);
         let timings = ReceiptTimings {
             active_duration_ms: Some(parsed.active_duration_ms),
             ..ReceiptTimings::default()
         };
-        let receipt = self.make_receipt_with_gpu_ms(
+        let receipt = self.make_receipt_with_gpu_us(
             Some(parsed.id),
             parsed.mode,
             SandboxOperation::Status,
@@ -1194,7 +1256,7 @@ impl SandboxProvider for ModalProvider {
             timings,
             &resources_spec,
             0,
-            gpu_ms,
+            gpu_us,
             ReceiptOutcome::success(),
         );
         Ok(OutcomeEnvelope::new(status_out, receipt))
@@ -1288,12 +1350,12 @@ impl SandboxProvider for ModalProvider {
             resources: known_resources,
             peak_memory_mb: None,
         };
-        let gpu_ms = self.settle_gpu_drain_ms(sandbox_id, parsed.status, parsed.drain_ms);
+        let gpu_us = self.settle_gpu_drain_us(sandbox_id, parsed.status, parsed.drain_ms);
         let timings = ReceiptTimings {
             drain_ms: Some(parsed.drain_ms),
             ..ReceiptTimings::default()
         };
-        let receipt = self.make_receipt_with_gpu_ms(
+        let receipt = self.make_receipt_with_gpu_us(
             Some(sandbox_id.to_string()),
             WorkloadMode::Worker,
             SandboxOperation::Drain,
@@ -1301,7 +1363,7 @@ impl SandboxProvider for ModalProvider {
             timings,
             &resources_spec,
             parsed.drain_ms,
-            gpu_ms,
+            gpu_us,
             ReceiptOutcome::success(),
         );
         Ok(OutcomeEnvelope::new(status_out, receipt))
@@ -1374,17 +1436,19 @@ impl SandboxProvider for ModalProvider {
             ));
         }
 
-        let parsed: ModalBridgeDestroyResponse = response
-            .json()
-            .await
-            .unwrap_or(ModalBridgeDestroyResponse { teardown_ms: 0 });
-        let gpu_ms = self.settle_gpu_teardown_ms(sandbox_id, parsed.teardown_ms);
+        let parsed: ModalBridgeDestroyResponse =
+            response.json().await.unwrap_or(ModalBridgeDestroyResponse {
+                teardown_ms: 0,
+                active_duration_ms: None,
+            });
+        let gpu_us =
+            self.settle_gpu_teardown_us(sandbox_id, parsed.teardown_ms, parsed.active_duration_ms);
 
         let timings = ReceiptTimings {
             teardown_ms: Some(parsed.teardown_ms),
             ..ReceiptTimings::default()
         };
-        let receipt = self.make_receipt_with_gpu_ms(
+        let receipt = self.make_receipt_with_gpu_us(
             Some(sandbox_id.to_string()),
             mode,
             SandboxOperation::Destroy,
@@ -1392,7 +1456,7 @@ impl SandboxProvider for ModalProvider {
             timings,
             &resources_spec,
             parsed.teardown_ms,
-            gpu_ms,
+            gpu_us,
             ReceiptOutcome::success(),
         );
         Ok(OutcomeEnvelope::new((), receipt))
@@ -1477,6 +1541,8 @@ struct ModalBridgeDrainResponse {
 struct ModalBridgeDestroyResponse {
     #[serde(default)]
     teardown_ms: u64,
+    #[serde(default)]
+    active_duration_ms: Option<u64>,
 }
 
 struct ModalSseState<S> {
@@ -1487,29 +1553,6 @@ struct ModalSseState<S> {
     sandbox_id: String,
     resources_spec: ResourceSpec,
     pricing_catalog: Option<PricingCatalog>,
-    sandboxes: Arc<Mutex<BTreeMap<String, TrackedModalSandbox>>>,
-    stream_started: Instant,
-}
-
-impl<S> Drop for ModalSseState<S> {
-    fn drop(&mut self) {
-        let now = Instant::now();
-        let elapsed = now
-            .checked_duration_since(self.stream_started)
-            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-            .unwrap_or(0);
-        if elapsed == 0 {
-            return;
-        }
-        if let Some(entry) = self
-            .sandboxes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_mut(&self.sandbox_id)
-        {
-            entry.gpu_cursor.credit_operation_ms(elapsed, now);
-        }
-    }
 }
 
 fn find_sse_delim(buf: &[u8]) -> Option<(usize, usize)> {
@@ -2156,31 +2199,85 @@ mod tests {
         assert_eq!(dead.receipt.resources.vcpu_seconds, 8.0 * 0.001);
         assert!(dead.receipt.resources.gpu_seconds.unwrap() >= 0.04);
 
-        // 2. Command GPU runtime settles idle/background intervals on `destroy` without
-        //    double-counting `exec_ms`.
+        // 2. Command GPU runtime settles idle/background AND concurrent `exec` + `status`
+        //    intervals atomically without double-counting, and respects authoritative stop duration.
+        Mock::given(method("GET"))
+            .and(path("/v1/sandbox/sb_modal_gpu_cmd_01"))
+            .and(bearer_token(TEST_MODAL_API_KEY))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "sb_modal_gpu_cmd_01",
+                "mode": "command",
+                "status": "running",
+                "exit_code": null,
+                "active_duration_ms": 40
+            })))
+            .mount(&server)
+            .await;
+
         let mut cmd_req = CreateSandboxRequest::command("nvidia/cuda:12.6.0-base-ubuntu24.04");
         cmd_req.resources =
             ResourceSpec::new(4.0, 16_384).with_gpu(crate::types::GpuSpec::new("H100", 2));
         let cmd_started = Instant::now();
         provider.create(&cmd_req).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        let ex = provider
-            .exec("sb_modal_gpu_cmd_01", &ExecRequest::new(["nvidia-smi"]))
-            .await
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Run a 30ms `exec` concurrently with a mid-flight `status` poll at +15ms!
+        let p_exec = provider.clone();
+        let p_status = provider.clone();
+        let exec_req = ExecRequest::new(["nvidia-smi"]);
+        let (ex, mid_st) =
+            tokio::join!(p_exec.exec("sb_modal_gpu_cmd_01", &exec_req), async move {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                p_status.status("sb_modal_gpu_cmd_01").await
+            });
+        let ex = ex.unwrap();
+        let mid_st = mid_st.unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
         let cmd_dead = provider.destroy("sb_modal_gpu_cmd_01").await.unwrap();
         let total_wall_s = cmd_started.elapsed().as_secs_f64();
         let billed_gpu_s = ex.receipt.resources.gpu_seconds.unwrap()
+            + mid_st.receipt.resources.gpu_seconds.unwrap()
             + cmd_dead.receipt.resources.gpu_seconds.unwrap();
         assert!(
-            billed_gpu_s >= 0.14,
-            "expected >=0.14s across 2x H100 command lifetime, got {billed_gpu_s}"
+            billed_gpu_s >= 0.13,
+            "expected >=0.13s across 2x H100 command lifetime, got {billed_gpu_s}"
         );
         assert!(
             billed_gpu_s <= 2.0 * total_wall_s + 0.015,
-            "exec + destroy GPU-seconds ({billed_gpu_s}) must not double-count exec over 2 * wall ({})",
+            "concurrent exec + status + destroy GPU-seconds ({billed_gpu_s}) must never exceed 2 * wall ({})",
             2.0 * total_wall_s
+        );
+
+        // 3. Authoritative stop bound: a sandbox that exited after 20ms (`active_duration_ms: 20`)
+        //    polled or destroyed after 90ms never charges post-termination GPU time.
+        let stop_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/sandbox"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "id": "sb_modal_stopped_cap",
+                "status": "running",
+                "cold_start": false,
+                "provision_ms": 1
+            })))
+            .mount(&stop_server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/v1/sandbox/sb_modal_stopped_cap"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "destroyed": true,
+                "teardown_ms": 1,
+                "active_duration_ms": 20
+            })))
+            .mount(&stop_server)
+            .await;
+        let stop_provider = modal_provider_for(&stop_server.uri());
+        stop_provider.create(&cmd_req).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        let capped_dead = stop_provider.destroy("sb_modal_stopped_cap").await.unwrap();
+        let capped_gpu_s = capped_dead.receipt.resources.gpu_seconds.unwrap();
+        assert!(
+            capped_gpu_s <= 0.045,
+            "2x H100 sandbox exited at 20ms and destroyed at 90ms must bound settlement to <=0.04s, got {capped_gpu_s}"
         );
     }
 }

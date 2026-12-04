@@ -150,6 +150,8 @@ export function createModalBridgeDriver({
       sb,
       mode,
       createdAt: performance.now(),
+      ttlMs: createOpts.timeoutMs,
+      stoppedAt: null,
     });
 
     return {
@@ -225,12 +227,18 @@ export function createModalBridgeDriver({
     const entry = requireSession(id, "status");
     const pollCode = await entry.sb.poll();
     const running = !Number.isInteger(pollCode);
+    if (!running && entry.stoppedAt === null) {
+      entry.stoppedAt = performance.now();
+    }
+    const effectiveEnd = entry.stoppedAt ?? performance.now();
+    const rawActiveMs = Math.max(1, Math.round(effectiveEnd - entry.createdAt));
+    const activeDurationMs = Math.min(rawActiveMs, entry.ttlMs);
     return {
       id,
       mode: entry.mode,
       status: running ? "running" : "stopped",
       exit_code: running ? null : pollCode,
-      active_duration_ms: Math.max(1, Math.round(performance.now() - entry.createdAt)),
+      active_duration_ms: activeDurationMs,
     };
   }
 
@@ -271,10 +279,14 @@ export function createModalBridgeDriver({
     if (!confirmed) {
       throw new BridgeHttpError(502, "teardown_unconfirmed", "teardown");
     }
+    const effectiveEnd = entry.stoppedAt ?? performance.now();
+    const rawActiveMs = Math.max(1, Math.round(effectiveEnd - entry.createdAt));
+    const activeDurationMs = Math.min(rawActiveMs, entry.ttlMs);
     sessions.delete(id);
     return {
       destroyed: true,
       teardown_ms: Math.max(1, Math.round(performance.now() - started)),
+      active_duration_ms: activeDurationMs,
     };
   }
 

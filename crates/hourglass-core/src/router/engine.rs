@@ -10,7 +10,7 @@ use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError}
 use crate::router::filter_eligible_providers;
 use crate::router::strategies::strategy_from_spec;
 use crate::telemetry::NoopReceiptSink;
-use crate::traits::{ReceiptSink, SandboxProvider};
+use crate::traits::{GpuRuntimeStateSnapshot, ReceiptSink, SandboxProvider};
 use crate::types::{
     canonicalize_gpu_model, is_safe_gpu_model_id, resolve_requested_gpu, BillingModel,
     CapabilityDescriptor, CreateSandboxRequest, ExecOutput, ExecRequest, FileReadResponse,
@@ -309,6 +309,22 @@ impl SandboxRouter {
             resources,
             adapter_tracks,
         );
+    }
+
+    /// Seeds persisted allocated-GPU runtime accounting state onto the provider owning `sandbox_id`.
+    pub fn seed_sandbox_gpu_runtime_state(&self, sandbox_id: &str, state: GpuRuntimeStateSnapshot) {
+        if let Some(provider_id) = self.owner_provider_id(sandbox_id) {
+            if let Some(provider) = self.providers_by_id.get(&provider_id) {
+                provider.seed_gpu_runtime_state(sandbox_id, state);
+            }
+        }
+    }
+
+    /// Reads the current allocated-GPU runtime accounting snapshot from the provider owning `sandbox_id`.
+    pub fn sandbox_gpu_runtime_state(&self, sandbox_id: &str) -> Option<GpuRuntimeStateSnapshot> {
+        let provider_id = self.owner_provider_id(sandbox_id)?;
+        let provider = self.providers_by_id.get(&provider_id)?;
+        provider.current_gpu_runtime_state(sandbox_id)
     }
 
     /// Provisions a sandbox through the two-stage Capability Gate + `RoutingStrategy` pipeline.

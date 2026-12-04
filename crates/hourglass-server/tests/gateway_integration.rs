@@ -1420,6 +1420,7 @@ async fn modal_gpu_sse_midstream_error_records_elapsed_gpu_seconds_and_sku_cost(
                     "error": format!("modal sdk post-start failure {canary}")
                 })),
         )
+        .up_to_n_times(1)
         .mount(&bridge)
         .await;
 
@@ -1549,6 +1550,56 @@ async fn modal_gpu_sse_midstream_error_records_elapsed_gpu_seconds_and_sku_cost(
     let val_rcpt = val_err.receipt.expect("validation failure receipt");
     assert_eq!(val_rcpt.resources.gpu_seconds, Some(0.0));
     assert_eq!(val_rcpt.cost.catalog_estimated_cost_usd, 0.0);
+
+    // 4. Client disconnect mid-SSE stream still emits a metered `Exec` receipt (`ok == false`)
+    //    to the ledger without losing allocated GPU usage.
+    let multi_chunk_line = format!(
+        "event: stdout\ndata: {}\n\n",
+        json!({ "data_b64": BASE64_STANDARD.encode("x".repeat(32_768)) })
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/sandbox/sb_modal_sse_gpu_01/exec"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_delay(Duration::from_millis(35))
+                .set_body_string(multi_chunk_line.repeat(8)),
+        )
+        .mount(&bridge)
+        .await;
+
+    let before_count = ledger
+        .list_receipts(&hourglass_core::telemetry::ReceiptFilter::new())
+        .unwrap()
+        .len();
+    {
+        let mut disc_resp = client
+            .post(format!("{base_url}/v1/sandboxes/sb_modal_sse_gpu_01/exec"))
+            .header(reqwest::header::ACCEPT, "text/event-stream")
+            .json(&json!({ "argv": ["python3", "disconnect_mid_stream.py"] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(disc_resp.status(), 200);
+        // Read first chunk then drop `disc_resp` before draining the receipt frame!
+        let _first = disc_resp.chunk().await.unwrap();
+        drop(disc_resp);
+    }
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let after_receipts = ledger
+        .list_receipts(&hourglass_core::telemetry::ReceiptFilter::new())
+        .unwrap();
+    assert!(
+        after_receipts.len() > before_count,
+        "client disconnect during SSE exec must still record an Exec receipt in ledger"
+    );
+    let last_rcpt = after_receipts.last().unwrap();
+    assert_eq!(last_rcpt.operation, SandboxOperation::Exec);
+    assert!(
+        last_rcpt.resources.gpu_seconds.unwrap_or(0.0) >= 0.05,
+        "disconnected SSE exec receipt must record elapsed GPU-seconds, got {:?}",
+        last_rcpt.resources.gpu_seconds
+    );
 
     server_task.abort();
 }

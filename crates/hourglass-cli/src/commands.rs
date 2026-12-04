@@ -38,12 +38,12 @@ use hourglass_core::{
     canonicalize_gpu_model, BillingModel, CapabilityDescriptor, ConfigErrorKind,
     CreateSandboxRequest, CredentialSource, DiagnosticStep, DockerProviderConfig, EgressPolicy,
     EnvConfigCredentialSource, ExecOutput, ExecRequest, FailureCode, FileReadResponse,
-    FileWriteRequest, GpuSpec, HourglassConfig, HourglassError, IsolationTier, OsEnvironment,
-    OutcomeEnvelope, PricingCatalog, ProviderCredentials, ProviderRateCard, Receipt, ReceiptCost,
-    ReceiptOutcome, ReceiptResources, ReceiptSink, ReceiptTimings, RequestAuthContext,
-    ResourceSpec, RoutingStrategySpec, SandboxHandle, SandboxOperation, SandboxProvider,
-    SandboxState, SandboxStatus, SecretEnvMap, TelemetrySinkKind, WorkloadMode,
-    DEFAULT_PRICING_CATALOG_VERSION,
+    FileWriteRequest, GpuRuntimeStateSnapshot, GpuSpec, HourglassConfig, HourglassError,
+    IsolationTier, OsEnvironment, OutcomeEnvelope, PricingCatalog, ProviderCredentials,
+    ProviderRateCard, Receipt, ReceiptCost, ReceiptOutcome, ReceiptResources, ReceiptSink,
+    ReceiptTimings, RequestAuthContext, ResourceSpec, RoutingStrategySpec, SandboxHandle,
+    SandboxOperation, SandboxProvider, SandboxState, SandboxStatus, SecretEnvMap,
+    TelemetrySinkKind, WorkloadMode, DEFAULT_PRICING_CATALOG_VERSION,
 };
 use serde::{Deserialize, Serialize};
 
@@ -407,6 +407,8 @@ pub struct PersistedSandboxRecord {
     pub resources: ResourceSpec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drain_grace_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_runtime: Option<GpuRuntimeStateSnapshot>,
 }
 
 /// Local non-secret metadata store for cross-invocation CLI sandbox lookup.
@@ -1812,12 +1814,17 @@ pub async fn run_sandbox_with_router(
 ) -> Result<String, HourglassError> {
     if let Some(store) = state_store {
         for rec in store.load_all().into_values() {
+            let sid = rec.sandbox_id.clone();
+            let gpu_rt = rec.gpu_runtime;
             router.register_sandbox_with_resources(
                 rec.sandbox_id,
                 rec.provider_id,
                 rec.mode,
                 rec.resources,
             );
+            if let Some(state) = gpu_rt {
+                router.seed_sandbox_gpu_runtime_state(&sid, state);
+            }
         }
     }
 
@@ -1897,6 +1904,7 @@ pub async fn run_sandbox_with_router(
                     disk_mb: req.resources.disk_mb,
                     gpu: provisioned_gpu,
                 };
+                let gpu_runtime = router.sandbox_gpu_runtime_state(&envelope.data.sandbox_id);
                 let _ = store.upsert(PersistedSandboxRecord {
                     sandbox_id: envelope.data.sandbox_id.clone(),
                     provider_id: envelope.data.provider_id.clone(),
@@ -1904,6 +1912,7 @@ pub async fn run_sandbox_with_router(
                     mode: envelope.data.mode,
                     resources: provisioned_resources,
                     drain_grace_secs: req.drain_grace_secs,
+                    gpu_runtime,
                 });
             }
 
@@ -2081,11 +2090,20 @@ fn sync_persisted_sandbox_resources(
     let Some(mut persisted) = store.get(sandbox_id) else {
         return;
     };
-    let Some(latest) = router.sandbox_resources(sandbox_id) else {
-        return;
-    };
-    if persisted.resources != latest {
-        persisted.resources = latest;
+    let mut dirty = false;
+    if let Some(latest) = router.sandbox_resources(sandbox_id) {
+        if persisted.resources != latest {
+            persisted.resources = latest;
+            dirty = true;
+        }
+    }
+    if let Some(latest_gpu_rt) = router.sandbox_gpu_runtime_state(sandbox_id) {
+        if persisted.gpu_runtime != Some(latest_gpu_rt) {
+            persisted.gpu_runtime = Some(latest_gpu_rt);
+            dirty = true;
+        }
+    }
+    if dirty {
         let _ = store.upsert(persisted);
     }
 }

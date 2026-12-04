@@ -2633,6 +2633,128 @@ mod tests {
         assert_eq!(fail_rcpt.resources.gpu_model.as_deref(), Some("H100"));
         assert_eq!(fail_rcpt.resources.gpu_count, Some(2));
 
+        // --- A2. Stateless Modal CLI `create -> wait -> status -> wait -> destroy` settles inter-command GPU runtime! ---
+        let modal_rt_srv = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/sandbox"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": "sb_modal_cli_inter_01",
+                "status": "running",
+                "cold_start": true,
+                "provision_ms": 1
+            })))
+            .mount(&modal_rt_srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/sandbox/sb_modal_cli_inter_01"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "sb_modal_cli_inter_01",
+                "mode": "command",
+                "status": "running",
+                "exit_code": null,
+                "active_duration_ms": 40
+            })))
+            .mount(&modal_rt_srv)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/v1/sandbox/sb_modal_cli_inter_01"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "destroyed": true,
+                "teardown_ms": 1
+            })))
+            .mount(&modal_rt_srv)
+            .await;
+        let build_modal_rt_router = || {
+            let mut cfg = HourglassConfig::default();
+            cfg.providers.modal.enabled = true;
+            let env_map = BTreeMap::from([
+                ("MODAL_SANDBOX_URL".to_string(), modal_rt_srv.uri()),
+                (
+                    "MODAL_SANDBOX_API_KEY".to_string(),
+                    "modal_test_key".to_string(),
+                ),
+            ]);
+            let creds: Arc<dyn CredentialSource> =
+                Arc::new(EnvConfigCredentialSource::with_env_map(cfg, env_map).unwrap());
+            let modal: Arc<dyn SandboxProvider> =
+                Arc::new(ModalProvider::new(creds).with_pricing_catalog(catalog.clone()));
+            let sink: Arc<dyn ReceiptSink> = Arc::new(LocalLedgerSink::open(&ledger_path).unwrap());
+            SandboxRouter::builder()
+                .providers(vec![modal])
+                .receipt_sink(sink)
+                .pricing_catalog(catalog.clone())
+                .default_strategy(RoutingStrategySpec::Explicit {
+                    provider: "modal".to_string(),
+                })
+                .build()
+        };
+        run_sandbox_with_router(
+            &modal_create_args,
+            &build_modal_rt_router(),
+            Some(&state_store),
+        )
+        .await
+        .expect("stateless Modal inter-command create");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let Some(Commands::Sandbox(modal_inter_status_args)) = Cli::try_parse_from([
+            "hourglass",
+            "sandbox",
+            "--format",
+            "json",
+            "status",
+            "sb_modal_cli_inter_01",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected status");
+        };
+        let inter_st_out = run_sandbox_with_router(
+            &modal_inter_status_args,
+            &build_modal_rt_router(),
+            Some(&state_store),
+        )
+        .await
+        .expect("stateless Modal inter-command status");
+        let inter_st_env: OutcomeEnvelope<hourglass_core::SandboxStatus> =
+            serde_json::from_str(&inter_st_out).unwrap();
+        assert_eq!(inter_st_env.receipt.resources.vcpu_seconds, 0.0);
+        assert!(
+            inter_st_env.receipt.resources.gpu_seconds.unwrap() >= 0.07,
+            "fresh CLI status must settle >=40ms of inter-command 2x H100 runtime, got {:?}",
+            inter_st_env.receipt.resources.gpu_seconds
+        );
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let Some(Commands::Sandbox(modal_inter_destroy_args)) = Cli::try_parse_from([
+            "hourglass",
+            "sandbox",
+            "--format",
+            "json",
+            "destroy",
+            "sb_modal_cli_inter_01",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected destroy");
+        };
+        let inter_del_out = run_sandbox_with_router(
+            &modal_inter_destroy_args,
+            &build_modal_rt_router(),
+            Some(&state_store),
+        )
+        .await
+        .expect("stateless Modal inter-command destroy");
+        let inter_del_env: OutcomeEnvelope<serde_json::Value> =
+            serde_json::from_str(&inter_del_out).unwrap();
+        assert!(
+            inter_del_env.receipt.resources.gpu_seconds.unwrap() >= 0.05,
+            "fresh CLI destroy must settle >=30ms of remaining inter-command 2x H100 runtime, got {:?}",
+            inter_del_env.receipt.resources.gpu_seconds
+        );
+
         // --- B. Daytona CLI `create` (2x H100) then fresh-process `exec` where GET omits `gpuType` ---
         let Some(Commands::Sandbox(dtn_create_args)) = Cli::try_parse_from([
             "hourglass",

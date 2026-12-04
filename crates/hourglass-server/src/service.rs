@@ -237,6 +237,20 @@ pub trait StreamingExecBackend: Send + Sync {
         sandbox_id: &'a str,
         req: &'a ExecRequest,
     ) -> BoxFuture<'a, Result<ExecEventStream, HourglassError>>;
+
+    /// Atomically settles incremental allocated-GPU seconds for `sandbox_id` upon stream
+    /// completion, error, or client disconnect.
+    fn settle_allocated_gpu_seconds(
+        &self,
+        _sandbox_id: &str,
+        spec: &ResourceSpec,
+        fallback_exec_ms: u64,
+    ) -> Option<f64> {
+        spec.gpu
+            .as_ref()
+            .filter(|g| g.is_valid())
+            .map(|g| (g.count as f64) * ((fallback_exec_ms as f64) / 1000.0))
+    }
 }
 
 impl StreamingExecBackend for CloudflareProvider {
@@ -256,6 +270,15 @@ impl StreamingExecBackend for ModalProvider {
         req: &'a ExecRequest,
     ) -> BoxFuture<'a, Result<ExecEventStream, HourglassError>> {
         Box::pin(async move { ModalProvider::exec_stream(self, sandbox_id, req).await })
+    }
+
+    fn settle_allocated_gpu_seconds(
+        &self,
+        sandbox_id: &str,
+        spec: &ResourceSpec,
+        fallback_exec_ms: u64,
+    ) -> Option<f64> {
+        self.settle_stream_gpu_seconds(sandbox_id, spec, fallback_exec_ms)
     }
 }
 
@@ -644,33 +667,56 @@ impl GatewayService {
             tokio::spawn(async move {
                 let mut stream = event_stream;
                 let mut had_error = false;
+                let mut saw_exit = false;
+                let mut client_disconnected = false;
 
-                while let Some(next_item) = stream.next().await {
+                loop {
+                    let next_item = tokio::select! {
+                        biased;
+                        _ = tx.closed() => {
+                            client_disconnected = true;
+                            break;
+                        }
+                        item = stream.next() => item,
+                    };
+                    let Some(next_item) = next_item else {
+                        break;
+                    };
                     match next_item {
                         Ok(ExecStreamEvent::Stdout { data }) => {
                             let payload = ExecStreamChunkPayload::from_bytes(&data);
                             if tx.send(ExecSseFrame::Stdout(payload)).await.is_err() {
-                                return;
+                                client_disconnected = true;
+                                break;
                             }
                         }
                         Ok(ExecStreamEvent::Stderr { data }) => {
                             let payload = ExecStreamChunkPayload::from_bytes(&data);
                             if tx.send(ExecSseFrame::Stderr(payload)).await.is_err() {
-                                return;
+                                client_disconnected = true;
+                                break;
                             }
                         }
                         Ok(ExecStreamEvent::Exit { exit_code }) => {
+                            saw_exit = true;
                             if tx
                                 .send(ExecSseFrame::Exit(ExecStreamExitPayload { exit_code }))
                                 .await
                                 .is_err()
                             {
-                                return;
+                                client_disconnected = true;
+                                break;
                             }
                         }
                         Err(mut hg_err) => {
                             had_error = true;
                             let exec_ms = started.elapsed().as_millis() as u64;
+                            let gpu_seconds_override = streaming_backend
+                                .settle_allocated_gpu_seconds(
+                                    &sandbox_id_owned,
+                                    &tracked_spec,
+                                    exec_ms,
+                                );
                             let rcpt = enrich_gateway_stream_error_receipt(
                                 hg_err.receipt(),
                                 &catalog,
@@ -678,6 +724,7 @@ impl GatewayService {
                                 &sandbox_id_owned,
                                 &tracked_spec,
                                 exec_ms,
+                                gpu_seconds_override,
                                 hg_err.to_receipt_outcome(),
                             );
                             let _ = sink.emit(&rcpt).await;
@@ -692,18 +739,33 @@ impl GatewayService {
                     }
                 }
 
+                drop(stream);
+
                 if !had_error {
                     let exec_ms = started.elapsed().as_millis() as u64;
+                    let gpu_seconds_override = streaming_backend.settle_allocated_gpu_seconds(
+                        &sandbox_id_owned,
+                        &tracked_spec,
+                        exec_ms,
+                    );
+                    let outcome = if client_disconnected && !saw_exit {
+                        ReceiptOutcome::failure(FailureCode::InternalError, DiagnosticStep::Exec)
+                    } else {
+                        ReceiptOutcome::success()
+                    };
                     let receipt = build_gateway_exec_receipt(
                         &catalog,
                         &provider_id_owned,
                         &sandbox_id_owned,
                         &tracked_spec,
                         exec_ms,
-                        ReceiptOutcome::success(),
+                        gpu_seconds_override,
+                        outcome,
                     );
                     let _ = sink.emit(&receipt).await;
-                    let _ = tx.send(ExecSseFrame::Receipt(receipt)).await;
+                    if !client_disconnected {
+                        let _ = tx.send(ExecSseFrame::Receipt(receipt)).await;
+                    }
                 }
             });
 
@@ -875,6 +937,19 @@ impl GatewayService {
         spec: &ResourceSpec,
         elapsed_exec_ms: u64,
     ) -> HourglassError {
+        // When `err` does not already carry an adapter-settled GPU receipt (e.g. a custom test
+        // backend returning a bare error after `elapsed_exec_ms > 0`), settle via the backend if
+        // metered; otherwise preserve the adapter's attached `gpu_seconds`.
+        let gpu_seconds_override = match err.receipt() {
+            Some(ex) if ex.timings.exec_ms.is_some() || elapsed_exec_ms == 0 => {
+                ex.resources.gpu_seconds
+            }
+            _ if elapsed_exec_ms > 0 => self
+                .streaming_backends
+                .get(provider_id)
+                .and_then(|b| b.settle_allocated_gpu_seconds(sandbox_id, spec, elapsed_exec_ms)),
+            _ => None,
+        };
         let receipt = enrich_gateway_stream_error_receipt(
             err.receipt(),
             &self.catalog,
@@ -882,6 +957,7 @@ impl GatewayService {
             sandbox_id,
             spec,
             elapsed_exec_ms,
+            gpu_seconds_override,
             err.to_receipt_outcome(),
         );
         let _ = self.sink.emit(&receipt).await;
@@ -954,6 +1030,7 @@ impl GatewayService {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn enrich_gateway_stream_error_receipt(
     existing: Option<&Receipt>,
     catalog: &PricingCatalog,
@@ -961,6 +1038,7 @@ fn enrich_gateway_stream_error_receipt(
     sandbox_id: &str,
     tracked_spec: &ResourceSpec,
     elapsed_exec_ms: u64,
+    gpu_seconds_override: Option<f64>,
     outcome: ReceiptOutcome,
 ) -> Receipt {
     let Some(ex) = existing else {
@@ -970,6 +1048,7 @@ fn enrich_gateway_stream_error_receipt(
             sandbox_id,
             tracked_spec,
             elapsed_exec_ms,
+            gpu_seconds_override,
             outcome,
         );
     };
@@ -986,6 +1065,7 @@ fn enrich_gateway_stream_error_receipt(
         sandbox_id,
         tracked_spec,
         metered_ms,
+        gpu_seconds_override,
         outcome,
     );
     if hourglass_core::telemetry::is_safe_receipt_identifier(&ex.receipt_id, false) {
@@ -1010,9 +1090,15 @@ fn build_gateway_exec_receipt(
     sandbox_id: &str,
     spec: &ResourceSpec,
     exec_ms: u64,
+    gpu_seconds_override: Option<f64>,
     outcome: ReceiptOutcome,
 ) -> Receipt {
-    let resources = ReceiptResources::from_spec_and_duration_ms(spec, exec_ms);
+    let mut resources = ReceiptResources::from_spec_and_duration_ms(spec, exec_ms);
+    if let Some(gpu_secs) = gpu_seconds_override {
+        if resources.gpu_count.is_some() {
+            resources.gpu_seconds = Some(gpu_secs);
+        }
+    }
     let cost = catalog
         .build_receipt_cost(provider_id, &resources, None)
         .unwrap_or(ReceiptCost {
