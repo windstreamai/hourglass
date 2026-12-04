@@ -423,6 +423,28 @@ pub struct CliSandboxStateStore {
     path: PathBuf,
 }
 
+#[derive(Debug, Default, Clone)]
+struct PersistedStoreData {
+    sandboxes: BTreeMap<String, PersistedSandboxRecord>,
+    pending_receipts: Vec<Receipt>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum PersistedStoreWire {
+    WithOutbox {
+        sandboxes: BTreeMap<String, PersistedSandboxRecord>,
+        pending_receipts: Vec<Receipt>,
+    },
+    SandboxesOnly(BTreeMap<String, PersistedSandboxRecord>),
+}
+
+enum StoreMutation {
+    None,
+    Upsert(Box<PersistedSandboxRecord>),
+    Remove(String),
+}
+
 impl CliSandboxStateStore {
     /// Creates a [`CliSandboxStateStore`] backed by `path`.
     pub fn new(path: impl Into<PathBuf>) -> Self {
@@ -447,15 +469,66 @@ impl CliSandboxStateStore {
 
     /// Loads all persisted non-secret sandbox handles (`empty` if the file does not yet exist).
     pub fn load_all(&self) -> BTreeMap<String, PersistedSandboxRecord> {
-        let Ok(raw) = fs::read_to_string(&self.path) else {
-            return BTreeMap::new();
-        };
-        serde_json::from_str::<BTreeMap<String, PersistedSandboxRecord>>(&raw).unwrap_or_default()
+        self.load_all_checked().unwrap_or_default()
+    }
+
+    /// Coordinated, error-checked variant of [`Self::load_all`] that distinguishes corrupt/partial
+    /// JSON or I/O failures from an absent file.
+    pub fn load_all_checked(
+        &self,
+    ) -> Result<BTreeMap<String, PersistedSandboxRecord>, HourglassError> {
+        let _guard = self.acquire_store_lock_blocking()?;
+        Ok(self.load_unlocked_checked()?.sandboxes)
     }
 
     /// Looks up a persisted sandbox record by `sandbox_id`.
     pub fn get(&self, sandbox_id: &str) -> Option<PersistedSandboxRecord> {
-        self.load_all().remove(sandbox_id)
+        self.get_checked(sandbox_id).ok().flatten()
+    }
+
+    /// Coordinated, error-checked variant of [`Self::get`] that never mistakes an unreadable or
+    /// corrupt state file for an absent/destroyed sandbox.
+    pub fn get_checked(
+        &self,
+        sandbox_id: &str,
+    ) -> Result<Option<PersistedSandboxRecord>, HourglassError> {
+        let _guard = self.acquire_store_lock_blocking()?;
+        Ok(self.load_unlocked_checked()?.sandboxes.remove(sandbox_id))
+    }
+
+    /// Returns any durable unacknowledged outbox receipts awaiting delivery.
+    pub fn pending_receipts_checked(&self) -> Result<Vec<Receipt>, HourglassError> {
+        let _guard = self.acquire_store_lock_blocking()?;
+        Ok(self.load_unlocked_checked()?.pending_receipts)
+    }
+
+    /// Synchronously replays any durable outbox receipts into `ledger` (used by `hourglass stats`).
+    pub fn replay_pending_receipts_into_ledger(
+        &self,
+        ledger: &LocalLedgerSink,
+    ) -> Result<(), HourglassError> {
+        let pending = self.pending_receipts_checked()?;
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let mut flushed_ids = Vec::with_capacity(pending.len());
+        let mut first_err: Option<HourglassError> = None;
+        for rcpt in &pending {
+            match ledger.record_receipt(rcpt) {
+                Ok(()) => flushed_ids.push(rcpt.receipt_id.clone()),
+                Err(err) => {
+                    first_err = Some(err);
+                    break;
+                }
+            }
+        }
+        if !flushed_ids.is_empty() {
+            let _ = self.ack_flushed_receipts(&flushed_ids);
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     /// Acquires an exclusive cross-process OS advisory lock for `sandbox_id` so overlapping CLI
@@ -530,8 +603,7 @@ impl CliSandboxStateStore {
         Ok(SandboxFileLockGuard { _file: file })
     }
 
-    /// Saves or updates a non-secret [`PersistedSandboxRecord`].
-    pub fn upsert(&self, record: PersistedSandboxRecord) -> Result<(), HourglassError> {
+    fn validate_record(record: &PersistedSandboxRecord) -> Result<(), HourglassError> {
         if !is_safe_receipt_identifier(&record.sandbox_id, false)
             || !is_safe_receipt_identifier(&record.provider_id, false)
         {
@@ -542,38 +614,152 @@ impl CliSandboxStateStore {
                 return Err(HourglassError::telemetry(FailureCode::InternalError));
             }
         }
+        Ok(())
+    }
 
+    /// Saves or updates a non-secret [`PersistedSandboxRecord`].
+    pub fn upsert(&self, record: PersistedSandboxRecord) -> Result<(), HourglassError> {
+        Self::validate_record(&record)?;
         let _guard = self.acquire_store_lock_blocking()?;
-        let mut map = self.load_all();
-        map.insert(record.sandbox_id.clone(), record);
-        self.write_all(&map)
+        let mut data = self.load_unlocked_checked()?;
+        data.sandboxes.insert(record.sandbox_id.clone(), record);
+        self.write_unlocked(&data)
     }
 
     /// Removes `sandbox_id` from the local state index upon `destroy`.
     pub fn remove(&self, sandbox_id: &str) {
-        let Ok(_guard) = self.acquire_store_lock_blocking() else {
-            return;
+        let _ = self.remove_checked(sandbox_id);
+    }
+
+    fn remove_checked(&self, sandbox_id: &str) -> Result<(), HourglassError> {
+        let _guard = self.acquire_store_lock_blocking()?;
+        let mut data = self.load_unlocked_checked()?;
+        if data.sandboxes.remove(sandbox_id).is_some() {
+            self.write_unlocked(&data)?;
+        }
+        Ok(())
+    }
+
+    /// Atomically applies `mutation` AND stages `new_receipts` into the durable outbox in a single
+    /// `fs::rename`, returning the full pending outbox queue to flush.
+    fn commit_mutation_and_stage_receipts(
+        &self,
+        mutation: StoreMutation,
+        new_receipts: &[Receipt],
+    ) -> Result<Vec<Receipt>, HourglassError> {
+        if let StoreMutation::Upsert(ref rec) = mutation {
+            Self::validate_record(rec)?;
+        }
+        let _guard = self.acquire_store_lock_blocking()?;
+        let mut data = self.load_unlocked_checked()?;
+        let mut dirty = false;
+        match mutation {
+            StoreMutation::None => {}
+            StoreMutation::Upsert(rec) => {
+                let rec = *rec;
+                data.sandboxes.insert(rec.sandbox_id.clone(), rec);
+                dirty = true;
+            }
+            StoreMutation::Remove(id) => {
+                if data.sandboxes.remove(&id).is_some() {
+                    dirty = true;
+                }
+            }
+        }
+        for rcpt in new_receipts {
+            if !data
+                .pending_receipts
+                .iter()
+                .any(|existing| existing.receipt_id == rcpt.receipt_id)
+            {
+                data.pending_receipts.push(rcpt.clone());
+                dirty = true;
+            }
+        }
+        if dirty {
+            self.write_unlocked(&data)?;
+        }
+        Ok(data.pending_receipts)
+    }
+
+    fn ack_flushed_receipts(&self, flushed_ids: &[String]) -> Result<(), HourglassError> {
+        if flushed_ids.is_empty() {
+            return Ok(());
+        }
+        let _guard = self.acquire_store_lock_blocking()?;
+        let mut data = self.load_unlocked_checked()?;
+        let before = data.pending_receipts.len();
+        data.pending_receipts
+            .retain(|r| !flushed_ids.iter().any(|id| id == &r.receipt_id));
+        if data.pending_receipts.len() != before {
+            self.write_unlocked(&data)?;
+        }
+        Ok(())
+    }
+
+    fn load_unlocked_checked(&self) -> Result<PersistedStoreData, HourglassError> {
+        let raw = match fs::read_to_string(&self.path) {
+            Ok(s) => s,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(PersistedStoreData::default());
+            }
+            Err(_) => return Err(HourglassError::telemetry(FailureCode::InternalError)),
         };
-        let mut map = self.load_all();
-        if map.remove(sandbox_id).is_some() {
-            let _ = self.write_all(&map);
+        if raw.trim().is_empty() {
+            return Err(HourglassError::telemetry(FailureCode::InternalError));
+        }
+        let parsed = serde_json::from_str::<PersistedStoreWire>(&raw)
+            .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+        match parsed {
+            PersistedStoreWire::WithOutbox {
+                sandboxes,
+                pending_receipts,
+            } => Ok(PersistedStoreData {
+                sandboxes,
+                pending_receipts,
+            }),
+            PersistedStoreWire::SandboxesOnly(sandboxes) => Ok(PersistedStoreData {
+                sandboxes,
+                pending_receipts: Vec::new(),
+            }),
         }
     }
 
-    fn write_all(
-        &self,
-        map: &BTreeMap<String, PersistedSandboxRecord>,
-    ) -> Result<(), HourglassError> {
+    fn write_unlocked(&self, data: &PersistedStoreData) -> Result<(), HourglassError> {
         if let Some(parent) = self.path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)
                     .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
             }
         }
-        let serialized = serde_json::to_string_pretty(map)
-            .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
-        fs::write(&self.path, serialized)
-            .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))
+        let serialized = if data.pending_receipts.is_empty() {
+            serde_json::to_string_pretty(&data.sandboxes)
+                .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?
+        } else {
+            serde_json::to_string_pretty(&PersistedStoreWire::WithOutbox {
+                sandboxes: data.sandboxes.clone(),
+                pending_receipts: data.pending_receipts.clone(),
+            })
+            .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?
+        };
+        let tmp_path = self
+            .path
+            .with_extension(format!("json.tmp.{}", std::process::id()));
+        {
+            use std::io::Write;
+            let mut tmp_file = fs::File::create(&tmp_path)
+                .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+            tmp_file
+                .write_all(serialized.as_bytes())
+                .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+            tmp_file
+                .flush()
+                .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+        }
+        fs::rename(&tmp_path, &self.path).map_err(|_| {
+            let _ = fs::remove_file(&tmp_path);
+            HourglassError::telemetry(FailureCode::InternalError)
+        })
     }
 }
 
@@ -1990,7 +2176,7 @@ pub async fn run_sandbox_command(
     if let (Some(store), Some(target_id)) =
         (&state_store, target_sandbox_id_from_action(&args.action))
     {
-        if let Some(persisted) = store.get(target_id) {
+        if let Some(persisted) = store.get_checked(target_id)? {
             if !explicit_slice.contains(&persisted.provider_id) {
                 explicit_slice.push(persisted.provider_id);
             }
@@ -2035,11 +2221,17 @@ async fn run_sandbox_with_router_inner(
     // before awaiting network operations so a long-running `exec` never blocks `destroy`/`status`.
     let target_id_opt = target_sandbox_id_from_action(&args.action).map(str::to_string);
     let baseline_record = if let Some(store) = state_store {
+        if let Some((_, real_sink)) = deferred_sink {
+            let prior_pending = store.pending_receipts_checked()?;
+            if !prior_pending.is_empty() {
+                flush_outbox_slice(Some(store), real_sink, &prior_pending).await?;
+            }
+        }
         let _load_lock = match target_id_opt.as_deref() {
             Some(target_id) => store.lock_sandbox(target_id).await?,
             None => None,
         };
-        let all = store.load_all();
+        let all = store.load_all_checked()?;
         let baseline = target_id_opt.as_deref().and_then(|id| all.get(id)).cloned();
         for rec in all.into_values() {
             let sid = rec.sandbox_id.clone();
@@ -2115,7 +2307,7 @@ async fn run_sandbox_with_router_inner(
             let envelope = match envelope_res {
                 Ok(env) => env,
                 Err(err) => {
-                    flush_deferred_sink(deferred_sink).await?;
+                    flush_deferred_sink(state_store, deferred_sink).await?;
                     return Err(err);
                 }
             };
@@ -2140,7 +2332,7 @@ async fn run_sandbox_with_router_inner(
                     gpu: provisioned_gpu,
                 };
                 let gpu_runtime = router.sandbox_gpu_runtime_state(&envelope.data.sandbox_id);
-                let _ = store.upsert(PersistedSandboxRecord {
+                let record = PersistedSandboxRecord {
                     sandbox_id: envelope.data.sandbox_id.clone(),
                     provider_id: envelope.data.provider_id.clone(),
                     provider_instance_id: envelope.data.provider_instance_id.clone(),
@@ -2148,9 +2340,21 @@ async fn run_sandbox_with_router_inner(
                     resources: provisioned_resources,
                     drain_grace_secs: req.drain_grace_secs,
                     gpu_runtime,
-                });
+                };
+                if let Some((deferred, real_sink)) = deferred_sink {
+                    let staged = deferred.take_all();
+                    let pending = store.commit_mutation_and_stage_receipts(
+                        StoreMutation::Upsert(Box::new(record)),
+                        &staged,
+                    )?;
+                    drop(_save_lock);
+                    flush_outbox_slice(Some(store), real_sink, &pending).await?;
+                } else {
+                    store.upsert(record)?;
+                }
+            } else {
+                flush_deferred_sink(None, deferred_sink).await?;
             }
-            flush_deferred_sink(deferred_sink).await?;
 
             format_outcome_envelope(&envelope, args.format)
         }
@@ -2454,13 +2658,47 @@ fn reconcile_target<T>(
     }
 }
 
+async fn flush_outbox_slice(
+    store: Option<&CliSandboxStateStore>,
+    real_sink: &Arc<dyn ReceiptSink>,
+    receipts: &[Receipt],
+) -> Result<(), HourglassError> {
+    if receipts.is_empty() {
+        return Ok(());
+    }
+    let mut flushed_ids = Vec::with_capacity(receipts.len());
+    let mut first_err: Option<HourglassError> = None;
+    for rcpt in receipts {
+        match real_sink.emit(rcpt).await {
+            Ok(()) => flushed_ids.push(rcpt.receipt_id.clone()),
+            Err(err) => {
+                first_err = Some(err);
+                break;
+            }
+        }
+    }
+    if let Some(st) = store {
+        if !flushed_ids.is_empty() {
+            st.ack_flushed_receipts(&flushed_ids)?;
+        }
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
 async fn flush_deferred_sink(
+    state_store: Option<&CliSandboxStateStore>,
     deferred_sink: Option<(&DeferredCliReceiptSink, &Arc<dyn ReceiptSink>)>,
 ) -> Result<(), HourglassError> {
     if let Some((deferred, real_sink)) = deferred_sink {
-        for rcpt in deferred.take_all() {
-            real_sink.emit(&rcpt).await?;
+        let taken = deferred.take_all();
+        if let Some(store) = state_store {
+            let pending = store.commit_mutation_and_stage_receipts(StoreMutation::None, &taken)?;
+            return flush_outbox_slice(Some(store), real_sink, &pending).await;
         }
+        flush_outbox_slice(None, real_sink, &taken).await?;
     }
     Ok(())
 }
@@ -2481,10 +2719,14 @@ async fn reconcile_and_persist_cli_op(
         .as_ref()
         .map(|(d, _)| d.take_all())
         .unwrap_or_default();
+    let direct_telemetry_failed = matches!(
+        &outcome_receipt,
+        ReconcileReceiptTarget::Err(e) if e.diagnostic_step() == DiagnosticStep::Telemetry
+    );
 
     if let Some(store) = state_store {
         let _reconcile_lock = store.lock_sandbox(sandbox_id).await?;
-        let live = store.get(sandbox_id);
+        let live = store.get_checked(sandbox_id)?;
         let local_res = router.sandbox_resources(sandbox_id);
         let local_rt = router.sandbox_gpu_runtime_state(sandbox_id).or_else(|| {
             let pid = baseline
@@ -2492,11 +2734,12 @@ async fn reconcile_and_persist_cli_op(
                 .or_else(|| live.as_ref().map(|l| l.provider_id.as_str()))?;
             router.provider(pid)?.current_gpu_runtime_state(sandbox_id)
         });
+        let mut mutation = StoreMutation::None;
 
         if live.as_ref() == baseline {
             // Uncontended path: no concurrent CLI invocation mutated `sandbox_id`.
             if is_destroy_success {
-                store.remove(sandbox_id);
+                mutation = StoreMutation::Remove(sandbox_id.to_string());
             } else if let Some(mut rec) = live {
                 let mut dirty = false;
                 if let Some(latest) = local_res {
@@ -2512,7 +2755,7 @@ async fn reconcile_and_persist_cli_op(
                     }
                 }
                 if dirty {
-                    let _ = store.upsert(rec);
+                    mutation = StoreMutation::Upsert(Box::new(rec));
                 }
             }
         } else if baseline.is_some() && live.is_none() {
@@ -2545,7 +2788,7 @@ async fn reconcile_and_persist_cli_op(
                             }
                         }
                         if is_destroy_success {
-                            store.remove(sandbox_id);
+                            mutation = StoreMutation::Remove(sandbox_id.to_string());
                         } else if observed_running_status
                             && !lv_rt.destroyed
                             && lv_rt.generation == b_rt.generation
@@ -2564,7 +2807,7 @@ async fn reconcile_and_persist_cli_op(
                             if let Some(obs) = local_res {
                                 live_rec.resources = obs;
                             }
-                            let _ = store.upsert(live_rec);
+                            mutation = StoreMutation::Upsert(Box::new(live_rec));
                         }
                     } else {
                         let delta_us = loc_rt
@@ -2621,7 +2864,7 @@ async fn reconcile_and_persist_cli_op(
                             }
                         }
                         if is_destroy_success {
-                            store.remove(sandbox_id);
+                            mutation = StoreMutation::Remove(sandbox_id.to_string());
                         } else {
                             let merged_settled =
                                 loc_rt.settled_runtime_us.max(lv_rt.settled_runtime_us);
@@ -2650,23 +2893,31 @@ async fn reconcile_and_persist_cli_op(
                                     live_rec.resources = obs;
                                 }
                             }
-                            let _ = store.upsert(live_rec);
+                            mutation = StoreMutation::Upsert(Box::new(live_rec));
                         }
                     }
                 }
                 _ => {
                     if is_destroy_success {
-                        store.remove(sandbox_id);
+                        mutation = StoreMutation::Remove(sandbox_id.to_string());
                     }
                 }
             }
         }
+
+        if direct_telemetry_failed {
+            mutation = StoreMutation::None;
+        }
+        let pending = store.commit_mutation_and_stage_receipts(mutation, &deferred_receipts)?;
+        drop(_reconcile_lock);
+        if let Some((_, real_sink)) = deferred_sink {
+            flush_outbox_slice(Some(store), real_sink, &pending).await?;
+        }
+        return Ok(());
     }
 
     if let Some((_, real_sink)) = deferred_sink {
-        for rcpt in deferred_receipts {
-            real_sink.emit(&rcpt).await?;
-        }
+        flush_outbox_slice(None, real_sink, &deferred_receipts).await?;
     }
     Ok(())
 }
@@ -4330,5 +4581,197 @@ mod tests {
         let del_env: OutcomeEnvelope<CliDestroyAck> = serde_json::from_str(&del_json).unwrap();
         assert_eq!(del_env.receipt.resources.gpu_seconds, Some(0.0));
         assert_eq!(del_env.receipt.resources.vcpu_seconds, 0.0);
+    }
+
+    #[tokio::test]
+    async fn state_store_rejects_corrupt_json_and_replays_durable_receipt_outbox_after_sink_failure(
+    ) {
+        const MODAL_KEY: &str = "hg_modal_outbox_key_44";
+
+        struct FlakySink {
+            inner: Arc<LocalLedgerSink>,
+            fail_next: Arc<AtomicBool>,
+        }
+        impl ReceiptSink for FlakySink {
+            fn emit<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                receipt: &'life1 Receipt,
+            ) -> BoxFut<'async_trait, Result<(), HourglassError>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                let inner = Arc::clone(&self.inner);
+                let fail = self.fail_next.swap(false, Ordering::SeqCst);
+                let cloned = receipt.clone();
+                Box::pin(async move {
+                    if fail {
+                        return Err(HourglassError::telemetry(FailureCode::InternalError));
+                    }
+                    inner.record_receipt(&cloned)
+                })
+            }
+        }
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/sandbox"))
+            .and(bearer_token(MODAL_KEY))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": "sb_modal_outbox_01",
+                "status": "running",
+                "cold_start": false,
+                "provision_ms": 10
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/sandbox/sb_modal_outbox_01/exec"))
+            .and(bearer_token(MODAL_KEY))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "exit_code": 0,
+                "stdout_b64": BASE64_STANDARD.encode(b"ok"),
+                "stderr_b64": "",
+                "exec_ms": 40
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/v1/sandbox/sb_modal_outbox_01"))
+            .and(bearer_token(MODAL_KEY))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "teardown_ms": 5
+            })))
+            .mount(&server)
+            .await;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let ledger_path = tmp.path().join("outbox.db");
+        let ledger = Arc::new(LocalLedgerSink::open(&ledger_path).unwrap());
+        let fail_next = Arc::new(AtomicBool::new(false));
+        let catalog = PricingCatalog::builtin().unwrap();
+        let uri = server.uri();
+
+        let run_cli = |args: SandboxCommandArgs| {
+            let ledger = Arc::clone(&ledger);
+            let fail_next = Arc::clone(&fail_next);
+            let ledger_path = ledger_path.clone();
+            let catalog = catalog.clone();
+            let uri = uri.clone();
+            async move {
+                let mut cfg = HourglassConfig::default();
+                cfg.providers.modal.enabled = true;
+                let env_map = BTreeMap::from([
+                    ("MODAL_SANDBOX_URL".to_string(), uri),
+                    ("MODAL_SANDBOX_API_KEY".to_string(), MODAL_KEY.to_string()),
+                ]);
+                let creds: Arc<dyn CredentialSource> =
+                    Arc::new(EnvConfigCredentialSource::with_env_map(cfg, env_map).unwrap());
+                let modal: Arc<dyn SandboxProvider> =
+                    Arc::new(ModalProvider::new(creds).with_pricing_catalog(catalog.clone()));
+                let real_sink: Arc<dyn ReceiptSink> = Arc::new(FlakySink {
+                    inner: ledger,
+                    fail_next,
+                });
+                let store = CliSandboxStateStore::from_ledger_path(&ledger_path).unwrap();
+                let deferred = Arc::new(DeferredCliReceiptSink::default());
+                let router = SandboxRouter::builder()
+                    .providers([modal])
+                    .receipt_sink(Arc::clone(&deferred) as Arc<dyn ReceiptSink>)
+                    .pricing_catalog(catalog)
+                    .default_strategy(RoutingStrategySpec::Explicit {
+                        provider: "modal".to_string(),
+                    })
+                    .build();
+                run_sandbox_with_router_inner(
+                    &args,
+                    &router,
+                    Some(&store),
+                    Some((&deferred, &real_sink)),
+                )
+                .await
+            }
+        };
+
+        // 1. Create 2x H100 sandbox.
+        run_cli(SandboxCommandArgs {
+            format: EnvelopeOutputFormat::Json,
+            ledger: None,
+            action: SandboxSubcommand::Create(SandboxCreateArgs {
+                provider: Some("modal".to_string()),
+                mode: CliWorkloadMode::Command,
+                image: "nvidia/cuda:12.4.1-base-ubuntu22.04".to_string(),
+                entrypoint: Vec::new(),
+                env_vars: Vec::new(),
+                egress: CliEgressMode::None,
+                egress_allowlist: Vec::new(),
+                vcpu: 4.0,
+                memory_mb: 16_384,
+                ttl_secs: 300,
+                drain_grace_secs: None,
+                min_isolation: None,
+                os: None,
+                gpu: Some("H100:2".to_string()),
+                min_vram_gb: None,
+            }),
+        })
+        .await
+        .expect("create");
+        tokio::time::sleep(Duration::from_millis(35)).await;
+
+        // 2. Inject sink failure on `exec`: command returns Err, but the settled receipt MUST remain
+        //    staged in `cli_sandboxes.json` outbox and be replayed into SQLite on `destroy`!
+        fail_next.store(true, Ordering::SeqCst);
+        let exec_err = run_cli(SandboxCommandArgs {
+            format: EnvelopeOutputFormat::Json,
+            ledger: None,
+            action: SandboxSubcommand::Exec(SandboxExecArgs {
+                sandbox_id: "sb_modal_outbox_01".to_string(),
+                provider: None,
+                cwd: None,
+                env_vars: Vec::new(),
+                timeout_ms: None,
+                argv: vec!["nvidia-smi".to_string()],
+            }),
+        })
+        .await
+        .expect_err("transient sink failure must propagate Err");
+        assert_eq!(exec_err.diagnostic_step(), DiagnosticStep::Telemetry);
+
+        let store = CliSandboxStateStore::from_ledger_path(&ledger_path).unwrap();
+        assert_eq!(
+            store.pending_receipts_checked().unwrap().len(),
+            1,
+            "failed sink flush must retain receipt in durable outbox"
+        );
+
+        // Next CLI command (`destroy`) replays the staged `exec` receipt AND emits `destroy` receipt!
+        run_cli(SandboxCommandArgs {
+            format: EnvelopeOutputFormat::Json,
+            ledger: None,
+            action: SandboxSubcommand::Destroy(SandboxTargetArgs {
+                sandbox_id: "sb_modal_outbox_01".to_string(),
+                provider: None,
+            }),
+        })
+        .await
+        .expect("destroy replays outbox");
+        assert!(store.pending_receipts_checked().unwrap().is_empty());
+
+        let persisted_rcpts = ledger
+            .list_receipts(&hourglass_core::telemetry::ReceiptFilter::default())
+            .unwrap();
+        assert_eq!(persisted_rcpts.len(), 3, "Create + replayed Exec + Destroy");
+        let replayed_exec = persisted_rcpts
+            .iter()
+            .find(|r| r.operation == SandboxOperation::Exec)
+            .expect("replayed Exec receipt in SQLite");
+        assert!(replayed_exec.resources.gpu_seconds.unwrap() >= 0.06);
+
+        // 3. Corrupt/partial `cli_sandboxes.json` must return Err rather than empty BTreeMap!
+        fs::write(tmp.path().join(CLI_SANDBOX_STATE_FILENAME), b"{\"truncated").unwrap();
+        assert!(store.get_checked("sb_modal_outbox_01").is_err());
+        assert!(store.load_all_checked().is_err());
     }
 }

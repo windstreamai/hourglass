@@ -591,6 +591,7 @@ impl DaytonaProvider {
         fallback_resources: &ResourceSpec,
     ) -> (ResourceSpec, u64, Vec<(ResourceSpec, u64)>) {
         let now = Instant::now();
+        let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
         if self
             .destroyed_sessions
             .read()
@@ -599,7 +600,6 @@ impl DaytonaProvider {
         {
             return (fallback_resources.clone(), 0, Vec::new());
         }
-        let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
         let Some(session) = guard.get_mut(sandbox_id) else {
             let unseeded_us = if allow_resume_from_paused { op_us } else { 0 };
             return (fallback_resources.clone(), unseeded_us, Vec::new());
@@ -664,6 +664,14 @@ impl DaytonaProvider {
         let now = Instant::now();
         let drain_us = drain_ms.saturating_mul(1_000);
         let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+        if self
+            .destroyed_sessions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(sandbox_id)
+        {
+            return (resources_spec.clone(), None, 0, Vec::new());
+        }
         if !guard.contains_key(sandbox_id) {
             let seeded_rt = self
                 .seeded_runtime_states
@@ -745,107 +753,90 @@ impl DaytonaProvider {
     ) -> (ResourceSpec, u64, Vec<(ResourceSpec, u64)>) {
         let now = Instant::now();
         let teardown_us = teardown_ms.saturating_mul(1_000);
-        let provisional_snap = GpuRuntimeStateSnapshot {
-            created_at_epoch_us: None,
-            settled_runtime_us: 0,
-            ttl_secs: None,
-            active: false,
-            destroyed: true,
-            generation: 1,
-            cpu_memory_confirmed: true,
-        };
-        {
-            let mut tombstones = self
-                .destroyed_sessions
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            if tombstones.len() >= MAX_DESTROYED_TOMBSTONES && !tombstones.contains_key(sandbox_id)
-            {
-                if let Some(evict) = tombstones.keys().next().cloned() {
-                    tombstones.remove(&evict);
-                }
-            }
-            tombstones.insert(sandbox_id.to_string(), provisional_snap);
-        }
-        let (removed, removed_seeded_rt) = {
+        let (settled_spec, current_us, prior_segments) = {
             let mut sessions = self.sessions.write().unwrap_or_else(|e| e.into_inner());
-            let rem_sess = sessions.remove(sandbox_id);
-            let rem_rt = self
+            let removed = sessions.remove(sandbox_id);
+            let removed_seeded_rt = self
                 .seeded_runtime_states
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(sandbox_id);
-            (rem_sess, rem_rt)
-        };
-        self.seeded_fallbacks
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(sandbox_id);
-        let (settled_spec, current_us, prior_segments, final_settled_us, final_gen) = match removed
-        {
-            Some(mut s) => {
-                let before_snap = s.runtime_snapshot(now);
-                let settled_spec = s.resources.clone();
-                let prior_segments = std::mem::take(&mut s.pending_prior_settlements);
-                let prior_us: u64 = prior_segments
-                    .iter()
-                    .map(|(_, u)| *u)
-                    .fold(0u64, u64::saturating_add);
-                let current_us = if s.active_since.is_some() {
-                    s.unbilled_carry_us.saturating_add(
-                        s.last_billed_at
-                            .map(|t| duration_us_between(t, now))
-                            .unwrap_or(teardown_us),
-                    )
-                } else {
-                    0
-                };
-                let final_settled = before_snap
-                    .settled_runtime_us
-                    .saturating_add(prior_us)
-                    .saturating_add(current_us);
-                (
-                    settled_spec,
-                    current_us,
-                    prior_segments,
-                    final_settled,
-                    s.generation.saturating_add(1),
-                )
+            let mut tombstones = self
+                .destroyed_sessions
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(existing_tomb) = tombstones.get(sandbox_id).copied() {
+                let _ = existing_tomb;
+                return (fallback_resources.clone(), 0, Vec::new());
             }
-            None => match removed_seeded_rt {
-                Some(rt) => {
-                    let before_snap = rt.snapshot(now);
-                    let current_us = if !rt.destroyed && rt.active_since.is_some() {
-                        rt.unbilled_carry_us.saturating_add(
-                            rt.last_billed_at
-                                .map(|t| duration_us_between(t, now))
-                                .unwrap_or(teardown_us),
+            let (settled_spec, current_us, prior_segments, final_settled_us, final_gen) =
+                match removed {
+                    Some(mut s) => {
+                        let before_snap = s.runtime_snapshot(now);
+                        let settled_spec = s.resources.clone();
+                        let prior_segments = std::mem::take(&mut s.pending_prior_settlements);
+                        let prior_us: u64 = prior_segments
+                            .iter()
+                            .map(|(_, u)| *u)
+                            .fold(0u64, u64::saturating_add);
+                        let current_us = if s.active_since.is_some() {
+                            s.unbilled_carry_us.saturating_add(
+                                s.last_billed_at
+                                    .map(|t| duration_us_between(t, now))
+                                    .unwrap_or(teardown_us),
+                            )
+                        } else {
+                            0
+                        };
+                        let final_settled = before_snap
+                            .settled_runtime_us
+                            .saturating_add(prior_us)
+                            .saturating_add(current_us);
+                        (
+                            settled_spec,
+                            current_us,
+                            prior_segments,
+                            final_settled,
+                            s.generation.saturating_add(1),
                         )
-                    } else {
-                        0
-                    };
-                    let final_settled = before_snap.settled_runtime_us.saturating_add(current_us);
-                    (
-                        fallback_resources.clone(),
-                        current_us,
-                        Vec::new(),
-                        final_settled,
-                        rt.generation.saturating_add(1),
-                    )
+                    }
+                    None => match removed_seeded_rt {
+                        Some(rt) => {
+                            let before_snap = rt.snapshot(now);
+                            let current_us = if !rt.destroyed && rt.active_since.is_some() {
+                                rt.unbilled_carry_us.saturating_add(
+                                    rt.last_billed_at
+                                        .map(|t| duration_us_between(t, now))
+                                        .unwrap_or(teardown_us),
+                                )
+                            } else {
+                                0
+                            };
+                            let final_settled =
+                                before_snap.settled_runtime_us.saturating_add(current_us);
+                            (
+                                fallback_resources.clone(),
+                                current_us,
+                                Vec::new(),
+                                final_settled,
+                                rt.generation.saturating_add(1),
+                            )
+                        }
+                        None => (
+                            fallback_resources.clone(),
+                            teardown_us,
+                            Vec::new(),
+                            teardown_us,
+                            1,
+                        ),
+                    },
+                };
+            if tombstones.len() >= MAX_DESTROYED_TOMBSTONES {
+                if let Some(evict) = tombstones.keys().next().cloned() {
+                    tombstones.remove(&evict);
                 }
-                None => (
-                    fallback_resources.clone(),
-                    teardown_us,
-                    Vec::new(),
-                    teardown_us,
-                    1,
-                ),
-            },
-        };
-        self.destroyed_sessions
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
+            }
+            tombstones.insert(
                 sandbox_id.to_string(),
                 GpuRuntimeStateSnapshot {
                     created_at_epoch_us: None,
@@ -857,6 +848,12 @@ impl DaytonaProvider {
                     cpu_memory_confirmed: true,
                 },
             );
+            (settled_spec, current_us, prior_segments)
+        };
+        self.seeded_fallbacks
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(sandbox_id);
         (settled_spec, current_us, prior_segments)
     }
 
@@ -953,6 +950,27 @@ impl DaytonaProvider {
         let is_inactive = matches!(state, SandboxState::Stopped | SandboxState::Failed);
 
         let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+        if self
+            .destroyed_sessions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(sandbox_id)
+        {
+            return Ok(DaytonaSession {
+                mode: fallback_mode,
+                toolbox_base_url,
+                resources: metered_resources,
+                partial_resources: parsed_partial,
+                observed_resources,
+                accumulated_active_us: 0,
+                unbilled_carry_us: 0,
+                pending_prior_settlements: Vec::new(),
+                active_since: None,
+                last_billed_at: None,
+                paused_at: Some(now),
+                generation: 1,
+            });
+        }
         if !guard.contains_key(sandbox_id) {
             let seeded_rt = self
                 .seeded_runtime_states
@@ -1408,7 +1426,13 @@ impl SandboxProvider for DaytonaProvider {
         }
         let now = Instant::now();
         let seeded_rt = SeededDaytonaRuntime::from_snapshot(state, now);
+        let mut sessions = self.sessions.write().unwrap_or_else(|e| e.into_inner());
         if seeded_rt.destroyed {
+            sessions.remove(sandbox_id);
+            self.seeded_runtime_states
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(sandbox_id);
             let snap = seeded_rt.snapshot(now);
             let mut tombstones = self
                 .destroyed_sessions
@@ -1421,8 +1445,8 @@ impl SandboxProvider for DaytonaProvider {
                 }
             }
             tombstones.insert(sandbox_id.to_string(), snap);
+            return;
         }
-        let mut sessions = self.sessions.write().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = sessions.get_mut(sandbox_id) {
             existing.apply_seeded_runtime(seeded_rt);
             return;
@@ -1435,6 +1459,7 @@ impl SandboxProvider for DaytonaProvider {
 
     fn current_gpu_runtime_state(&self, sandbox_id: &str) -> Option<GpuRuntimeStateSnapshot> {
         let now = Instant::now();
+        let sessions = self.sessions.read().unwrap_or_else(|e| e.into_inner());
         if let Some(snap) = self
             .destroyed_sessions
             .read()
@@ -1444,7 +1469,6 @@ impl SandboxProvider for DaytonaProvider {
         {
             return Some(snap);
         }
-        let sessions = self.sessions.read().unwrap_or_else(|e| e.into_inner());
         if let Some(session) = sessions.get(sandbox_id) {
             return Some(session.runtime_snapshot(now));
         }
@@ -1665,13 +1689,13 @@ impl SandboxProvider for DaytonaProvider {
         let created_state = map_daytona_state(created.state.as_deref());
         let created_inactive =
             matches!(created_state, SandboxState::Stopped | SandboxState::Failed);
-        self.destroyed_sessions
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&created.id);
         {
             let mut sessions = self.sessions.write().unwrap_or_else(|e| e.into_inner());
             self.seeded_runtime_states
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&created.id);
+            self.destroyed_sessions
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&created.id);
@@ -2480,7 +2504,12 @@ impl SandboxProvider for DaytonaProvider {
             prior_segments,
         ) = {
             let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
-            if !guard.contains_key(sandbox_id) {
+            let already_destroyed = self
+                .destroyed_sessions
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(sandbox_id);
+            if !already_destroyed && !guard.contains_key(sandbox_id) {
                 let seeded_rt = self
                     .seeded_runtime_states
                     .write()
@@ -2493,7 +2522,14 @@ impl SandboxProvider for DaytonaProvider {
                     );
                 }
             }
-            if let Some(existing) = guard.get_mut(sandbox_id) {
+            if already_destroyed {
+                let obs = parsed_partial.resolve(fallback_gpu);
+                let mut metered = obs.clone().unwrap_or_else(|| resources_spec.clone());
+                if let Some(ref explicit) = parsed_partial.gpu {
+                    metered.gpu = explicit.clone();
+                }
+                (obs, metered.clone(), metered, 0, 0, Vec::new())
+            } else if let Some(existing) = guard.get_mut(sandbox_id) {
                 let prior_segments = std::mem::take(&mut existing.pending_prior_settlements);
                 let prior_resources = existing.resources.clone();
                 let had_prior_cpu_mem = existing.observed_resources.is_some();

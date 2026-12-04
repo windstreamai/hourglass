@@ -44,6 +44,9 @@ pub fn run_stats(
         .map(Path::new)
         .unwrap_or(config.telemetry.ledger_path.as_path());
     let ledger = LocalLedgerSink::open(ledger_path)?;
+    if let Some(store) = crate::commands::CliSandboxStateStore::from_ledger_path(ledger_path) {
+        store.replay_pending_receipts_into_ledger(&ledger)?;
+    }
     run_stats_from_ledger(args, &ledger, catalog)
 }
 
