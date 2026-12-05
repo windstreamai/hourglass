@@ -395,6 +395,7 @@ pub struct DaytonaProvider {
     pricing_catalog: Option<PricingCatalog>,
     teardown_poll_attempts: usize,
     teardown_poll_interval: Duration,
+    max_cleanup_sessions: usize,
     sessions: Arc<RwLock<HashMap<String, DaytonaSession>>>,
     seeded_fallbacks: RwLock<HashMap<String, (WorkloadMode, ResourceSpec)>>,
     seeded_runtime_states: RwLock<HashMap<String, SeededDaytonaRuntime>>,
@@ -477,6 +478,7 @@ impl DaytonaProvider {
             pricing_catalog,
             teardown_poll_attempts: DEFAULT_TEARDOWN_POLL_ATTEMPTS,
             teardown_poll_interval: DEFAULT_TEARDOWN_POLL_INTERVAL,
+            max_cleanup_sessions: MAX_CLEANUP_ONLY_SESSIONS,
             sessions: Arc::new(RwLock::new(HashMap::new())),
             seeded_fallbacks: RwLock::new(HashMap::new()),
             seeded_runtime_states: RwLock::new(HashMap::new()),
@@ -496,6 +498,52 @@ impl DaytonaProvider {
         self.teardown_poll_attempts = attempts.max(1);
         self.teardown_poll_interval = interval;
         self
+    }
+
+    #[cfg(test)]
+    fn with_max_cleanup_sessions(mut self, max_cleanup_sessions: usize) -> Self {
+        self.max_cleanup_sessions = max_cleanup_sessions.max(1);
+        self
+    }
+
+    fn ensure_cleanup_capacity_before_create(
+        &self,
+        mode: WorkloadMode,
+        operation: SandboxOperation,
+        resources_spec: &ResourceSpec,
+    ) -> Result<(), HourglassError> {
+        let mut sessions = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+        let mut pruned_ids = Vec::new();
+        sessions.retain(|k, s| {
+            if s.cleanup_only && s.reaper_confirmed {
+                pruned_ids.push(k.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if !pruned_ids.is_empty() {
+            let mut set = daytona_cleanup_ids()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for id in pruned_ids {
+                set.remove(&id);
+            }
+        }
+        let unconfirmed_count = sessions
+            .values()
+            .filter(|s| s.cleanup_only && !s.reaper_confirmed)
+            .count();
+        if unconfirmed_count >= self.max_cleanup_sessions {
+            drop(sessions);
+            let step = match mode {
+                WorkloadMode::Command => DiagnosticStep::Provision,
+                WorkloadMode::Worker => DiagnosticStep::WorkerBoot,
+            };
+            let err = HourglassError::provider(PROVIDER_ID, FailureCode::QuotaExceeded, step);
+            return Err(self.attach_failure_receipt(err, None, mode, operation, resources_spec));
+        }
+        Ok(())
     }
 
     /// Returns the number of currently tracked sandbox sessions in memory.
@@ -2002,6 +2050,8 @@ impl SandboxProvider for DaytonaProvider {
         let (api_key, api_base, _toolbox_base, target) =
             self.resolve_creds(None, req.mode, operation, &requested_resources)?;
 
+        self.ensure_cleanup_capacity_before_create(req.mode, operation, &requested_resources)?;
+
         let resolved_image = {
             let trimmed = req.image.trim();
             let candidate = trimmed
@@ -2134,32 +2184,23 @@ impl SandboxProvider for DaytonaProvider {
                     let nonce = Uuid::new_v4().as_u128();
                     {
                         let mut sessions = self.sessions.write().unwrap_or_else(|e| e.into_inner());
-                        if sessions.values().filter(|s| s.cleanup_only).count()
-                            >= MAX_CLEANUP_ONLY_SESSIONS
-                            && !sessions.contains_key(&created.id)
-                        {
-                            let evict_key = sessions
-                                .iter()
-                                .find(|(_, s)| s.cleanup_only && s.reaper_confirmed)
-                                .or_else(|| sessions.iter().find(|(_, s)| s.cleanup_only))
-                                .map(|(k, _)| k.clone());
-                            if let Some(evict) = evict_key {
-                                sessions.remove(&evict);
-                                daytona_cleanup_ids()
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .remove(&evict);
+                        // Evict ONLY confirmed-deleted cleanup entries; never evict an unconfirmed
+                        // cleanup entry whose remote Daytona sandbox still requires reaping/teardown!
+                        let mut pruned_ids = Vec::new();
+                        sessions.retain(|k, s| {
+                            if s.cleanup_only && s.reaper_confirmed {
+                                pruned_ids.push(k.clone());
+                                false
+                            } else {
+                                true
                             }
-                        }
+                        });
                         {
                             let mut set = daytona_cleanup_ids()
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner());
-                            if set.len() >= MAX_CLEANUP_ONLY_SESSIONS && !set.contains(&created.id)
-                            {
-                                if let Some(oldest) = set.iter().next().cloned() {
-                                    set.remove(&oldest);
-                                }
+                            for id in pruned_ids {
+                                set.remove(&id);
                             }
                             set.insert(created.id.clone());
                         }
@@ -5926,6 +5967,127 @@ mod tests {
         assert!(
             del_gpu_s < 0.12,
             "destroy polling stopped then 90ms delayed deleted must pause at stopped (~0.04 GPU-s, NOT >=0.22 GPU-s), got {del_gpu_s}"
+        );
+    }
+
+    #[tokio::test]
+    async fn daytona_cleanup_capacity_never_evicts_unconfirmed_orphans_and_rejects_new_creates_until_reaped(
+    ) {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use wiremock::matchers::{bearer_token, method, path, path_regex};
+        use wiremock::Request as WireRequest;
+
+        let srv = MockServer::start().await;
+        let create_seq = Arc::new(AtomicUsize::new(0));
+        let allow_del = Arc::new(AtomicBool::new(false));
+        let deleted_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let seq_hook = Arc::clone(&create_seq);
+        Mock::given(method("POST"))
+            .and(path("/api/sandbox"))
+            .and(bearer_token(TEST_DAYTONA_KEY))
+            .respond_with(move |_req: &WireRequest| {
+                let n = seq_hook.fetch_add(1, Ordering::SeqCst) + 1;
+                // Under-provisioned 1x H100 vs requested 2x H100 triggers create-time cleanup!
+                ResponseTemplate::new(201).set_body_json(json!({
+                    "id": format!("dtn_cap_orphan_{n}"),
+                    "state": "started",
+                    "cpu": 4.0,
+                    "memory": 16.0,
+                    "gpu": 1,
+                    "gpuType": ["H100"]
+                }))
+            })
+            .mount(&srv)
+            .await;
+
+        let allow_del_hook = Arc::clone(&allow_del);
+        let del_ids_hook = Arc::clone(&deleted_ids);
+        Mock::given(method("DELETE"))
+            .and(path_regex(r"^/api/sandbox/dtn_cap_orphan_[0-9]+$"))
+            .and(bearer_token(TEST_DAYTONA_KEY))
+            .respond_with(move |req: &WireRequest| {
+                if allow_del_hook.load(Ordering::SeqCst) {
+                    let id = req.url.path().rsplit('/').next().unwrap().to_string();
+                    del_ids_hook.lock().unwrap().push(id);
+                    ResponseTemplate::new(200).set_body_json(json!({}))
+                } else {
+                    ResponseTemplate::new(503).set_body_string("delete unavailable")
+                }
+            })
+            .mount(&srv)
+            .await;
+
+        let allow_get_hook = Arc::clone(&allow_del);
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/api/sandbox/dtn_cap_orphan_[0-9]+$"))
+            .and(bearer_token(TEST_DAYTONA_KEY))
+            .respond_with(move |_req: &WireRequest| {
+                if allow_get_hook.load(Ordering::SeqCst) {
+                    ResponseTemplate::new(404)
+                } else {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "state": "started"
+                    }))
+                }
+            })
+            .mount(&srv)
+            .await;
+
+        let provider = daytona_for(&srv.uri())
+            .with_teardown_poll_policy(1, Duration::from_millis(2))
+            .with_max_cleanup_sessions(2);
+
+        let mut req = CreateSandboxRequest::command("nvidia/cuda:12.6.0-base-ubuntu24.04");
+        req.resources = ResourceSpec::new(4.0, 16_384).with_gpu(GpuSpec::new("H100", 2));
+
+        // Fill capacity (`2` unconfirmed cleanup sessions: `dtn_cap_orphan_1` and `dtn_cap_orphan_2`).
+        let e1 = provider.create(&req).await.unwrap_err();
+        let e2 = provider.create(&req).await.unwrap_err();
+        assert_eq!(e1.failure_code(), FailureCode::CapabilityUnsatisfied);
+        assert_eq!(e2.failure_code(), FailureCode::CapabilityUnsatisfied);
+        assert_eq!(create_seq.load(Ordering::SeqCst), 2);
+        assert!(provider
+            .current_sandbox_resources("dtn_cap_orphan_1")
+            .is_some());
+        assert!(provider
+            .current_sandbox_resources("dtn_cap_orphan_2")
+            .is_some());
+
+        // 3rd `create` while capacity is exhausted MUST fail closed BEFORE allocating a 3rd
+        // upstream sandbox (`create_seq` stays `2`) and MUST NOT evict `dtn_cap_orphan_1`!
+        let e3 = provider.create(&req).await.unwrap_err();
+        assert_eq!(e3.failure_code(), FailureCode::QuotaExceeded);
+        assert_eq!(
+            create_seq.load(Ordering::SeqCst),
+            2,
+            "exhausted unconfirmed cleanup capacity must block upstream POST /sandbox"
+        );
+        assert!(
+            provider
+                .current_sandbox_resources("dtn_cap_orphan_1")
+                .is_some(),
+            "unconfirmed cleanup session #1 must never be evicted"
+        );
+
+        // Once upstream DELETE succeeds, explicit `destroy` (or background reaper) confirms cleanup
+        // and frees capacity for subsequent `create` calls!
+        allow_del.store(true, Ordering::SeqCst);
+        provider
+            .destroy("dtn_cap_orphan_1")
+            .await
+            .expect("destroy orphan #1");
+        assert!(deleted_ids
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|id| id == "dtn_cap_orphan_1"));
+
+        let _ = provider.create(&req).await;
+        assert_eq!(
+            create_seq.load(Ordering::SeqCst),
+            3,
+            "capacity reopens once an unconfirmed cleanup entry is confirmed deleted"
         );
     }
 }

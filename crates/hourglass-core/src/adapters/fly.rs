@@ -638,6 +638,7 @@ pub struct FlyProvider {
     cleanup_inline_backoff_ms: u64,
     cleanup_bg_attempts: usize,
     cleanup_bg_backoff_ms: u64,
+    max_cleanup_sessions: usize,
     sessions: Arc<RwLock<HashMap<String, FlySandboxSession>>>,
     destroyed_sessions: RwLock<HashMap<String, GpuRuntimeStateSnapshot>>,
     cleanup_tasks: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -697,6 +698,7 @@ impl FlyProvider {
             cleanup_inline_backoff_ms: CREATE_CLEANUP_INLINE_BACKOFF_MS,
             cleanup_bg_attempts: CREATE_CLEANUP_BG_ATTEMPTS,
             cleanup_bg_backoff_ms: CREATE_CLEANUP_BG_BACKOFF_MS,
+            max_cleanup_sessions: MAX_CLEANUP_ONLY_SESSIONS,
             sessions: Arc::new(RwLock::new(HashMap::new())),
             destroyed_sessions: RwLock::new(HashMap::new()),
             cleanup_tasks: std::sync::Mutex::new(Vec::new()),
@@ -785,6 +787,67 @@ impl FlyProvider {
         self.cleanup_bg_attempts = bg_attempts.max(1);
         self.cleanup_bg_backoff_ms = bg_backoff_ms;
         self
+    }
+
+    #[cfg(test)]
+    fn with_max_cleanup_sessions(mut self, max_cleanup_sessions: usize) -> Self {
+        self.max_cleanup_sessions = max_cleanup_sessions.max(1);
+        self
+    }
+
+    fn ensure_cleanup_capacity_before_create(
+        &self,
+        mode: WorkloadMode,
+        operation: SandboxOperation,
+        step: DiagnosticStep,
+        resources_spec: &ResourceSpec,
+    ) -> Result<(), HourglassError> {
+        if let Ok(mut guard) = self.sessions.write() {
+            guard.retain(|_, s| !(s.cleanup_only && s.reaper_done.load(Ordering::Acquire)));
+            let unresolved = guard
+                .values()
+                .filter(|s| s.cleanup_only && !s.reaper_done.load(Ordering::Acquire))
+                .count();
+            if unresolved >= self.max_cleanup_sessions {
+                drop(guard);
+                let err = HourglassError::provider(PROVIDER_ID, FailureCode::QuotaExceeded, step);
+                return Err(self.attach_failure_receipt(
+                    err,
+                    None,
+                    mode,
+                    operation,
+                    resources_spec,
+                    ReceiptTimings::default(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn freeze_session_after_confirmed_machine_delete(
+        &self,
+        sandbox_id: &str,
+        app_name: &str,
+        ephemeral_app: bool,
+        stopped_at: Instant,
+    ) {
+        if let Ok(mut guard) = self.sessions.write() {
+            if let Some(entry) = guard.get_mut(sandbox_id) {
+                entry.runtime_stopped_at.get_or_insert(stopped_at);
+                entry.reaper_confirmed = true;
+                entry.cleanup_only = true;
+                entry.machine_id.clear();
+                entry.generation = entry.generation.saturating_add(1);
+            }
+        }
+        record_fly_persisted_target(
+            sandbox_id,
+            FlyPersistedTarget {
+                app_name: app_name.to_string(),
+                ephemeral_app,
+                machine_id: None,
+            },
+        );
     }
 
     /// Configures advertised [`EgressCapability`] modes (e.g. `vec![EgressCapability::None, EgressCapability::Full]`
@@ -1502,23 +1565,9 @@ impl FlyProvider {
         let reaper_done = Arc::new(AtomicBool::new(machine_already_deleted && !ephemeral_app));
         let settled_us = provision_billed_ms.saturating_mul(1_000);
         if let Ok(mut guard) = self.sessions.write() {
-            if guard.values().filter(|s| s.cleanup_only).count() >= MAX_CLEANUP_ONLY_SESSIONS
-                && !guard.contains_key(sandbox_id)
-            {
-                let evict_key = guard
-                    .iter()
-                    .find(|(_, s)| s.cleanup_only && s.reaper_confirmed)
-                    .or_else(|| {
-                        guard
-                            .iter()
-                            .find(|(_, s)| s.cleanup_only && s.runtime_stopped_at.is_some())
-                    })
-                    .or_else(|| guard.iter().find(|(_, s)| s.cleanup_only))
-                    .map(|(k, _)| k.clone());
-                if let Some(evict) = evict_key {
-                    guard.remove(&evict);
-                }
-            }
+            // Evict ONLY fully resolved cleanup entries (`reaper_done == true`); never evict an
+            // unresolved cleanup session whose machine or ephemeral app still requires teardown!
+            guard.retain(|_, s| !(s.cleanup_only && s.reaper_done.load(Ordering::Acquire)));
             if let Ok(mut d) = self.destroyed_sessions.write() {
                 d.remove(sandbox_id);
             }
@@ -2243,6 +2292,12 @@ impl SandboxProvider for FlyProvider {
         };
 
         let target = self.resolve_target(None, req.mode, op, &provisioned_resources)?;
+        self.ensure_cleanup_capacity_before_create(
+            req.mode,
+            op,
+            provision_step,
+            &provisioned_resources,
+        )?;
         let sandbox_id = CreateSandboxRequest::new_sandbox_id();
         let short_suffix = sandbox_id
             .strip_prefix("sbx_")
@@ -3864,6 +3919,14 @@ impl SandboxProvider for FlyProvider {
                     ));
                 }
             }
+            let machine_deleted_at = Instant::now();
+            self.freeze_session_after_confirmed_machine_delete(
+                sandbox_id,
+                &session.app_name,
+                session.ephemeral_app,
+                machine_deleted_at,
+            );
+            session.machine_id.clear();
             delete_confirmed = true;
         }
 
@@ -3913,6 +3976,13 @@ impl SandboxProvider for FlyProvider {
                                 Err(e) => e.upstream_status == Some(404),
                             };
                             if m_ok {
+                                let machine_deleted_at = Instant::now();
+                                self.freeze_session_after_confirmed_machine_delete(
+                                    sandbox_id,
+                                    &session.app_name,
+                                    session.ephemeral_app,
+                                    machine_deleted_at,
+                                );
                                 recovered_after_machine_del = match self
                                     .send_fly_request::<()>(
                                         &target,
@@ -7678,5 +7748,148 @@ mod tests {
         assert_eq!(del_env_b.receipt.resources.gpu_count, Some(2));
         assert!(del_env_b.receipt.resources.gpu_seconds.unwrap_or(0.0) > 0.0);
         assert!(fly_b.current_sandbox_resources(&orphan_id_b).is_none());
+    }
+
+    #[tokio::test]
+    async fn ephemeral_fly_destroy_freezes_gpu_cursor_when_machine_deletes_before_app_delete_fails_and_enforces_cleanup_capacity(
+    ) {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use wiremock::matchers::{method, path, path_regex};
+        use wiremock::Request as WireRequest;
+
+        // Part 1: Ephemeral-app `destroy` succeeds on Machine `DELETE` (`200 OK`) and fails on
+        // App `DELETE` (`503`). The failed `Destroy` receipt settles uptime up to Machine deletion,
+        // immediately freezes `runtime_stopped_at` (`active == false`), bumps `generation`, and
+        // clears `machine_id` so retrying `destroy` after a 60ms delay emits `0.0` GPU/vCPU seconds!
+        let srv = MockServer::start().await;
+        let allow_app_del = Arc::new(AtomicBool::new(false));
+        let machine_del_cnt = Arc::new(AtomicUsize::new(0));
+        let app_del_cnt = Arc::new(AtomicUsize::new(0));
+
+        Mock::given(method("POST"))
+            .and(path("/v1/apps"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "ok": true })))
+            .mount(&srv)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/v1/apps/hg-sbx-[a-z0-9]+/machines$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "fly_ephem_partial_m1",
+                "state": "started",
+                "config": {
+                    "guest": {
+                        "cpus": 4,
+                        "memory_mb": 16384,
+                        "gpus": 2,
+                        "gpu_kind": "a10"
+                    }
+                },
+                "events": []
+            })))
+            .mount(&srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(
+                r"^/v1/apps/hg-sbx-[a-z0-9]+/machines/fly_ephem_partial_m1/wait$",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "ok": true })))
+            .mount(&srv)
+            .await;
+
+        let m_del_hook = Arc::clone(&machine_del_cnt);
+        Mock::given(method("DELETE"))
+            .and(path_regex(
+                r"^/v1/apps/hg-sbx-[a-z0-9]+/machines/fly_ephem_partial_m1$",
+            ))
+            .respond_with(move |_req: &WireRequest| {
+                m_del_hook.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(json!({ "ok": true }))
+            })
+            .mount(&srv)
+            .await;
+
+        let allow_app_hook = Arc::clone(&allow_app_del);
+        let a_del_hook = Arc::clone(&app_del_cnt);
+        Mock::given(method("DELETE"))
+            .and(path_regex(r"^/v1/apps/hg-sbx-[a-z0-9]+$"))
+            .respond_with(move |_req: &WireRequest| {
+                a_del_hook.fetch_add(1, Ordering::SeqCst);
+                if allow_app_hook.load(Ordering::SeqCst) {
+                    ResponseTemplate::new(202)
+                } else {
+                    ResponseTemplate::new(503).set_body_string("app delete temporarily failing")
+                }
+            })
+            .mount(&srv)
+            .await;
+
+        let fly = make_fly_provider(&srv.uri(), TEST_FLY_CTRL_TOKEN, None)
+            .with_gpu_enabled(true)
+            .with_max_cleanup_sessions(1);
+        let mut gpu_req = CreateSandboxRequest::command("nvidia/cuda:12.6.0-base-ubuntu24.04");
+        gpu_req.egress = crate::types::EgressPolicy::Full;
+        gpu_req.resources = ResourceSpec::new(4.0, 16_384).with_gpu(GpuSpec::new("A10G", 2));
+
+        let created = fly.create(&gpu_req).await.expect("create 2x A10G");
+        let sid = created.data.sandbox_id;
+        let gen_before = fly.current_gpu_runtime_state(&sid).unwrap().generation;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // First `destroy`: Machine `DELETE` succeeds (`200`), App `DELETE` fails (`503`)!
+        let del_err = fly
+            .destroy(&sid)
+            .await
+            .expect_err("app delete 503 must fail destroy");
+        assert_eq!(machine_del_cnt.load(Ordering::SeqCst), 1);
+        assert_eq!(app_del_cnt.load(Ordering::SeqCst), 1);
+        let err_rcpt = del_err.receipt().expect("destroy failure receipt");
+        assert!(
+            err_rcpt.resources.gpu_seconds.unwrap_or(0.0) >= 0.04,
+            "first destroy failure receipt settles pre-machine-delete GPU runtime"
+        );
+
+        let snap_after_m_del = fly
+            .current_gpu_runtime_state(&sid)
+            .expect("session retained for remaining app cleanup");
+        assert!(
+            !snap_after_m_del.active,
+            "confirmed Machine deletion MUST freeze GPU billing cursor before app cleanup"
+        );
+        assert!(
+            snap_after_m_del.generation > gen_before,
+            "confirmed Machine deletion MUST advance cursor generation"
+        );
+        assert_eq!(
+            lookup_fly_persisted_target(&sid).and_then(|t| t.machine_id),
+            None
+        );
+
+        // Because 1 unresolved `cleanup_only` app entry is now pending and `max_cleanup_sessions == 1`,
+        // a new `create` MUST fail closed with `QuotaExceeded` rather than evicting `&sid`!
+        let cap_err = fly.create(&gpu_req).await.unwrap_err();
+        assert_eq!(cap_err.failure_code(), FailureCode::QuotaExceeded);
+        assert!(fly.current_sandbox_resources(&sid).is_some());
+
+        // Sleep 60ms while Machine is already gone, then retry `destroy`: App `DELETE` succeeds,
+        // Machine `DELETE` is NOT re-sent, and metered GPU/vCPU runtime on retry is strictly `0.0`!
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        allow_app_del.store(true, Ordering::SeqCst);
+        let del_ok = fly
+            .destroy(&sid)
+            .await
+            .expect("retried destroy finishes deleting ephemeral app");
+        assert_eq!(
+            machine_del_cnt.load(Ordering::SeqCst),
+            1,
+            "already-deleted Machine must not be deleted again"
+        );
+        assert_eq!(app_del_cnt.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            del_ok.receipt.resources.gpu_seconds,
+            Some(0.0),
+            "post-machine-delete app cleanup retry must charge 0.0 GPU-seconds"
+        );
+        assert_eq!(del_ok.receipt.resources.vcpu_seconds, 0.0);
+        assert!(fly.current_sandbox_resources(&sid).is_none());
     }
 }

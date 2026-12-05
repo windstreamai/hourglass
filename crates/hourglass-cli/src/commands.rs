@@ -3148,6 +3148,23 @@ async fn reconcile_and_persist_cli_op(
                             dirty = true;
                         }
                     }
+                    if rec.provider_id == "fly" {
+                        if let Some(latest_ft) =
+                            hourglass_core::adapters::fly::lookup_fly_persisted_target(sandbox_id)
+                        {
+                            let machine_cleared = rec.provider_instance_id.is_some()
+                                && latest_ft.machine_id.is_none();
+                            if rec.fly_target.as_ref() != Some(&latest_ft) {
+                                rec.fly_target = Some(latest_ft);
+                                dirty = true;
+                            }
+                            if machine_cleared {
+                                rec.provider_instance_id = None;
+                                rec.cleanup_only = true;
+                                dirty = true;
+                            }
+                        }
+                    }
                     if dirty {
                         mutation = StoreMutation::Upsert(Box::new(rec));
                     }
@@ -3285,6 +3302,21 @@ async fn reconcile_and_persist_cli_op(
                                 {
                                     if let Some(obs) = local_res {
                                         live_rec.resources = obs;
+                                    }
+                                }
+                                if live_rec.provider_id == "fly" {
+                                    if let Some(latest_ft) =
+                                        hourglass_core::adapters::fly::lookup_fly_persisted_target(
+                                            sandbox_id,
+                                        )
+                                    {
+                                        if live_rec.provider_instance_id.is_some()
+                                            && latest_ft.machine_id.is_none()
+                                        {
+                                            live_rec.provider_instance_id = None;
+                                            live_rec.cleanup_only = true;
+                                        }
+                                        live_rec.fly_target = Some(latest_ft);
                                     }
                                 }
                                 mutation = StoreMutation::Upsert(Box::new(live_rec));
