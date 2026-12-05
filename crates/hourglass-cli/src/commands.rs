@@ -3088,10 +3088,43 @@ fn reconcile_target<T>(
     }
 }
 
+fn rewrite_jsonl_in_place_from_bytes(path: &Path, target_bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::{Seek as _, SeekFrom, Write as _};
+
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(path)?;
+    f.seek(SeekFrom::Start(0))?;
+    f.write_all(target_bytes)?;
+    f.set_len(target_bytes.len() as u64)?;
+    f.sync_all()?;
+    Ok(())
+}
+
 fn normalize_jsonl_file_and_collect_ids(
     path: &Path,
 ) -> Result<std::collections::HashSet<String>, HourglassError> {
     use std::io::Write as _;
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stem = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("receipts.jsonl");
+    let wal_path = parent.join(format!(".{stem}.compact.wal"));
+
+    if wal_path.exists() {
+        let wal_bytes = fs::read(&wal_path)
+            .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+        rewrite_jsonl_in_place_from_bytes(path, &wal_bytes)
+            .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+        let _ = fs::remove_file(&wal_path);
+    }
 
     if !path.exists() {
         return Ok(std::collections::HashSet::new());
@@ -3143,33 +3176,38 @@ fn normalize_jsonl_file_and_collect_ids(
     }
 
     if needs_rewrite {
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let stem = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("receipts.jsonl");
+        let mut target_bytes =
+            Vec::with_capacity(kept_lines.iter().map(|l| l.len() + 1).sum::<usize>());
+        for line in &kept_lines {
+            target_bytes.extend_from_slice(line);
+            target_bytes.push(b'\n');
+        }
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let tmp_path = parent.join(format!(".{stem}.dedup.{}.{nonce}.tmp", std::process::id()));
-        let write_res = (|| -> std::io::Result<()> {
-            let mut tmp_file = fs::File::create(&tmp_path)?;
-            for line in &kept_lines {
-                tmp_file.write_all(line)?;
-                tmp_file.write_all(b"\n")?;
-            }
+        let wal_tmp_path = parent.join(format!(
+            ".{stem}.compact.{}.{nonce}.wal.tmp",
+            std::process::id()
+        ));
+        let stage_wal_res = (|| -> std::io::Result<()> {
+            let mut tmp_file = fs::File::create(&wal_tmp_path)?;
+            tmp_file.write_all(&target_bytes)?;
             tmp_file.sync_all()?;
-            fs::rename(&tmp_path, path)?;
+            fs::rename(&wal_tmp_path, &wal_path)?;
             Ok(())
         })();
-        if write_res.is_err() {
-            let _ = fs::remove_file(&tmp_path);
+        if stage_wal_res.is_err() {
+            let _ = fs::remove_file(&wal_tmp_path);
             return Err(HourglassError::telemetry(FailureCode::InternalError));
         }
+
+        // Rewrite `path` in-place (preserving its inode) so any already-open `O_APPEND`
+        // `JsonlLedgerSink` file handle continues appending to the live file rather than an
+        // unlinked inode!
+        rewrite_jsonl_in_place_from_bytes(path, &target_bytes)
+            .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+        let _ = fs::remove_file(&wal_path);
     }
 
     Ok(seen_ids)
@@ -5884,10 +5922,13 @@ mod tests {
             jsonl_lines.len()
         );
 
-        // 6. Crash / unacknowledged-delivery recovery: if a process delivered `rcpts_a[..2]` to
-        //    SQLite + `mirror.jsonl` (and even left a partial unterminated JSON tail fragment)
-        //    before `ack_flushed_receipts` persisted, re-running `flush_store_outbox` AND
-        //    `replay_pending_receipts_into_ledger` MUST remain strictly idempotent (2 lines, not 4)!
+        // 6. Crash / unacknowledged-delivery recovery with an ALREADY-OPEN `JsonlLedgerSink`:
+        //    corrupt `mirror.jsonl` with an incomplete tail fragment AND stage both the 2
+        //    already-delivered receipts (`rcpts_a[..2]`) AND a brand-new previously undelivered
+        //    3rd receipt (`rcpts_a[2]`). In-place normalization must preserve `mirror.jsonl`'s
+        //    inode so `dual_sink`'s pre-existing `O_APPEND` handle delivers `rcpts_a[2]` into the
+        //    live file (yielding strictly 3 distinct receipts on disk, never losing `rcpts_a[2]`
+        //    to an unlinked inode and never duplicating `rcpts_a[..2]`)!
         {
             use std::io::Write as _;
             let mut f = fs::OpenOptions::new()
@@ -5898,16 +5939,16 @@ mod tests {
                 .unwrap();
         }
         store_dual_1
-            .commit_mutation_and_stage_receipts(StoreMutation::None, &rcpts_a[..2])
-            .expect("re-stage already-delivered receipts simulating pre-ack crash");
+            .commit_mutation_and_stage_receipts(StoreMutation::None, &rcpts_a)
+            .expect("stage 2 already-delivered + 1 newly-delivered receipt after tail corruption");
         flush_store_outbox(&store_dual_1, &dual_sink)
             .await
-            .expect("idempotent outbox replay after pre-ack crash");
+            .expect("in-place repair + delivery through open JsonlLedgerSink");
         assert!(store_dual_1.pending_receipts_checked().unwrap().is_empty());
 
         store_dual_1
-            .commit_mutation_and_stage_receipts(StoreMutation::None, &rcpts_a[..2])
-            .expect("re-stage for stats replay idempotency");
+            .commit_mutation_and_stage_receipts(StoreMutation::None, &rcpts_a)
+            .expect("re-stage all 3 receipts for stats replay idempotency");
         store_dual_1
             .replay_pending_receipts_into_ledger(&dual_ledger)
             .expect("idempotent stats replay into dual ledger");
@@ -5921,10 +5962,21 @@ mod tests {
             .collect();
         assert_eq!(
             post_crash_lines.len(),
-            2,
-            "outbox replay after pre-ack crash must keep strictly 1 JSONL copy per receipt_id, got {} lines",
+            3,
+            "in-place JSONL repair + open-handle delivery must retain all 3 receipts (including newly delivered rcpts_a[2]) without duplicates, got {} lines",
             post_crash_lines.len()
         );
+        let written_ids: Vec<String> = post_crash_lines
+            .iter()
+            .map(|l| {
+                serde_json::from_str::<serde_json::Value>(l).unwrap()["receipt_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        let expected_ids: Vec<String> = rcpts_a.iter().map(|r| r.receipt_id.clone()).collect();
+        assert_eq!(written_ids, expected_ids);
     }
 
     #[tokio::test]
