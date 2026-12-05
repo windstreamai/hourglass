@@ -1658,22 +1658,8 @@ impl FlyProvider {
                         }
                         FlyDiscoveryOutcome::NotVisibleYet => {
                             // Keep polling across remaining reaper attempts in case an in-flight
-                            // `POST /apps/{app}/machines` completes late; only settle absence on
-                            // the final reaper poll if no machine ever materialized.
-                            if attempt + 1 == bg_attempts && app_done {
-                                machine_done = true;
-                                reaper_done.store(true, Ordering::Release);
-                                let stopped_now = Instant::now();
-                                if let Ok(mut g) = sessions.write() {
-                                    if let Some(s) = g.get_mut(&sid) {
-                                        if s.cleanup_only && s.cleanup_nonce == Some(nonce) {
-                                            s.runtime_stopped_at.get_or_insert(stopped_now);
-                                            s.reaper_confirmed = true;
-                                            s.generation = s.generation.saturating_add(1);
-                                        }
-                                    }
-                                }
-                            }
+                            // `POST /apps/{app}/machines` completes late; never mark
+                            // `reaper_confirmed` without authoritative deletion or `404 AppNotFound`.
                         }
                         FlyDiscoveryOutcome::Failed => {}
                     }
@@ -3808,7 +3794,28 @@ impl SandboxProvider for FlyProvider {
                 Ok(FlySessionMachineLookup::AppNotFound) => {
                     delete_confirmed = true;
                 }
-                Ok(FlySessionMachineLookup::NotVisibleYet) => {}
+                Ok(FlySessionMachineLookup::NotVisibleYet) if session.reaper_confirmed => {
+                    delete_confirmed = true;
+                }
+                Ok(FlySessionMachineLookup::NotVisibleYet) => {
+                    let teardown_ms = elapsed_ms_at_least_one(started_at, Instant::now());
+                    let err = HourglassError::provider(
+                        PROVIDER_ID,
+                        FailureCode::Provider5xx,
+                        DiagnosticStep::Teardown,
+                    );
+                    return Err(self.attach_failure_receipt(
+                        err,
+                        Some(sandbox_id.to_string()),
+                        session.mode,
+                        SandboxOperation::Destroy,
+                        &session.resources,
+                        ReceiptTimings {
+                            teardown_ms: Some(teardown_ms),
+                            ..ReceiptTimings::default()
+                        },
+                    ));
+                }
                 Err(err) => {
                     let teardown_ms = elapsed_ms_at_least_one(started_at, Instant::now());
                     return Err(self.attach_failure_receipt(
@@ -7433,9 +7440,10 @@ mod tests {
                 let call_idx = list_cnt_a.fetch_add(1, Ordering::SeqCst);
                 // Calls 0..=2: inline discovery during `create` (`200 []`)
                 // Call 3: `status()` poll while machine is still not visible (`200 []`)
-                // Call 4: reaper poll #0 (`200 []`)
-                // Call 5+: delayed machine `fly_late_gpu_01` materializes!
-                if call_idx < 5 {
+                // Calls 4..=6: premature `destroy()` inline discovery attempts (`200 []`)
+                // Call 7: reaper poll #0 (`200 []`)
+                // Call 8+: delayed machine `fly_late_gpu_01` materializes!
+                if call_idx < 8 {
                     ResponseTemplate::new(200).set_body_json(json!([]))
                 } else {
                     ResponseTemplate::new(200).set_body_json(json!([{
@@ -7460,7 +7468,7 @@ mod tests {
 
         let fly_a = make_fly_provider(&srv_a.uri(), TEST_FLY_CTRL_TOKEN, Some("hg-shared-late-a"))
             .with_gpu_enabled(true)
-            .with_cleanup_policy(3, 5, 4, 30);
+            .with_cleanup_policy(3, 5, 4, 60);
 
         let mut gpu_req = CreateSandboxRequest::command("nvidia/cuda:12.6.0-base-ubuntu24.04");
         gpu_req.egress = crate::types::EgressPolicy::Full;
@@ -7509,8 +7517,23 @@ mod tests {
             "status() seeing 200 [] must not freeze cursor or disarm reaper"
         );
 
-        // Wait for reaper poll #0 (`30ms`, sees `200 []`) + reaper poll #1 (`60ms`, sees `fly_late_gpu_01` and DELETEs)!
-        let deadline = Instant::now() + Duration::from_millis(800);
+        // Premature `destroy()` while `GET /machines` still returns `200 []` (`NotVisibleYet`)
+        // MUST fail closed and retain `cleanup_only` recovery state rather than falsely reporting
+        // teardown success!
+        let early_del_err = fly_a
+            .destroy(&orphan_id_a)
+            .await
+            .expect_err("destroy before delayed machine is visible must fail closed");
+        assert_eq!(early_del_err.failure_code(), FailureCode::Provider5xx);
+        assert_eq!(early_del_err.diagnostic_step(), DiagnosticStep::Teardown);
+        assert!(
+            fly_a.current_sandbox_resources(&orphan_id_a).is_some(),
+            "failed unconfirmed destroy must retain cleanup_only session"
+        );
+        assert!(lookup_fly_persisted_target(&orphan_id_a).is_some());
+
+        // Wait for reaper poll #0 (`50ms`, sees `200 []`) + reaper poll #1 (`100ms`, sees `fly_late_gpu_01` and DELETEs)!
+        let deadline = Instant::now() + Duration::from_millis(900);
         while del_calls_a.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
@@ -7530,6 +7553,11 @@ mod tests {
             lookup_fly_persisted_target(&orphan_id_a).and_then(|t| t.machine_id),
             Some("fly_late_gpu_01".to_string())
         );
+        fly_a
+            .destroy(&orphan_id_a)
+            .await
+            .expect("destroy succeeds cleanly once late machine was discovered/deleted");
+        assert!(fly_a.current_sandbox_resources(&orphan_id_a).is_none());
 
         // Scenario B: Explicit `destroy()` called immediately after `create` failed (when attempt 0
         // of `destroy` STILL sees `200 []` and attempt 1 sees `fly_late_gpu_02`) discovers and

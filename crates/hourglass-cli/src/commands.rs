@@ -3312,12 +3312,7 @@ async fn reconcile_and_persist_cli_op(
                 }
                 return Ok(());
             }
-            Err(store_err) => {
-                if let Some((_, real_sink)) = deferred_sink {
-                    let _ = flush_outbox_slice(None, real_sink, &deferred_receipts).await;
-                }
-                return Err(store_err);
-            }
+            Err(store_err) => return Err(store_err),
         }
     }
 
@@ -5390,6 +5385,180 @@ mod tests {
         fs::write(tmp.path().join(CLI_SANDBOX_STATE_FILENAME), b"{\"truncated").unwrap();
         assert!(store.get_checked("sb_modal_outbox_01").is_err());
         assert!(store.load_all_checked().is_err());
+
+        // 4. Mid-operation `CliSandboxStateStore` failure (after Phase 1 loaded baseline and
+        //    provider `exec` ran, before Phase 2 cursor/outbox commit) MUST NOT bypass the failed
+        //    state-store transaction to emit an un-reconciled receipt to `real_sink`; once
+        //    `cli_sandboxes.json` recovers, `destroy` bills the window exactly once!
+        let tmp2 = TempDir::new().expect("tempdir2");
+        let ledger2_path = tmp2.path().join("cursor_tx.db");
+        let state2_path = tmp2.path().join(CLI_SANDBOX_STATE_FILENAME);
+        let ledger2 = Arc::new(LocalLedgerSink::open(&ledger2_path).unwrap());
+        let corrupt_on_exec = Arc::new(AtomicBool::new(false));
+        let saved_state_bytes: Arc<std::sync::Mutex<Vec<u8>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let srv2 = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/sandbox"))
+            .and(bearer_token(MODAL_KEY))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": "sb_modal_cursor_tx_01",
+                "status": "running",
+                "cold_start": false,
+                "provision_ms": 10
+            })))
+            .mount(&srv2)
+            .await;
+        let corrupt_flag = Arc::clone(&corrupt_on_exec);
+        let state2_hook = state2_path.clone();
+        let saved_hook = Arc::clone(&saved_state_bytes);
+        Mock::given(method("POST"))
+            .and(path("/v1/sandbox/sb_modal_cursor_tx_01/exec"))
+            .and(bearer_token(MODAL_KEY))
+            .respond_with(move |_req: &WireRequest| {
+                if corrupt_flag.swap(false, Ordering::SeqCst) {
+                    *saved_hook.lock().unwrap() = fs::read(&state2_hook).unwrap();
+                    fs::write(&state2_hook, b"{\"corrupt_mid_exec").unwrap();
+                }
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "exit_code": 0,
+                    "stdout_b64": BASE64_STANDARD.encode(b"ok"),
+                    "stderr_b64": "",
+                    "exec_ms": 35
+                }))
+            })
+            .mount(&srv2)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/v1/sandbox/sb_modal_cursor_tx_01"))
+            .and(bearer_token(MODAL_KEY))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "teardown_ms": 5
+            })))
+            .mount(&srv2)
+            .await;
+
+        let uri2 = srv2.uri();
+        let run_cli2 = |args: SandboxCommandArgs| {
+            let ledger2 = Arc::clone(&ledger2);
+            let ledger2_path = ledger2_path.clone();
+            let catalog = catalog.clone();
+            let uri2 = uri2.clone();
+            async move {
+                let mut cfg = HourglassConfig::default();
+                cfg.providers.modal.enabled = true;
+                let env_map = BTreeMap::from([
+                    ("MODAL_SANDBOX_URL".to_string(), uri2),
+                    ("MODAL_SANDBOX_API_KEY".to_string(), MODAL_KEY.to_string()),
+                ]);
+                let creds: Arc<dyn CredentialSource> =
+                    Arc::new(EnvConfigCredentialSource::with_env_map(cfg, env_map).unwrap());
+                let modal: Arc<dyn SandboxProvider> =
+                    Arc::new(ModalProvider::new(creds).with_pricing_catalog(catalog.clone()));
+                let real_sink: Arc<dyn ReceiptSink> = ledger2;
+                let store = CliSandboxStateStore::from_ledger_path(&ledger2_path).unwrap();
+                let deferred = Arc::new(DeferredCliReceiptSink::default());
+                let router = SandboxRouter::builder()
+                    .providers([modal])
+                    .receipt_sink(Arc::clone(&deferred) as Arc<dyn ReceiptSink>)
+                    .pricing_catalog(catalog)
+                    .default_strategy(RoutingStrategySpec::Explicit {
+                        provider: "modal".to_string(),
+                    })
+                    .build();
+                run_sandbox_with_router_inner(
+                    &args,
+                    &router,
+                    Some(&store),
+                    Some((&deferred, &real_sink)),
+                )
+                .await
+            }
+        };
+
+        run_cli2(SandboxCommandArgs {
+            format: EnvelopeOutputFormat::Json,
+            ledger: None,
+            action: SandboxSubcommand::Create(SandboxCreateArgs {
+                provider: Some("modal".to_string()),
+                mode: CliWorkloadMode::Command,
+                image: "nvidia/cuda:12.4.1-base-ubuntu22.04".to_string(),
+                entrypoint: Vec::new(),
+                env_vars: Vec::new(),
+                egress: CliEgressMode::None,
+                egress_allowlist: Vec::new(),
+                vcpu: 4.0,
+                memory_mb: 16_384,
+                ttl_secs: 300,
+                drain_grace_secs: None,
+                min_isolation: None,
+                os: None,
+                gpu: Some("H100:2".to_string()),
+                min_vram_gb: None,
+            }),
+        })
+        .await
+        .expect("create sb_modal_cursor_tx_01");
+        let wall_start = std::time::Instant::now();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        corrupt_on_exec.store(true, Ordering::SeqCst);
+        run_cli2(SandboxCommandArgs {
+            format: EnvelopeOutputFormat::Json,
+            ledger: None,
+            action: SandboxSubcommand::Exec(SandboxExecArgs {
+                sandbox_id: "sb_modal_cursor_tx_01".to_string(),
+                provider: None,
+                cwd: None,
+                env_vars: Vec::new(),
+                timeout_ms: None,
+                argv: vec!["nvidia-smi".to_string()],
+            }),
+        })
+        .await
+        .expect_err("mid-exec state-store failure must return Err");
+
+        let mid_rcpts = ledger2
+            .list_receipts(&hourglass_core::telemetry::ReceiptFilter::default())
+            .unwrap();
+        assert_eq!(
+            mid_rcpts.len(),
+            1,
+            "failed cursor persistence must NOT emit un-committed Exec receipt directly to ledger"
+        );
+
+        // Restore valid `cli_sandboxes.json` and `destroy`: only Create + Destroy are recorded,
+        // and Destroy bills the post-create interval once without overlap!
+        fs::write(&state2_path, saved_state_bytes.lock().unwrap().as_slice()).unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        run_cli2(SandboxCommandArgs {
+            format: EnvelopeOutputFormat::Json,
+            ledger: None,
+            action: SandboxSubcommand::Destroy(SandboxTargetArgs {
+                sandbox_id: "sb_modal_cursor_tx_01".to_string(),
+                provider: None,
+            }),
+        })
+        .await
+        .expect("destroy after state-store recovery");
+        let wall_secs = wall_start.elapsed().as_secs_f64();
+
+        let final_rcpts2 = ledger2
+            .list_receipts(&hourglass_core::telemetry::ReceiptFilter::default())
+            .unwrap();
+        assert_eq!(final_rcpts2.len(), 2, "strictly Create + Destroy");
+        let destroy_gpu = final_rcpts2
+            .iter()
+            .find(|r| r.operation == SandboxOperation::Destroy)
+            .unwrap()
+            .resources
+            .gpu_seconds
+            .unwrap();
+        assert!(
+            destroy_gpu >= 0.08 && destroy_gpu <= (2.0 * wall_secs) + 0.04,
+            "Destroy must settle the single post-create window without double-counting, got {destroy_gpu}"
+        );
     }
 
     #[tokio::test]
