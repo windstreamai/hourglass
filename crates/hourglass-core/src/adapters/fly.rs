@@ -3881,18 +3881,69 @@ impl SandboxProvider for FlyProvider {
                 .await
             {
                 if err.upstream_status != Some(404) {
-                    let teardown_ms = elapsed_ms_at_least_one(started_at, Instant::now());
-                    return Err(self.attach_failure_receipt(
-                        err,
-                        Some(sandbox_id.to_string()),
-                        session.mode,
-                        SandboxOperation::Destroy,
-                        &session.resources,
-                        ReceiptTimings {
-                            teardown_ms: Some(teardown_ms),
-                            ..ReceiptTimings::default()
-                        },
-                    ));
+                    let mut recovered_after_machine_del = false;
+                    if session.machine_id.is_empty()
+                        && matches!(err.upstream_status, Some(400 | 409 | 412 | 422))
+                    {
+                        if let Ok(FlySessionMachineLookup::Found(mid)) = self
+                            .resolve_session_machine_id(
+                                sandbox_id,
+                                &target,
+                                &session,
+                                DiagnosticStep::Teardown,
+                            )
+                            .await
+                        {
+                            let del_m_url = format!(
+                                "{}/apps/{}/machines/{}?force=true",
+                                target.api_base_url, session.app_name, mid
+                            );
+                            let m_ok = match self
+                                .send_fly_request::<()>(
+                                    &target,
+                                    Method::DELETE,
+                                    &del_m_url,
+                                    None,
+                                    None,
+                                    DiagnosticStep::Teardown,
+                                )
+                                .await
+                            {
+                                Ok(_) => true,
+                                Err(e) => e.upstream_status == Some(404),
+                            };
+                            if m_ok {
+                                recovered_after_machine_del = match self
+                                    .send_fly_request::<()>(
+                                        &target,
+                                        Method::DELETE,
+                                        &delete_app_url,
+                                        None,
+                                        None,
+                                        DiagnosticStep::Teardown,
+                                    )
+                                    .await
+                                {
+                                    Ok(_) => true,
+                                    Err(e) => e.upstream_status == Some(404),
+                                };
+                            }
+                        }
+                    }
+                    if !recovered_after_machine_del {
+                        let teardown_ms = elapsed_ms_at_least_one(started_at, Instant::now());
+                        return Err(self.attach_failure_receipt(
+                            err,
+                            Some(sandbox_id.to_string()),
+                            session.mode,
+                            SandboxOperation::Destroy,
+                            &session.resources,
+                            ReceiptTimings {
+                                teardown_ms: Some(teardown_ms),
+                                ..ReceiptTimings::default()
+                            },
+                        ));
+                    }
                 }
             }
             delete_confirmed = true;

@@ -2663,8 +2663,8 @@ async fn run_sandbox_with_router_inner(
             };
             let envelope = match envelope_res {
                 Ok(env) => env,
-                Err(err) => {
-                    let _ = persist_create_records_and_flush(
+                Err(mut err) => {
+                    if let Err(rec_err) = persist_create_records_and_flush(
                         state_store,
                         router,
                         &req,
@@ -2672,7 +2672,21 @@ async fn run_sandbox_with_router_inner(
                         Some(&err),
                         deferred_sink,
                     )
-                    .await;
+                    .await
+                    {
+                        if err
+                            .receipt()
+                            .and_then(|r| r.sandbox_id.as_deref())
+                            .is_none()
+                        {
+                            if let Some(rec_rcpt) = rec_err.receipt().cloned() {
+                                if rec_rcpt.sandbox_id.is_some() {
+                                    err.provider_id = rec_err.provider_id.or(err.provider_id);
+                                    err = err.with_receipt(rec_rcpt);
+                                }
+                            }
+                        }
+                    }
                     return Err(err);
                 }
             };
@@ -2921,6 +2935,15 @@ async fn run_sandbox_with_router_inner(
             );
             let mut envelope = match target_provider {
                 Some(provider_id) => {
+                    if baseline_record.is_none() && provider_id == "fly" {
+                        if let Some(provider) = router.provider(&provider_id) {
+                            let _ = provider.seed_known_sandbox(
+                                &target_args.sandbox_id,
+                                WorkloadMode::Command,
+                                &ResourceSpec::default(),
+                            );
+                        }
+                    }
                     router
                         .destroy_on(&provider_id, &target_args.sandbox_id)
                         .await
@@ -3071,24 +3094,6 @@ async fn flush_store_outbox(
         return Ok(());
     }
     flush_outbox_slice(Some(store), real_sink, &pending).await
-}
-
-async fn flush_deferred_sink(
-    state_store: Option<&CliSandboxStateStore>,
-    deferred_sink: Option<(&DeferredCliReceiptSink, &Arc<dyn ReceiptSink>)>,
-) -> Result<(), HourglassError> {
-    if let Some((deferred, real_sink)) = deferred_sink {
-        let taken = deferred.take_all();
-        if let Some(store) = state_store {
-            let pending = store.commit_mutation_and_stage_receipts(StoreMutation::None, &taken)?;
-            if pending.is_empty() {
-                return Ok(());
-            }
-            return flush_store_outbox(store, real_sink).await;
-        }
-        flush_outbox_slice(None, real_sink, &taken).await?;
-    }
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3597,6 +3602,180 @@ fn build_retained_cleanup_record(
     })
 }
 
+fn build_recovery_failure_receipt(
+    rec: &PersistedSandboxRecord,
+    winning_envelope: Option<&OutcomeEnvelope<SandboxHandle>>,
+    code: FailureCode,
+    step: DiagnosticStep,
+) -> Option<Receipt> {
+    let op = match rec.mode {
+        WorkloadMode::Command => SandboxOperation::Create,
+        WorkloadMode::Worker => SandboxOperation::SpawnWorker,
+    };
+    let (resources, cost) = match winning_envelope.filter(|e| e.data.sandbox_id == rec.sandbox_id) {
+        Some(env) => (env.receipt.resources.clone(), env.receipt.cost.clone()),
+        None => (
+            ReceiptResources {
+                vcpu: rec.resources.vcpu,
+                memory_mb: rec.resources.memory_mb,
+                vcpu_seconds: 0.0,
+                memory_gb_seconds: 0.0,
+                disk_gb_seconds: None,
+                peak_memory_mb: None,
+                gpu_model: rec
+                    .resources
+                    .gpu
+                    .as_ref()
+                    .and_then(|g| g.model.as_deref())
+                    .map(canonicalize_gpu_model),
+                gpu_count: rec
+                    .resources
+                    .gpu
+                    .as_ref()
+                    .map(|g| g.count)
+                    .filter(|&c| c > 0),
+                gpu_seconds: rec.resources.gpu.as_ref().map(|_| 0.0),
+            },
+            ReceiptCost {
+                billing_model: BillingModel::Uptime,
+                pricing_catalog_version: DEFAULT_PRICING_CATALOG_VERSION.to_string(),
+                catalog_estimated_cost_usd: 0.0,
+                provider_reported_cost_usd: None,
+            },
+        ),
+    };
+    let candidate = Receipt::new(
+        Some(rec.sandbox_id.clone()),
+        rec.provider_id.clone(),
+        rec.mode,
+        op,
+        false,
+        ReceiptTimings::default(),
+        resources,
+        cost,
+        ReceiptOutcome::failure(code, step),
+    );
+    hourglass_core::telemetry::scrub_and_validate_receipt(&candidate).ok()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn rollback_create_targets_on_persist_failure(
+    store: Option<&CliSandboxStateStore>,
+    state_committed: bool,
+    router: &SandboxRouter,
+    records_by_id: &BTreeMap<String, PersistedSandboxRecord>,
+    winning_envelope: Option<&OutcomeEnvelope<SandboxHandle>>,
+    staged: &[Receipt],
+    deferred_sink: Option<(&DeferredCliReceiptSink, &Arc<dyn ReceiptSink>)>,
+    mut persist_err: HourglassError,
+) -> HourglassError {
+    if records_by_id.is_empty() {
+        return persist_err;
+    }
+
+    let winning_sid = winning_envelope.map(|e| e.data.sandbox_id.as_str());
+    let mut ordered_targets: Vec<PersistedSandboxRecord> = Vec::with_capacity(records_by_id.len());
+    if let Some(wsid) = winning_sid {
+        if let Some(wrec) = records_by_id.get(wsid) {
+            ordered_targets.push(wrec.clone());
+        }
+    }
+    for (sid, rec) in records_by_id {
+        if Some(sid.as_str()) != winning_sid {
+            ordered_targets.push(rec.clone());
+        }
+    }
+
+    let mut destroyed_ids: Vec<String> = Vec::new();
+    let mut unconfirmed: Vec<PersistedSandboxRecord> = Vec::new();
+    for mut target in ordered_targets {
+        if target.provider_id == "fly" {
+            if let Some(ref ft) = target.fly_target {
+                hourglass_core::adapters::fly::stage_fly_hydration_target(
+                    &target.sandbox_id,
+                    ft.clone(),
+                    target.drain_grace_secs,
+                    target.cleanup_only,
+                );
+            }
+            if let Some(provider) = router.provider(&target.provider_id) {
+                let _ =
+                    provider.seed_known_sandbox(&target.sandbox_id, target.mode, &target.resources);
+            }
+        }
+        match router
+            .destroy_on(&target.provider_id, &target.sandbox_id)
+            .await
+        {
+            Ok(_) => destroyed_ids.push(target.sandbox_id),
+            Err(_) => {
+                target.cleanup_only = true;
+                target.gpu_runtime = router
+                    .sandbox_gpu_runtime_state(&target.sandbox_id)
+                    .or_else(|| {
+                        router
+                            .provider(&target.provider_id)
+                            .and_then(|p| p.current_gpu_runtime_state(&target.sandbox_id))
+                    })
+                    .or(target.gpu_runtime);
+                unconfirmed.push(target);
+            }
+        }
+    }
+
+    let rollback_rcpts = deferred_sink
+        .map(|(deferred, _)| deferred.take_all())
+        .unwrap_or_default();
+
+    if state_committed {
+        if let Some(st) = store {
+            for sid in &destroyed_ids {
+                let _ =
+                    st.commit_mutation_and_stage_receipts(StoreMutation::Remove(sid.clone()), &[]);
+            }
+            if !unconfirmed.is_empty() {
+                let _ = st.commit_mutation_and_stage_receipts(
+                    StoreMutation::UpsertMany(unconfirmed.clone()),
+                    &rollback_rcpts,
+                );
+            } else if !rollback_rcpts.is_empty() {
+                let _ = st.commit_mutation_and_stage_receipts(StoreMutation::None, &rollback_rcpts);
+            }
+        }
+    } else {
+        let mut combined_rcpts = Vec::with_capacity(staged.len() + rollback_rcpts.len());
+        combined_rcpts.extend_from_slice(staged);
+        combined_rcpts.extend_from_slice(&rollback_rcpts);
+        if !unconfirmed.is_empty() {
+            if let Some(st) = store {
+                let _ = st.commit_mutation_and_stage_receipts(
+                    StoreMutation::UpsertMany(unconfirmed.clone()),
+                    &combined_rcpts,
+                );
+            }
+        } else if let Some((_, real_sink)) = deferred_sink {
+            // Every newly allocated sandbox in this failed `create` was never persisted to
+            // `cli_sandboxes.json` and is now confirmed destroyed, so best-effort sink delivery
+            // cannot cause cross-invocation cursor double-counting.
+            let _ = flush_outbox_slice(None, real_sink, &combined_rcpts).await;
+        }
+    }
+
+    if let Some(primary_unconfirmed) = unconfirmed.first() {
+        persist_err.provider_id = Some(primary_unconfirmed.provider_id.clone());
+        if let Some(rcpt) = build_recovery_failure_receipt(
+            primary_unconfirmed,
+            winning_envelope,
+            persist_err.code,
+            persist_err.step,
+        ) {
+            persist_err = persist_err.with_receipt(rcpt);
+        }
+    }
+
+    persist_err
+}
+
 async fn persist_create_records_and_flush(
     state_store: Option<&CliSandboxStateStore>,
     router: &SandboxRouter,
@@ -3605,10 +3784,6 @@ async fn persist_create_records_and_flush(
     final_err: Option<&HourglassError>,
     deferred_sink: Option<(&DeferredCliReceiptSink, &Arc<dyn ReceiptSink>)>,
 ) -> Result<(), HourglassError> {
-    let Some(store) = state_store else {
-        return flush_deferred_sink(None, deferred_sink).await;
-    };
-
     let staged = deferred_sink
         .map(|(deferred, _)| deferred.take_all())
         .unwrap_or_default();
@@ -3695,32 +3870,91 @@ async fn persist_create_records_and_flush(
         );
     }
 
-    // Acquire per-sandbox advisory locks in deterministic sorted key order (deadlock-free).
-    let mut locks = Vec::with_capacity(records_by_id.len());
-    for sid in records_by_id.keys() {
-        locks.push(store.lock_sandbox(sid).await?);
-    }
+    let Some(store) = state_store else {
+        if let Some((_, real_sink)) = deferred_sink {
+            if let Err(flush_err) = flush_outbox_slice(None, real_sink, &staged).await {
+                return Err(rollback_create_targets_on_persist_failure(
+                    None,
+                    false,
+                    router,
+                    &records_by_id,
+                    winning_envelope,
+                    &staged,
+                    deferred_sink,
+                    flush_err,
+                )
+                .await);
+            }
+        }
+        return Ok(());
+    };
 
-    let mutation = if records_by_id.is_empty() {
-        StoreMutation::None
-    } else {
-        StoreMutation::UpsertMany(records_by_id.into_values().collect())
+    let commit_res: Result<Vec<Receipt>, HourglassError> = async {
+        // Acquire per-sandbox advisory locks in deterministic sorted key order (deadlock-free).
+        let mut locks = Vec::with_capacity(records_by_id.len());
+        for sid in records_by_id.keys() {
+            locks.push(store.lock_sandbox(sid).await?);
+        }
+
+        let mutation = if records_by_id.is_empty() {
+            StoreMutation::None
+        } else {
+            StoreMutation::UpsertMany(records_by_id.values().cloned().collect())
+        };
+
+        if deferred_sink.is_some() {
+            let pending = store.commit_mutation_and_stage_receipts(mutation, &staged)?;
+            drop(locks);
+            Ok(pending)
+        } else {
+            if let StoreMutation::UpsertMany(recs) = mutation {
+                store.upsert_many(recs)?;
+            }
+            drop(locks);
+            Ok(Vec::new())
+        }
+    }
+    .await;
+
+    let pending = match commit_res {
+        Ok(p) => p,
+        Err(store_err) => {
+            return Err(rollback_create_targets_on_persist_failure(
+                Some(store),
+                false,
+                router,
+                &records_by_id,
+                winning_envelope,
+                &staged,
+                deferred_sink,
+                store_err,
+            )
+            .await);
+        }
     };
 
     if let Some((_, real_sink)) = deferred_sink {
-        let pending = store.commit_mutation_and_stage_receipts(mutation, &staged)?;
-        drop(locks);
         if !pending.is_empty() {
-            flush_store_outbox(store, real_sink).await?;
+            if let Err(flush_err) = flush_store_outbox(store, real_sink).await {
+                if winning_envelope.is_some() {
+                    return Err(rollback_create_targets_on_persist_failure(
+                        Some(store),
+                        true,
+                        router,
+                        &records_by_id,
+                        winning_envelope,
+                        &staged,
+                        deferred_sink,
+                        flush_err,
+                    )
+                    .await);
+                }
+                return Err(flush_err);
+            }
         }
-        Ok(())
-    } else {
-        if let StoreMutation::UpsertMany(recs) = mutation {
-            store.upsert_many(recs)?;
-        }
-        drop(locks);
-        Ok(())
     }
+
+    Ok(())
 }
 
 fn resolve_target_provider(
@@ -6713,5 +6947,360 @@ mod tests {
         .await
         .expect("CLI destroy tears down orphaned Fly fallback machine #2");
         assert!(store.get(&fly_orphan_2.sandbox_id).is_none());
+    }
+
+    #[tokio::test]
+    async fn create_persistence_failure_rolls_back_allocation_and_surfaces_unconfirmed_recovery_handle(
+    ) {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        const MODAL_KEY: &str = "modal_create_rollback_key_88";
+        const FLY_TOKEN: &str = "fly_create_rollback_token_99";
+
+        // Scenario A: `create` provisions a 2x H100 Modal sandbox, then `cli_sandboxes.json` write
+        // fails (blocking directory created at `cli_sandboxes.json` mid-create). `create` MUST
+        // synchronously tear down `sb_modal_rollback_ok_01` before returning `Err` so retrying
+        // never leaks billable GPU sandboxes!
+        let modal_srv = MockServer::start().await;
+        let modal_deletes = Arc::new(AtomicUsize::new(0));
+        let tmp_a = TempDir::new().expect("tempdir_a");
+        let ledger_a_path = tmp_a.path().join("rollback_a.db");
+        let block_state_a = tmp_a.path().join(CLI_SANDBOX_STATE_FILENAME);
+        let ledger_a = Arc::new(LocalLedgerSink::open(&ledger_a_path).unwrap());
+
+        let block_a_hook = block_state_a.clone();
+        Mock::given(method("POST"))
+            .and(path("/v1/sandbox"))
+            .and(bearer_token(MODAL_KEY))
+            .respond_with(move |_req: &WireRequest| {
+                // Make `cli_sandboxes.json` a directory mid-create so rename/write fails!
+                let _ = fs::create_dir_all(&block_a_hook);
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                    "id": "sb_modal_rollback_ok_01",
+                    "status": "running",
+                    "cold_start": true,
+                    "provision_ms": 12
+                }))
+            })
+            .mount(&modal_srv)
+            .await;
+
+        let del_a_cnt = Arc::clone(&modal_deletes);
+        Mock::given(method("DELETE"))
+            .and(path("/v1/sandbox/sb_modal_rollback_ok_01"))
+            .and(bearer_token(MODAL_KEY))
+            .respond_with(move |_req: &WireRequest| {
+                del_a_cnt.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "teardown_ms": 5
+                }))
+            })
+            .mount(&modal_srv)
+            .await;
+
+        let catalog = PricingCatalog::builtin().unwrap();
+        {
+            let mut cfg = HourglassConfig::default();
+            cfg.providers.modal.enabled = true;
+            let env_map = BTreeMap::from([
+                ("MODAL_SANDBOX_URL".to_string(), modal_srv.uri()),
+                ("MODAL_SANDBOX_API_KEY".to_string(), MODAL_KEY.to_string()),
+            ]);
+            let creds: Arc<dyn CredentialSource> =
+                Arc::new(EnvConfigCredentialSource::with_env_map(cfg, env_map).unwrap());
+            let modal: Arc<dyn SandboxProvider> =
+                Arc::new(ModalProvider::new(creds).with_pricing_catalog(catalog.clone()));
+            let real_sink: Arc<dyn ReceiptSink> = Arc::clone(&ledger_a) as Arc<dyn ReceiptSink>;
+            let store_a = CliSandboxStateStore::from_ledger_path(&ledger_a_path).unwrap();
+            let deferred = Arc::new(DeferredCliReceiptSink::default());
+            let router = SandboxRouter::builder()
+                .providers([modal])
+                .receipt_sink(Arc::clone(&deferred) as Arc<dyn ReceiptSink>)
+                .pricing_catalog(catalog.clone())
+                .default_strategy(RoutingStrategySpec::Explicit {
+                    provider: "modal".to_string(),
+                })
+                .build();
+
+            let err_a = run_sandbox_with_router_inner(
+                &SandboxCommandArgs {
+                    format: EnvelopeOutputFormat::Json,
+                    ledger: None,
+                    action: SandboxSubcommand::Create(SandboxCreateArgs {
+                        provider: Some("modal".to_string()),
+                        mode: CliWorkloadMode::Command,
+                        image: "nvidia/cuda:12.4.1-base-ubuntu22.04".to_string(),
+                        entrypoint: Vec::new(),
+                        env_vars: Vec::new(),
+                        egress: CliEgressMode::None,
+                        egress_allowlist: Vec::new(),
+                        vcpu: 4.0,
+                        memory_mb: 16_384,
+                        ttl_secs: 300,
+                        drain_grace_secs: None,
+                        min_isolation: None,
+                        os: None,
+                        gpu: Some("H100:2".to_string()),
+                        min_vram_gb: None,
+                    }),
+                },
+                &router,
+                Some(&store_a),
+                Some((&deferred, &real_sink)),
+            )
+            .await
+            .expect_err("state-store write failure after create must return Err");
+
+            assert_eq!(
+                modal_deletes.load(Ordering::SeqCst),
+                1,
+                "newly created GPU sandbox must be synchronously destroyed when state persistence fails"
+            );
+            assert!(
+                err_a
+                    .receipt()
+                    .and_then(|r| r.sandbox_id.as_deref())
+                    .is_none(),
+                "confirmed synchronous rollback must not report an unconfirmed orphan handle"
+            );
+        }
+
+        // Scenario B: `create` provisions a 2x A10G Fly ephemeral-app GPU sandbox, `cli_sandboxes.json`
+        // write fails, AND synchronous rollback `DELETE` ALSO fails (`503`). `create` MUST surface
+        // scrubbed `(provider_id = "fly", sandbox_id = "sbx_...")` recovery metadata on the error,
+        // and once upstream recovers, `destroy <sandbox_id> --provider fly` tears down BOTH the
+        // machine and ephemeral app even while `cli_sandboxes.json` remains broken!
+        let fly_srv = MockServer::start().await;
+        let fail_fly_del = Arc::new(AtomicBool::new(true));
+        let fly_machine_dels = Arc::new(AtomicUsize::new(0));
+        let fly_app_dels = Arc::new(AtomicUsize::new(0));
+        let created_fly_name = Arc::new(Mutex::new(String::new()));
+        let tmp_b = TempDir::new().expect("tempdir_b");
+        let ledger_b_path = tmp_b.path().join("rollback_b.db");
+        let block_state_b = tmp_b.path().join(CLI_SANDBOX_STATE_FILENAME);
+        let ledger_b = Arc::new(LocalLedgerSink::open(&ledger_b_path).unwrap());
+
+        Mock::given(method("POST"))
+            .and(path("/v1/apps"))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({ "ok": true })),
+            )
+            .mount(&fly_srv)
+            .await;
+
+        let block_b_hook = block_state_b.clone();
+        let name_b_sink = Arc::clone(&created_fly_name);
+        Mock::given(method("POST"))
+            .and(wiremock::matchers::path_regex(
+                r"^/v1/apps/hg-sbx-[a-z0-9]+/machines$",
+            ))
+            .respond_with(move |req: &WireRequest| {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                *name_b_sink.lock().unwrap() = body["name"].as_str().unwrap().to_string();
+                let _ = fs::create_dir_all(&block_b_hook);
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "fly_unconfirmed_rb_m1",
+                    "state": "started",
+                    "config": {
+                        "guest": {
+                            "cpus": 4,
+                            "memory_mb": 16384,
+                            "gpus": 2,
+                            "gpu_kind": "a10"
+                        }
+                    },
+                    "events": []
+                }))
+            })
+            .mount(&fly_srv)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(wiremock::matchers::path_regex(
+                r"^/v1/apps/hg-sbx-[a-z0-9]+/machines/fly_unconfirmed_rb_m1/wait$",
+            ))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "ok": true })),
+            )
+            .mount(&fly_srv)
+            .await;
+
+        let name_b_ref = Arc::clone(&created_fly_name);
+        Mock::given(method("GET"))
+            .and(wiremock::matchers::path_regex(
+                r"^/v1/apps/hg-sbx-[a-z0-9]+/machines$",
+            ))
+            .respond_with(move |_req: &WireRequest| {
+                ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                    "id": "fly_unconfirmed_rb_m1",
+                    "name": name_b_ref.lock().unwrap().clone(),
+                    "state": "started"
+                }]))
+            })
+            .mount(&fly_srv)
+            .await;
+
+        let fail_m_del = Arc::clone(&fail_fly_del);
+        let m_del_b = Arc::clone(&fly_machine_dels);
+        let machine_deleted_b = Arc::new(AtomicBool::new(false));
+        let m_deleted_set = Arc::clone(&machine_deleted_b);
+        Mock::given(method("DELETE"))
+            .and(wiremock::matchers::path_regex(
+                r"^/v1/apps/hg-sbx-[a-z0-9]+/machines/fly_unconfirmed_rb_m1$",
+            ))
+            .respond_with(move |_req: &WireRequest| {
+                m_del_b.fetch_add(1, Ordering::SeqCst);
+                if fail_m_del.load(Ordering::SeqCst) {
+                    ResponseTemplate::new(503)
+                } else {
+                    m_deleted_set.store(true, Ordering::SeqCst);
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({ "ok": true }))
+                }
+            })
+            .mount(&fly_srv)
+            .await;
+
+        let fail_a_del = Arc::clone(&fail_fly_del);
+        let a_del_b = Arc::clone(&fly_app_dels);
+        let m_deleted_chk = Arc::clone(&machine_deleted_b);
+        Mock::given(method("DELETE"))
+            .and(wiremock::matchers::path_regex(
+                r"^/v1/apps/hg-sbx-[a-z0-9]+$",
+            ))
+            .respond_with(move |_req: &WireRequest| {
+                a_del_b.fetch_add(1, Ordering::SeqCst);
+                if fail_a_del.load(Ordering::SeqCst) {
+                    ResponseTemplate::new(503)
+                } else if !m_deleted_chk.load(Ordering::SeqCst) {
+                    // Require machine deletion before ephemeral app deletion succeeds!
+                    ResponseTemplate::new(409)
+                        .set_body_string("cannot delete app with active machines")
+                } else {
+                    ResponseTemplate::new(202)
+                }
+            })
+            .mount(&fly_srv)
+            .await;
+
+        let fly_uri = fly_srv.uri();
+        let run_fly_cli = |args: SandboxCommandArgs| {
+            let ledger_b = Arc::clone(&ledger_b);
+            let ledger_b_path = ledger_b_path.clone();
+            let catalog = catalog.clone();
+            let fly_uri = fly_uri.clone();
+            async move {
+                let mut cfg = HourglassConfig::default();
+                cfg.providers.fly.enabled = true;
+                cfg.providers.fly.enable_gpu = true;
+                cfg.providers.fly.org_slug = Some("test-org".to_string());
+                cfg.providers.fly.api_base_url = Some(format!("{fly_uri}/v1"));
+                let env_map =
+                    BTreeMap::from([("FLY_API_TOKEN".to_string(), FLY_TOKEN.to_string())]);
+                let creds: Arc<dyn CredentialSource> = Arc::new(
+                    EnvConfigCredentialSource::with_env_map(cfg.clone(), env_map).unwrap(),
+                );
+                let fly: Arc<dyn SandboxProvider> = Arc::new(
+                    FlyProvider::new(creds, cfg.providers.fly)
+                        .with_pricing_catalog(catalog.clone()),
+                );
+                let real_sink: Arc<dyn ReceiptSink> = ledger_b;
+                let store_b = CliSandboxStateStore::from_ledger_path(&ledger_b_path).unwrap();
+                let deferred = Arc::new(DeferredCliReceiptSink::default());
+                let router = SandboxRouter::builder()
+                    .providers([fly])
+                    .receipt_sink(Arc::clone(&deferred) as Arc<dyn ReceiptSink>)
+                    .pricing_catalog(catalog)
+                    .default_strategy(RoutingStrategySpec::Explicit {
+                        provider: "fly".to_string(),
+                    })
+                    .build();
+                run_sandbox_with_router_inner(
+                    &args,
+                    &router,
+                    Some(&store_b),
+                    Some((&deferred, &real_sink)),
+                )
+                .await
+            }
+        };
+
+        let err_b = run_fly_cli(SandboxCommandArgs {
+            format: EnvelopeOutputFormat::Json,
+            ledger: None,
+            action: SandboxSubcommand::Create(SandboxCreateArgs {
+                provider: Some("fly".to_string()),
+                mode: CliWorkloadMode::Command,
+                image: "nvidia/cuda:12.6.0-base-ubuntu24.04".to_string(),
+                entrypoint: Vec::new(),
+                env_vars: Vec::new(),
+                egress: CliEgressMode::Full,
+                egress_allowlist: Vec::new(),
+                vcpu: 4.0,
+                memory_mb: 16_384,
+                ttl_secs: 300,
+                drain_grace_secs: None,
+                min_isolation: None,
+                os: None,
+                gpu: Some("A10G:2".to_string()),
+                min_vram_gb: None,
+            }),
+        })
+        .await
+        .expect_err("create must fail when state-store write fails");
+
+        assert_eq!(
+            fly_machine_dels.load(Ordering::SeqCst),
+            1,
+            "synchronous rollback must attempt machine DELETE"
+        );
+        assert_eq!(
+            err_b.provider_id.as_deref(),
+            Some("fly"),
+            "error must carry scrubbed recovery provider_id when rollback teardown failed"
+        );
+        let recovery_sid = err_b
+            .receipt()
+            .and_then(|r| r.sandbox_id.clone())
+            .expect("error failure_receipt must carry scrubbed recovery sandbox_id");
+        let serialized_err = serde_json::to_string(&err_b).unwrap();
+        assert!(!serialized_err.contains(FLY_TOKEN));
+        assert!(serialized_err.contains(&recovery_sid));
+
+        // Simulate a fresh OS CLI invocation where neither `cli_sandboxes.json` nor the in-process
+        // `machine_id` cache has `machine_id` (`stage_fly_hydration_target` with `machine_id: None`,
+        // matching `seed_known_sandbox`'s zero-state synthesis): `destroy <recovery_sid> --provider fly`
+        // hits `409` on app delete, discovers + force-deletes `fly_unconfirmed_rb_m1`, and deletes
+        // the ephemeral Fly app!
+        let existing_ft =
+            hourglass_core::adapters::fly::lookup_fly_persisted_target(&recovery_sid).unwrap();
+        hourglass_core::adapters::fly::stage_fly_hydration_target(
+            &recovery_sid,
+            hourglass_core::adapters::fly::FlyPersistedTarget {
+                app_name: existing_ft.app_name,
+                ephemeral_app: true,
+                machine_id: None,
+            },
+            None,
+            true,
+        );
+        fail_fly_del.store(false, Ordering::SeqCst);
+        let _ = run_fly_cli(SandboxCommandArgs {
+            format: EnvelopeOutputFormat::Json,
+            ledger: None,
+            action: SandboxSubcommand::Destroy(SandboxTargetArgs {
+                sandbox_id: recovery_sid,
+                provider: Some("fly".to_string()),
+            }),
+        })
+        .await;
+        assert!(
+            machine_deleted_b.load(Ordering::SeqCst),
+            "manual recovery destroy using error metadata must delete the remote Fly GPU machine even without cli_sandboxes.json"
+        );
+        assert_eq!(
+            fly_app_dels.load(Ordering::SeqCst),
+            2,
+            "manual recovery destroy must retry ephemeral app delete after resolving 409 active-machine conflict"
+        );
     }
 }
