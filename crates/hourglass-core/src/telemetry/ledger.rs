@@ -1,9 +1,9 @@
 //! Local receipt ledger (`LocalLedgerSink` backed by bundled SQLite in WAL mode + optional
 //! append-only `JsonlLedgerSink`) and benchmark percentile/cost aggregation.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -378,10 +378,216 @@ pub fn summarize_receipts(receipts: &[Receipt]) -> Vec<ProviderBenchmarkSummary>
         .collect()
 }
 
-/// Append-only local JSONL receipt file sink.
+const JSONL_TAIL_SIG_BYTES: usize = 16;
+
+struct JsonlSinkState {
+    file: File,
+    scanned_offset: u64,
+    tail_sig: Option<Vec<u8>>,
+    seen_ids: HashSet<String>,
+}
+
+struct LockedJsonlState<'a> {
+    state: &'a mut JsonlSinkState,
+}
+
+impl Drop for LockedJsonlState<'_> {
+    fn drop(&mut self) {
+        let _ = self.state.file.unlock();
+    }
+}
+
+fn open_jsonl_rw_file(path: &Path) -> Result<File, HourglassError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+        }
+    }
+    OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))
+}
+
+#[cfg(unix)]
+fn file_matches_path_inode(file: &File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let Ok(f_meta) = file.metadata() else {
+        return false;
+    };
+    let Ok(p_meta) = fs::metadata(path) else {
+        return false;
+    };
+    f_meta.dev() == p_meta.dev() && f_meta.ino() == p_meta.ino()
+}
+
+#[cfg(not(unix))]
+fn file_matches_path_inode(_file: &File, path: &Path) -> bool {
+    path.exists()
+}
+
+fn trim_ascii_jsonl_bytes(mut bytes: &[u8]) -> &[u8] {
+    while let Some((first, rest)) = bytes.split_first() {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((last, rest)) = bytes.split_last() {
+        if last.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+fn read_jsonl_tail_signature(
+    file: &mut File,
+    end_offset: u64,
+) -> Result<Option<Vec<u8>>, HourglassError> {
+    if end_offset == 0 {
+        return Ok(None);
+    }
+    let sig_len = end_offset.min(JSONL_TAIL_SIG_BYTES as u64);
+    let start = end_offset - sig_len;
+    file.seek(SeekFrom::Start(start))
+        .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+    let mut buf = vec![0u8; sig_len as usize];
+    file.read_exact(&mut buf)
+        .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+    Ok(Some(buf))
+}
+
+fn lock_live_jsonl_state<'a>(
+    path: &Path,
+    state: &'a mut JsonlSinkState,
+) -> Result<LockedJsonlState<'a>, HourglassError> {
+    for _ in 0..4 {
+        state
+            .file
+            .lock()
+            .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+        if file_matches_path_inode(&state.file, path) {
+            return Ok(LockedJsonlState { state });
+        }
+        let _ = state.file.unlock();
+        state.file = open_jsonl_rw_file(path)?;
+        state.scanned_offset = 0;
+        state.tail_sig = None;
+        state.seen_ids.clear();
+    }
+    state
+        .file
+        .lock()
+        .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+    Ok(LockedJsonlState { state })
+}
+
+fn sync_jsonl_state_locked(state: &mut JsonlSinkState) -> Result<(), HourglassError> {
+    let mut file_len = state
+        .file
+        .metadata()
+        .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?
+        .len();
+
+    let needs_full_rescan = if file_len < state.scanned_offset {
+        true
+    } else if state.scanned_offset > 0 {
+        read_jsonl_tail_signature(&mut state.file, state.scanned_offset)? != state.tail_sig
+    } else {
+        false
+    };
+    if needs_full_rescan {
+        state.scanned_offset = 0;
+        state.tail_sig = None;
+        state.seen_ids.clear();
+    }
+
+    if file_len > state.scanned_offset {
+        let start_offset = state.scanned_offset;
+        let delta_len = usize::try_from(file_len - start_offset)
+            .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+        state
+            .file
+            .seek(SeekFrom::Start(start_offset))
+            .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+        let mut raw = vec![0u8; delta_len];
+        state
+            .file
+            .read_exact(&mut raw)
+            .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+
+        let mut rel = 0usize;
+        while rel < raw.len() {
+            if let Some(nl_rel) = raw[rel..].iter().position(|&b| b == b'\n') {
+                let seg = &raw[rel..rel + nl_rel];
+                let trimmed = trim_ascii_jsonl_bytes(seg);
+                if !trimmed.is_empty() {
+                    let parsed: Receipt = serde_json::from_slice(trimmed)
+                        .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+                    let scrubbed = scrub_and_validate_receipt(&parsed)?;
+                    state.seen_ids.insert(scrubbed.receipt_id);
+                }
+                rel += nl_rel + 1;
+            } else {
+                let valid_end = start_offset + (rel as u64);
+                let trimmed = trim_ascii_jsonl_bytes(&raw[rel..]);
+                if trimmed.is_empty() {
+                    state
+                        .file
+                        .set_len(valid_end)
+                        .and_then(|()| state.file.sync_data())
+                        .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+                    file_len = valid_end;
+                } else if let Ok(parsed) = serde_json::from_slice::<Receipt>(trimmed) {
+                    if let Ok(scrubbed) = scrub_and_validate_receipt(&parsed) {
+                        state
+                            .file
+                            .seek(SeekFrom::End(0))
+                            .and_then(|_| state.file.write_all(b"\n"))
+                            .and_then(|()| state.file.sync_data())
+                            .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+                        state.seen_ids.insert(scrubbed.receipt_id);
+                        file_len = file_len.saturating_add(1);
+                    } else {
+                        state
+                            .file
+                            .set_len(valid_end)
+                            .and_then(|()| state.file.sync_data())
+                            .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+                        file_len = valid_end;
+                    }
+                } else {
+                    // Drop uncommitted trailing fragment left by an interrupted append.
+                    state
+                        .file
+                        .set_len(valid_end)
+                        .and_then(|()| state.file.sync_data())
+                        .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+                    file_len = valid_end;
+                }
+                break;
+            }
+        }
+        state.scanned_offset = file_len;
+        state.tail_sig = read_jsonl_tail_signature(&mut state.file, file_len)?;
+    }
+
+    Ok(())
+}
+
+/// Append-only local JSONL receipt file sink with cross-process OS locking, torn-tail healing,
+/// and `receipt_id` idempotency.
 pub struct JsonlLedgerSink {
     path: PathBuf,
-    file: Mutex<File>,
+    state: Mutex<JsonlSinkState>,
 }
 
 impl std::fmt::Debug for JsonlLedgerSink {
@@ -396,20 +602,15 @@ impl JsonlLedgerSink {
     /// Opens or creates an append-only JSONL receipt file, auto-creating parent directories.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, HourglassError> {
         let path_buf = path.as_ref().to_path_buf();
-        if let Some(parent) = path_buf.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
-                    .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
-            }
-        }
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path_buf)
-            .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+        let file = open_jsonl_rw_file(&path_buf)?;
         Ok(Self {
             path: path_buf,
-            file: Mutex::new(file),
+            state: Mutex::new(JsonlSinkState {
+                file,
+                scanned_offset: 0,
+                tail_sig: None,
+                seen_ids: HashSet::new(),
+            }),
         })
     }
 
@@ -418,30 +619,59 @@ impl JsonlLedgerSink {
         &self.path
     }
 
-    /// Synchronously appends a single scrubbed [`Receipt`] line to the JSONL log.
+    /// Synchronously appends a single scrubbed [`Receipt`] line to the JSONL log, healing any
+    /// interrupted EOF fragment and deduplicating already-recorded `receipt_id`s across processes.
     pub fn append_receipt(&self, receipt: &Receipt) -> Result<(), HourglassError> {
         let scrubbed = scrub_and_validate_receipt(receipt)?;
-        let line = serde_json::to_string(&scrubbed)
+        let mut line_bytes = serde_json::to_vec(&scrubbed)
             .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
-        if line.contains('\n') || line.contains('\r') {
+        if line_bytes.contains(&b'\n') || line_bytes.contains(&b'\r') {
             return Err(HourglassError::telemetry(FailureCode::InternalError));
         }
+        line_bytes.push(b'\n');
+
         let mut guard = self
-            .file
+            .state
             .lock()
             .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
-        guard
-            .write_all(line.as_bytes())
-            .and_then(|()| guard.write_all(b"\n"))
-            .and_then(|()| guard.flush())
-            .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))
+        let locked = lock_live_jsonl_state(&self.path, &mut guard)?;
+        sync_jsonl_state_locked(locked.state)?;
+        if locked.state.seen_ids.contains(&scrubbed.receipt_id) {
+            return Ok(());
+        }
+        let write_pos = locked
+            .state
+            .file
+            .seek(SeekFrom::End(0))
+            .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+        locked
+            .state
+            .file
+            .write_all(&line_bytes)
+            .and_then(|()| locked.state.file.flush())
+            .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+        let new_end = write_pos.saturating_add(line_bytes.len() as u64);
+        locked.state.seen_ids.insert(scrubbed.receipt_id);
+        locked.state.scanned_offset = new_end;
+        locked.state.tail_sig = read_jsonl_tail_signature(&mut locked.state.file, new_end)?;
+        Ok(())
     }
 
     /// Reads and validates all receipts currently persisted in the JSONL file.
     pub fn read_receipts(&self) -> Result<Vec<Receipt>, HourglassError> {
-        let file = File::open(&self.path)
+        let mut guard = self
+            .state
+            .lock()
             .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
-        let reader = BufReader::new(file);
+        let locked = lock_live_jsonl_state(&self.path, &mut guard)?;
+        sync_jsonl_state_locked(locked.state)?;
+        locked
+            .state
+            .file
+            .seek(SeekFrom::Start(0))
+            .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+        let reader = BufReader::new(&mut locked.state.file);
+        let mut seen = HashSet::new();
         let mut out = Vec::new();
         for line_res in reader.lines() {
             let line =
@@ -452,7 +682,10 @@ impl JsonlLedgerSink {
             }
             let parsed: Receipt = serde_json::from_str(trimmed)
                 .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
-            out.push(scrub_and_validate_receipt(&parsed)?);
+            let scrubbed = scrub_and_validate_receipt(&parsed)?;
+            if seen.insert(scrubbed.receipt_id.clone()) {
+                out.push(scrubbed);
+            }
         }
         Ok(out)
     }
