@@ -337,6 +337,7 @@ struct FlySandboxSession {
     last_billed_at: Instant,
     settled_runtime_us: u64,
     unbilled_carry_ms: u64,
+    pending_cleanup_settlement: Option<(Receipt, u64)>,
     generation: u64,
     cleanup_only: bool,
     cleanup_nonce: Option<u128>,
@@ -346,6 +347,13 @@ struct FlySandboxSession {
 }
 
 impl FlySandboxSession {
+    fn pending_cleanup_carry_us(&self) -> u64 {
+        self.pending_cleanup_settlement
+            .as_ref()
+            .map(|(_, u)| *u)
+            .unwrap_or(0)
+    }
+
     fn unsettled_stopped_ms(&self) -> u64 {
         let post_bill = match self.runtime_stopped_at {
             Some(stopped_at) if stopped_at > self.last_billed_at => {
@@ -357,7 +365,42 @@ impl FlySandboxSession {
     }
 
     fn has_unsettled_runtime(&self) -> bool {
-        self.runtime_stopped_at.is_none() || self.unsettled_stopped_ms() > 0
+        self.runtime_stopped_at.is_none()
+            || self.unsettled_stopped_ms() > 0
+            || self.pending_cleanup_settlement.is_some()
+    }
+
+    fn prepare_or_get_cleanup_receipt(
+        &mut self,
+        sandbox_id: &str,
+        catalog: Option<&PricingCatalog>,
+        now: Instant,
+    ) -> Option<Receipt> {
+        if let Some((ref rcpt, _)) = self.pending_cleanup_settlement {
+            return Some(rcpt.clone());
+        }
+        if self.unsettled_stopped_ms() == 0 {
+            return None;
+        }
+        let settled_ms = self.settle_without_reopen(now);
+        if settled_ms == 0 {
+            return None;
+        }
+        let rcpt = build_provider_receipt(
+            PROVIDER_ID,
+            BillingModel::Uptime,
+            catalog,
+            Some(sandbox_id.to_string()),
+            self.mode,
+            SandboxOperation::Destroy,
+            false,
+            &self.resources,
+            settled_ms,
+            ReceiptTimings::default(),
+            ReceiptOutcome::success(),
+        );
+        self.pending_cleanup_settlement = Some((rcpt.clone(), settled_ms.saturating_mul(1_000)));
+        Some(rcpt)
     }
 
     fn settle_without_reopen(&mut self, now: Instant) -> u64 {
@@ -814,6 +857,32 @@ impl FlyProvider {
         self
     }
 
+    async fn flush_pending_cleanup_for_sandbox(
+        &self,
+        sandbox_id: &str,
+    ) -> Result<(), HourglassError> {
+        let bg_sink = self.background_sink.read().ok().and_then(|g| g.clone());
+        let Some(sink) = bg_sink else {
+            return Ok(());
+        };
+        let pending = self.sessions.read().ok().and_then(|g| {
+            g.get(sandbox_id).and_then(|s| {
+                s.pending_cleanup_settlement
+                    .as_ref()
+                    .map(|(r, _)| r.clone())
+            })
+        });
+        if let Some(rcpt) = pending {
+            sink.emit(&rcpt).await?;
+            if let Ok(mut g) = self.sessions.write() {
+                if let Some(s) = g.get_mut(sandbox_id) {
+                    s.pending_cleanup_settlement = None;
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn flush_and_ensure_cleanup_capacity_before_create(
         &self,
         mode: WorkloadMode,
@@ -823,22 +892,23 @@ impl FlyProvider {
     ) -> Result<(), HourglassError> {
         let _gate = self.settlement_gate.lock().await;
         let bg_sink = self.background_sink.read().ok().and_then(|g| g.clone());
-        let candidates: Vec<(String, WorkloadMode, ResourceSpec, u64)> = {
+        let now = Instant::now();
+        let candidates: Vec<(String, Receipt)> = {
             let mut to_settle = Vec::new();
             if let Ok(mut guard) = self.sessions.write() {
                 guard.retain(|sid, s| {
                     if s.cleanup_only && s.reaper_done.load(Ordering::Acquire) {
-                        let unsettled_ms = s.unsettled_stopped_ms();
-                        if unsettled_ms == 0 {
+                        if !s.has_unsettled_runtime() {
                             return false;
                         }
                         if bg_sink.is_some() {
-                            to_settle.push((
-                                sid.clone(),
-                                s.mode,
-                                s.resources.clone(),
-                                unsettled_ms,
-                            ));
+                            if let Some(rcpt) = s.prepare_or_get_cleanup_receipt(
+                                sid,
+                                self.pricing_catalog.as_ref(),
+                                now,
+                            ) {
+                                to_settle.push((sid.clone(), rcpt));
+                            }
                         }
                     }
                     true
@@ -848,19 +918,11 @@ impl FlyProvider {
         };
 
         if let Some(ref sink) = bg_sink {
-            for (sid, s_mode, s_res, unsettled_ms) in candidates {
-                let rcpt = self.make_receipt(
-                    Some(sid.clone()),
-                    s_mode,
-                    SandboxOperation::Destroy,
-                    &s_res,
-                    unsettled_ms,
-                    ReceiptTimings::default(),
-                    ReceiptOutcome::success(),
-                );
+            for (sid, rcpt) in candidates {
                 if sink.emit(&rcpt).await.is_ok() {
                     if let Ok(mut guard) = self.sessions.write() {
                         if let Some(mut removed) = guard.remove(&sid) {
+                            removed.pending_cleanup_settlement = None;
                             let _ = removed.settle_without_reopen(Instant::now());
                             let final_settled_us = removed.settled_runtime_us;
                             if let Ok(mut d) = self.destroyed_sessions.write() {
@@ -1681,6 +1743,7 @@ impl FlyProvider {
                     last_billed_at: failed_at,
                     settled_runtime_us: settled_us,
                     unbilled_carry_ms: 0,
+                    pending_cleanup_settlement: None,
                     generation: u64::from(machine_already_deleted),
                     cleanup_only: true,
                     cleanup_nonce: Some(nonce),
@@ -2191,6 +2254,7 @@ impl SandboxProvider for FlyProvider {
                     last_billed_at: now,
                     settled_runtime_us: 0,
                     unbilled_carry_ms: 0,
+                    pending_cleanup_settlement: None,
                     generation: 0,
                     cleanup_only,
                     cleanup_nonce: None,
@@ -2227,6 +2291,7 @@ impl SandboxProvider for FlyProvider {
         if let Ok(mut guard) = self.sessions.write() {
             if let Some(session) = guard.get_mut(sandbox_id) {
                 session.settled_runtime_us = state.settled_runtime_us;
+                session.pending_cleanup_settlement = None;
                 session.generation = state.generation;
                 if state.active {
                     let total_elapsed_us = state
@@ -2257,16 +2322,23 @@ impl SandboxProvider for FlyProvider {
         let guard = self.sessions.read().ok()?;
         let session = guard.get(sandbox_id)?;
         match session.runtime_stopped_at {
-            Some(_) => Some(GpuRuntimeStateSnapshot {
-                created_at_epoch_us: None,
-                settled_runtime_us: session.settled_runtime_us,
-                unbilled_carry_us: session.unsettled_stopped_ms().saturating_mul(1_000),
-                ttl_secs: None,
-                active: false,
-                destroyed: false,
-                generation: session.generation,
-                cpu_memory_confirmed: true,
-            }),
+            Some(_) => {
+                let pending_us = session.pending_cleanup_carry_us();
+                let unsettled_us = session
+                    .unsettled_stopped_ms()
+                    .saturating_mul(1_000)
+                    .saturating_add(pending_us);
+                Some(GpuRuntimeStateSnapshot {
+                    created_at_epoch_us: None,
+                    settled_runtime_us: session.settled_runtime_us.saturating_sub(pending_us),
+                    unbilled_carry_us: unsettled_us,
+                    ttl_secs: None,
+                    active: false,
+                    destroyed: false,
+                    generation: session.generation,
+                    cpu_memory_confirmed: true,
+                })
+            }
             None => {
                 let delta_us = u64::try_from(
                     now.checked_duration_since(session.last_billed_at)
@@ -2818,6 +2890,7 @@ impl SandboxProvider for FlyProvider {
             last_billed_at: ready_at,
             settled_runtime_us: provision_ms.saturating_mul(1_000),
             unbilled_carry_ms: 0,
+            pending_cleanup_settlement: None,
             generation: 0,
             cleanup_only: false,
             cleanup_nonce: None,
@@ -3510,6 +3583,8 @@ impl SandboxProvider for FlyProvider {
             None => ReceiptOutcome::success(),
         };
 
+        let _gate = self.settlement_gate.lock().await;
+        let _ = self.flush_pending_cleanup_for_sandbox(sandbox_id).await;
         let now = Instant::now();
         let is_inactive_state = matches!(state, SandboxState::Stopped | SandboxState::Failed);
         let (metered_ms, active_duration_ms, prior_resources, resolved_resources) = {
@@ -3562,6 +3637,7 @@ impl SandboxProvider for FlyProvider {
                 (if is_destroyed { 0 } else { 1 }, active_ms, prior, next)
             }
         };
+        drop(_gate);
 
         let status_snapshot = SandboxStatus {
             sandbox_id: sandbox_id.to_string(),
@@ -3865,6 +3941,8 @@ impl SandboxProvider for FlyProvider {
             }
         }
 
+        let _gate = self.settlement_gate.lock().await;
+        let _ = self.flush_pending_cleanup_for_sandbox(sandbox_id).await;
         let now = Instant::now();
         let drain_ms = elapsed_ms_at_least_one(started_at, now);
         let (metered_ms, active_duration_ms, prior_drain_resources, drain_resources) = {
@@ -3919,6 +3997,7 @@ impl SandboxProvider for FlyProvider {
                 )
             }
         };
+        drop(_gate);
 
         let status_snapshot = SandboxStatus {
             sandbox_id: sandbox_id.to_string(),
@@ -4140,6 +4219,22 @@ impl SandboxProvider for FlyProvider {
         }
 
         let _gate = self.settlement_gate.lock().await;
+        self.flush_pending_cleanup_for_sandbox(sandbox_id)
+            .await
+            .map_err(|err| {
+                let teardown_ms = elapsed_ms_at_least_one(started_at, Instant::now());
+                self.attach_failure_receipt(
+                    err,
+                    Some(sandbox_id.to_string()),
+                    session.mode,
+                    SandboxOperation::Destroy,
+                    &session.resources,
+                    ReceiptTimings {
+                        teardown_ms: Some(teardown_ms),
+                        ..ReceiptTimings::default()
+                    },
+                )
+            })?;
         let now = Instant::now();
         let teardown_ms = elapsed_ms_at_least_one(started_at, now);
         let (metered_ms, active_duration_ms, destroy_resources) = {
@@ -4244,32 +4339,17 @@ async fn settle_fly_reaper_completion(
     let _gate = settlement_gate.lock().await;
     let bg_sink = bg_sink_lock.read().ok().and_then(|g| g.clone());
     if let Some(sink) = bg_sink {
-        let pending = sessions.read().ok().and_then(|g| {
-            g.get(sid)
-                .filter(|s| {
-                    s.cleanup_only && s.cleanup_nonce == Some(nonce) && s.unsettled_stopped_ms() > 0
-                })
-                .map(|s| (s.mode, s.resources.clone(), s.unsettled_stopped_ms()))
+        let prepared_rcpt = sessions.write().ok().and_then(|mut g| {
+            g.get_mut(sid)
+                .filter(|s| s.cleanup_only && s.cleanup_nonce == Some(nonce))
+                .and_then(|s| s.prepare_or_get_cleanup_receipt(sid, catalog, stopped_now))
         });
-        if let Some((s_mode, s_res, unsettled_ms)) = pending {
-            let rcpt = build_provider_receipt(
-                PROVIDER_ID,
-                BillingModel::Uptime,
-                catalog,
-                Some(sid.to_string()),
-                s_mode,
-                SandboxOperation::Destroy,
-                false,
-                &s_res,
-                unsettled_ms,
-                ReceiptTimings::default(),
-                ReceiptOutcome::success(),
-            );
+        if let Some(rcpt) = prepared_rcpt {
             if sink.emit(&rcpt).await.is_ok() {
                 if let Ok(mut g) = sessions.write() {
                     if let Some(s) = g.get_mut(sid) {
                         if s.cleanup_only && s.cleanup_nonce == Some(nonce) {
-                            let _ = s.settle_without_reopen(stopped_now);
+                            s.pending_cleanup_settlement = None;
                         }
                     }
                 }
@@ -8204,5 +8284,126 @@ mod tests {
             FailureCode::CapabilityUnsatisfied,
             "settled cleanup entry must prune cleanly rather than tripping QuotaExceeded"
         );
+
+        // Part 4: Flaky background sink (e.g. SQLite committed + JSONL failed) replays the EXACT
+        // memoized `receipt_id` on retry, and concurrent `status` overlapping a slow reaper sink
+        // emission waits on `settlement_gate` and emits `0.0` GPU-s without double-billing!
+        struct FlakySlowSink {
+            fail_first: AtomicBool,
+            attempted_ids: Mutex<Vec<String>>,
+            delivered: Mutex<Vec<Receipt>>,
+        }
+        #[async_trait]
+        impl ReceiptSink for FlakySlowSink {
+            async fn emit(&self, receipt: &Receipt) -> Result<(), HourglassError> {
+                self.attempted_ids
+                    .lock()
+                    .unwrap()
+                    .push(receipt.receipt_id.clone());
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                if self.fail_first.swap(false, Ordering::SeqCst) {
+                    return Err(HourglassError::telemetry(FailureCode::InternalError));
+                }
+                self.delivered.lock().unwrap().push(receipt.clone());
+                Ok(())
+            }
+        }
+
+        let srv_flaky = MockServer::start().await;
+        let flaky_del_cnt = Arc::new(AtomicUsize::new(0));
+        Mock::given(method("POST"))
+            .and(path("/v1/apps/hg-flaky-sink/machines"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "fly_flaky_m1",
+                "state": "started",
+                "config": {
+                    "guest": {
+                        "cpus": 4,
+                        "memory_mb": 16384,
+                        "gpus": 1,
+                        "gpu_kind": "a10"
+                    }
+                },
+                "events": []
+            })))
+            .mount(&srv_flaky)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/apps/hg-flaky-sink/machines/fly_flaky_m1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "fly_flaky_m1",
+                "state": "destroyed",
+                "config": {
+                    "guest": {
+                        "cpus": 4,
+                        "memory_mb": 16384,
+                        "gpus": 1,
+                        "gpu_kind": "a10"
+                    }
+                },
+                "events": []
+            })))
+            .mount(&srv_flaky)
+            .await;
+        let flaky_del_hook = Arc::clone(&flaky_del_cnt);
+        Mock::given(method("DELETE"))
+            .and(path("/v1/apps/hg-flaky-sink/machines/fly_flaky_m1"))
+            .respond_with(move |_req: &WireRequest| {
+                let idx = flaky_del_hook.fetch_add(1, Ordering::SeqCst);
+                if idx < 2 {
+                    ResponseTemplate::new(503)
+                } else {
+                    ResponseTemplate::new(200).set_body_json(json!({ "ok": true }))
+                }
+            })
+            .mount(&srv_flaky)
+            .await;
+
+        let flaky_sink = Arc::new(FlakySlowSink {
+            fail_first: AtomicBool::new(true),
+            attempted_ids: Mutex::new(Vec::new()),
+            delivered: Mutex::new(Vec::new()),
+        });
+        let fly_flaky = Arc::new(
+            make_fly_provider(&srv_flaky.uri(), TEST_FLY_CTRL_TOKEN, Some("hg-flaky-sink"))
+                .with_gpu_enabled(true)
+                .with_cleanup_policy(2, 5, 3, 15)
+                .with_max_cleanup_sessions(1),
+        );
+        fly_flaky.attach_background_receipt_sink(Arc::clone(&flaky_sink) as Arc<dyn ReceiptSink>);
+
+        let flaky_create_err = fly_flaky.create(&gpu_req).await.unwrap_err();
+        let flaky_sid = flaky_create_err
+            .receipt()
+            .and_then(|r| r.sandbox_id.clone())
+            .expect("orphan sandbox_id");
+
+        // Poll `status` at t+25ms while the reaper's first `FlakySlowSink::emit` (40ms) is in flight!
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let concurrent_st = fly_flaky
+            .status(&flaky_sid)
+            .await
+            .expect("status during in-flight reaper sink emission");
+        assert_eq!(
+            concurrent_st.receipt.resources.gpu_seconds,
+            Some(0.0),
+            "status overlapping reaper settlement must charge 0.0 GPU-seconds"
+        );
+
+        // Wait for the reaper's failing first `emit` to finish, then trigger create-time replay:
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        let _ = fly_flaky.create(&gpu_req).await.unwrap_err();
+        let attempted = flaky_sink.attempted_ids.lock().unwrap().clone();
+        assert!(
+            attempted.len() >= 2,
+            "expected initial reaper emit + retry replay, got {attempted:?}"
+        );
+        assert_eq!(
+            attempted[0], attempted[1],
+            "retried cleanup settlement MUST preserve the exact memoized receipt_id"
+        );
+        let delivered = flaky_sink.delivered.lock().unwrap().clone();
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].receipt_id, attempted[0]);
     }
 }

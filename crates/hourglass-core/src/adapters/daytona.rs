@@ -232,6 +232,7 @@ struct DaytonaSession {
     accumulated_active_us: u64,
     unbilled_carry_us: u64,
     pending_prior_settlements: Vec<(ResourceSpec, u64)>,
+    pending_cleanup_settlement: Option<(Receipt, u64)>,
     active_since: Option<Instant>,
     last_billed_at: Option<Instant>,
     paused_at: Option<Instant>,
@@ -271,6 +272,7 @@ impl DaytonaSession {
             accumulated_active_us: rt.accumulated_active_us,
             unbilled_carry_us: rt.unbilled_carry_us,
             pending_prior_settlements: Vec::new(),
+            pending_cleanup_settlement: None,
             active_since: rt.active_since,
             last_billed_at: rt.last_billed_at,
             paused_at: rt.paused_at,
@@ -285,6 +287,7 @@ impl DaytonaSession {
         self.accumulated_active_us = rt.accumulated_active_us;
         self.unbilled_carry_us = rt.unbilled_carry_us;
         self.pending_prior_settlements.clear();
+        self.pending_cleanup_settlement = None;
         self.active_since = rt.active_since;
         self.last_billed_at = rt.last_billed_at;
         self.paused_at = rt.paused_at;
@@ -372,6 +375,40 @@ impl DaytonaSession {
         self.active_since.is_some()
             || self.unbilled_carry_us > 0
             || !self.pending_prior_settlements.is_empty()
+            || self.pending_cleanup_settlement.is_some()
+    }
+
+    fn prepare_or_get_cleanup_receipt(
+        &mut self,
+        sandbox_id: &str,
+        catalog: Option<&PricingCatalog>,
+    ) -> Option<Receipt> {
+        if let Some((ref rcpt, _)) = self.pending_cleanup_settlement {
+            return Some(rcpt.clone());
+        }
+        if self.unbilled_carry_us == 0 && self.pending_prior_settlements.is_empty() {
+            return None;
+        }
+        let carry_us = std::mem::take(&mut self.unbilled_carry_us);
+        let prior_segs = std::mem::take(&mut self.pending_prior_settlements);
+        let total_pending_us = prior_segs
+            .iter()
+            .map(|(_, u)| *u)
+            .fold(carry_us, u64::saturating_add);
+        let rcpt = build_daytona_combined_receipt_us(
+            catalog,
+            Some(sandbox_id.to_string()),
+            self.mode,
+            SandboxOperation::Destroy,
+            false,
+            &self.resources,
+            carry_us,
+            prior_segs,
+            ReceiptTimings::default(),
+            ReceiptOutcome::success(),
+        );
+        self.pending_cleanup_settlement = Some((rcpt.clone(), total_pending_us));
+        Some(rcpt)
     }
 
     fn runtime_snapshot(&self, now: Instant) -> GpuRuntimeStateSnapshot {
@@ -380,7 +417,13 @@ impl DaytonaSession {
             .pending_prior_settlements
             .iter()
             .map(|(_, u)| *u)
-            .fold(0u64, u64::saturating_add);
+            .fold(0u64, u64::saturating_add)
+            .saturating_add(
+                self.pending_cleanup_settlement
+                    .as_ref()
+                    .map(|(_, u)| *u)
+                    .unwrap_or(0),
+            );
         SeededDaytonaRuntime {
             accumulated_active_us: self.accumulated_active_us,
             unbilled_carry_us: self.unbilled_carry_us.saturating_add(pending_us),
@@ -400,14 +443,6 @@ fn duration_us_between(start: Instant, end: Instant) -> u64 {
         .map(|d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
         .unwrap_or(0)
 }
-
-type CleanupSettleCandidate = (
-    String,
-    WorkloadMode,
-    ResourceSpec,
-    u64,
-    Vec<(ResourceSpec, u64)>,
-);
 
 /// Daytona [`SandboxProvider`] implementation (`Linux`, `Container`, `Uptime`).
 pub struct DaytonaProvider {
@@ -533,6 +568,38 @@ impl DaytonaProvider {
         self
     }
 
+    async fn flush_pending_cleanup_for_sandbox(
+        &self,
+        sandbox_id: &str,
+    ) -> Result<(), HourglassError> {
+        let bg_sink = self
+            .background_sink
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(sink) = bg_sink else {
+            return Ok(());
+        };
+        let pending = self
+            .sessions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(sandbox_id)
+            .and_then(|s| {
+                s.pending_cleanup_settlement
+                    .as_ref()
+                    .map(|(r, _)| r.clone())
+            });
+        if let Some(rcpt) = pending {
+            sink.emit(&rcpt).await?;
+            let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(s) = guard.get_mut(sandbox_id) {
+                s.pending_cleanup_settlement = None;
+            }
+        }
+        Ok(())
+    }
+
     async fn flush_and_ensure_cleanup_capacity_before_create(
         &self,
         mode: WorkloadMode,
@@ -545,7 +612,7 @@ impl DaytonaProvider {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let candidates: Vec<CleanupSettleCandidate> = {
+        let candidates: Vec<(String, Receipt)> = {
             let mut sessions = self.sessions.write().unwrap_or_else(|e| e.into_inner());
             let mut zero_carry_pruned = Vec::new();
             let mut to_settle = Vec::new();
@@ -556,13 +623,11 @@ impl DaytonaProvider {
                         return false;
                     }
                     if bg_sink.is_some() {
-                        to_settle.push((
-                            k.clone(),
-                            s.mode,
-                            s.resources.clone(),
-                            s.unbilled_carry_us,
-                            s.pending_prior_settlements.clone(),
-                        ));
+                        if let Some(rcpt) =
+                            s.prepare_or_get_cleanup_receipt(k, self.pricing_catalog.as_ref())
+                        {
+                            to_settle.push((k.clone(), rcpt));
+                        }
                     }
                 }
                 true
@@ -579,18 +644,7 @@ impl DaytonaProvider {
         };
 
         if let Some(ref sink) = bg_sink {
-            for (sid, s_mode, s_res, carry_us, prior_segs) in candidates {
-                let rcpt = self.make_combined_receipt_us(
-                    Some(sid.clone()),
-                    s_mode,
-                    SandboxOperation::Destroy,
-                    false,
-                    &s_res,
-                    carry_us,
-                    prior_segs,
-                    ReceiptTimings::default(),
-                    ReceiptOutcome::success(),
-                );
+            for (sid, rcpt) in candidates {
                 if sink.emit(&rcpt).await.is_ok() {
                     let mut sessions = self.sessions.write().unwrap_or_else(|e| e.into_inner());
                     if let Some(removed) = sessions.remove(&sid) {
@@ -941,6 +995,7 @@ impl DaytonaProvider {
                     accumulated_active_us: drain_us.max(1_000),
                     unbilled_carry_us: 0,
                     pending_prior_settlements: Vec::new(),
+                    pending_cleanup_settlement: None,
                     active_since: None,
                     last_billed_at: None,
                     paused_at: Some(now),
@@ -1194,6 +1249,7 @@ impl DaytonaProvider {
                 accumulated_active_us: 0,
                 unbilled_carry_us: 0,
                 pending_prior_settlements: Vec::new(),
+                pending_cleanup_settlement: None,
                 active_since: None,
                 last_billed_at: None,
                 paused_at: Some(now),
@@ -1271,6 +1327,7 @@ impl DaytonaProvider {
             accumulated_active_us: 0,
             unbilled_carry_us: 0,
             pending_prior_settlements: Vec::new(),
+            pending_cleanup_settlement: None,
             active_since: (!is_inactive).then_some(origin),
             last_billed_at: (!is_inactive).then_some(origin),
             paused_at: is_inactive.then_some(now),
@@ -1619,45 +1676,25 @@ impl DaytonaProvider {
                             .unwrap_or_else(|e| e.into_inner())
                             .clone();
                         if let Some(sink) = bg_sink {
-                            let pending_settlement = {
-                                let guard = sessions.read().unwrap_or_else(|e| e.into_inner());
+                            let prepared_rcpt = {
+                                let mut guard = sessions.write().unwrap_or_else(|e| e.into_inner());
                                 guard
-                                    .get(&sandbox_id)
-                                    .filter(|s| {
-                                        s.cleanup_only
-                                            && s.cleanup_nonce == Some(nonce)
-                                            && s.has_unsettled_runtime()
-                                    })
-                                    .map(|s| {
-                                        (
-                                            s.mode,
-                                            s.resources.clone(),
-                                            s.unbilled_carry_us,
-                                            s.pending_prior_settlements.clone(),
+                                    .get_mut(&sandbox_id)
+                                    .filter(|s| s.cleanup_only && s.cleanup_nonce == Some(nonce))
+                                    .and_then(|s| {
+                                        s.prepare_or_get_cleanup_receipt(
+                                            &sandbox_id,
+                                            catalog.as_ref(),
                                         )
                                     })
                             };
-                            if let Some((s_mode, s_res, carry_us, prior_segs)) = pending_settlement
-                            {
-                                let rcpt = build_daytona_combined_receipt_us(
-                                    catalog.as_ref(),
-                                    Some(sandbox_id.clone()),
-                                    s_mode,
-                                    SandboxOperation::Destroy,
-                                    false,
-                                    &s_res,
-                                    carry_us,
-                                    prior_segs,
-                                    ReceiptTimings::default(),
-                                    ReceiptOutcome::success(),
-                                );
+                            if let Some(rcpt) = prepared_rcpt {
                                 if sink.emit(&rcpt).await.is_ok() {
                                     let mut guard =
                                         sessions.write().unwrap_or_else(|e| e.into_inner());
                                     if let Some(s) = guard.get_mut(&sandbox_id) {
                                         if s.cleanup_only && s.cleanup_nonce == Some(nonce) {
-                                            s.unbilled_carry_us = 0;
-                                            s.pending_prior_settlements.clear();
+                                            s.pending_cleanup_settlement = None;
                                         }
                                     }
                                 }
@@ -2423,6 +2460,7 @@ impl SandboxProvider for DaytonaProvider {
                                 accumulated_active_us: metered_us,
                                 unbilled_carry_us: 0,
                                 pending_prior_settlements: Vec::new(),
+                                pending_cleanup_settlement: None,
                                 active_since: (!cursor_inactive).then_some(cleanup_done_at),
                                 last_billed_at: (!cursor_inactive).then_some(cleanup_done_at),
                                 paused_at: cursor_inactive.then_some(paused_ts),
@@ -2484,6 +2522,7 @@ impl SandboxProvider for DaytonaProvider {
                     accumulated_active_us: 0,
                     unbilled_carry_us: 0,
                     pending_prior_settlements: Vec::new(),
+                    pending_cleanup_settlement: None,
                     active_since: (!created_inactive).then_some(now),
                     last_billed_at: (!created_inactive).then_some(now),
                     paused_at: created_inactive.then_some(now),
@@ -3351,6 +3390,8 @@ impl SandboxProvider for DaytonaProvider {
             .filter(|u| !u.is_empty());
         let state = map_daytona_state(parsed.state.as_deref());
         let is_inactive = matches!(state, SandboxState::Stopped | SandboxState::Failed);
+        let _gate = self.settlement_gate.lock().await;
+        let _ = self.flush_pending_cleanup_for_sandbox(sandbox_id).await;
         let now = Instant::now();
         let (
             known_resources,
@@ -3528,6 +3569,7 @@ impl SandboxProvider for DaytonaProvider {
                         accumulated_active_us: 0,
                         unbilled_carry_us: 0,
                         pending_prior_settlements: Vec::new(),
+                        pending_cleanup_settlement: None,
                         active_since: (!is_inactive).then_some(now),
                         last_billed_at: (!is_inactive).then_some(now),
                         paused_at: is_inactive.then_some(now),
@@ -3540,6 +3582,7 @@ impl SandboxProvider for DaytonaProvider {
                 (obs, metered.clone(), metered, 1, 0, Vec::new(), true)
             }
         };
+        drop(_gate);
         if update_fallback {
             if let Some(entry) = self
                 .seeded_fallbacks
@@ -3651,8 +3694,11 @@ impl SandboxProvider for DaytonaProvider {
         }
         let _ = response.bytes().await;
         let drain_ms = elapsed_ms(started).max(1);
+        let _gate = self.settlement_gate.lock().await;
+        let _ = self.flush_pending_cleanup_for_sandbox(sandbox_id).await;
         let (settled_spec, active_duration_ms, metered_us, prior_segments) =
             self.pause_session_on_drain(sandbox_id, drain_ms, &resources_spec);
+        drop(_gate);
         let status_out = SandboxStatus {
             sandbox_id: sandbox_id.to_string(),
             provider_id: PROVIDER_ID.to_string(),
@@ -3746,6 +3792,17 @@ impl SandboxProvider for DaytonaProvider {
             let _ = response.bytes().await;
             let teardown_ms = elapsed_ms(started).max(1);
             let _gate = self.settlement_gate.lock().await;
+            self.flush_pending_cleanup_for_sandbox(sandbox_id)
+                .await
+                .map_err(|err| {
+                    self.attach_failure_receipt(
+                        err,
+                        Some(sandbox_id.to_string()),
+                        mode,
+                        SandboxOperation::Destroy,
+                        &resources_spec,
+                    )
+                })?;
             let (settled_spec, metered_us, prior_segments) =
                 self.finish_session_teardown_us(sandbox_id, 0, &resources_spec);
             drop(_gate);
@@ -3874,6 +3931,17 @@ impl SandboxProvider for DaytonaProvider {
 
         let teardown_ms = elapsed_ms(started).max(1);
         let _gate = self.settlement_gate.lock().await;
+        self.flush_pending_cleanup_for_sandbox(sandbox_id)
+            .await
+            .map_err(|err| {
+                self.attach_failure_receipt(
+                    err,
+                    Some(sandbox_id.to_string()),
+                    mode,
+                    SandboxOperation::Destroy,
+                    &resources_spec,
+                )
+            })?;
         let (settled_spec, metered_us, prior_segments) =
             self.finish_session_teardown_us(sandbox_id, teardown_ms, &resources_spec);
         drop(_gate);
