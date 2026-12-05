@@ -61,6 +61,9 @@ function createFakeModalClient({ pollSequence = [null, 137], throwOnCreate = fal
             };
           },
           async terminate() {},
+          async wait() {
+            return new Promise(() => {});
+          },
           async poll() {
             const val = pollSequence[Math.min(pollIdx, pollSequence.length - 1)];
             pollIdx += 1;
@@ -133,22 +136,29 @@ function makeBridgeClient(driverOpts) {
   };
 }
 
-test("sandbox creation converts requested vCPUs to Modal physical cores", async (t) => {
+test("sandbox creation converts requested vCPUs to Modal physical cores and forwards validated GPU specs", async (t) => {
   const modalClient = createFakeModalClient();
   const create = t.mock.method(modalClient.sandboxes, "create");
   const driver = createModalBridgeDriver({ modalClient });
 
-  for (const [request, expectedCores] of [
-    [{}, 0.5],
-    [{ vcpu: 1 }, 0.5],
-    [{ vcpu: 0.5 }, 0.25],
-    [{ mode: "worker", vcpu: 4 }, 2],
-    [{ vcpu: 0 }, 0.5],
+  for (const [request, expectedCores, expectedGpu] of [
+    [{}, 0.5, undefined],
+    [{ vcpu: 1 }, 0.5, undefined],
+    [{ vcpu: 0.5 }, 0.25, undefined],
+    [{ mode: "worker", vcpu: 4, gpu: "h100:2" }, 2, "H100:2"],
+    [{ vcpu: 2, gpu: "a100-80gb:1" }, 1, "A100-80GB"],
+    [{ vcpu: 0 }, 0.5, undefined],
   ]) {
     await driver.createSandbox(request);
     const options = create.mock.calls.at(-1).arguments[2];
     assert.equal(options.cpu, expectedCores, JSON.stringify(request));
+    assert.equal(options.gpu, expectedGpu, JSON.stringify(request));
   }
+
+  await assert.rejects(
+    () => driver.createSandbox({ vcpu: 2, gpu: "UNKNOWN-GPU:99" }),
+    (err) => err.status === 400 && err.code === "capability_unsatisfied",
+  );
 });
 
 test("Modal bridge enforces Bearer auth, /workspace confinement, SSE exec, and async gVisor null->137 teardown convergence", async () => {
@@ -267,4 +277,370 @@ test("Modal bridge fails closed when poll() never converges and scrubs upstream 
   assert.equal(resp.status, 502);
   const raw = await resp.text();
   assert.ok(!raw.includes(CANARY_MODAL_SECRET), "canary secret must never leak");
+});
+
+test("Modal bridge latches early exit duration continuously before delayed status or destroy", async () => {
+  for (const useWait of [true, false]) {
+    const createdMono = performance.now();
+    const modalClient = {
+      apps: { async fromName(name) { return { appId: `ap_${name}` }; } },
+      images: { fromRegistry(tag) { return { tag }; } },
+      sandboxes: {
+        async create() {
+          const sb = {
+            sandboxId: useWait ? "sb-early-wait" : "sb-early-poll",
+            async exec() {
+              return {
+                stdout: { async readText() { return ""; } },
+                stderr: { async readText() { return ""; } },
+                async wait() { return 0; },
+              };
+            },
+            async terminate() {},
+            async poll() {
+              return performance.now() - createdMono >= 20 ? 0 : null;
+            },
+            detach() {},
+          };
+          if (useWait) {
+            sb.wait = () => new Promise((r) => setTimeout(() => r(0), 20));
+          }
+          return sb;
+        },
+      },
+    };
+    const driver = createModalBridgeDriver({ modalClient });
+    const created = await driver.createSandbox({ mode: "worker", gpu: "H100:2" });
+    await new Promise((r) => setTimeout(r, 140));
+    const st = await driver.getStatus(created.id);
+    assert.equal(st.status, "stopped");
+    assert.equal(st.exit_code, 0);
+    assert.ok(
+      st.active_duration_ms < 65,
+      `expected early 20ms exit duration <65ms (useWait=${useWait}), got ${st.active_duration_ms}ms`,
+    );
+    const del = await driver.destroySandbox(created.id);
+    assert.ok(
+      del.active_duration_ms < 65,
+      `expected destroy active_duration_ms <65ms (useWait=${useWait}), got ${del.active_duration_ms}ms`,
+    );
+  }
+});
+
+test("Modal bridge propagates frozen active_duration_ms when exec fails on an early-exited sandbox", async () => {
+  const createdMono = performance.now();
+  const modalClient = {
+    apps: { async fromName(name) { return { appId: `ap_${name}` }; } },
+    images: { fromRegistry(tag) { return { tag }; } },
+    sandboxes: {
+      async create() {
+        return {
+          sandboxId: "sb-early-exec-502",
+          async exec() {
+            throw new Error(`Modal sandbox exited early (${CANARY_MODAL_SECRET})`);
+          },
+          async terminate() {},
+          async poll() {
+            return performance.now() - createdMono >= 20 ? 1 : null;
+          },
+          wait: () => new Promise((r) => setTimeout(() => r(1), 20)),
+          detach() {},
+        };
+      },
+    },
+  };
+  const driver = createModalBridgeDriver({ modalClient });
+  const listener = createModalBridgeRequestListener({ driver, apiKey: TEST_BRIDGE_KEY });
+  const call = async (path, init = {}) => {
+    const reqChunks = init.body ? [Buffer.from(init.body)] : [];
+    const req = Object.assign(
+      (async function* () {
+        for (const c of reqChunks) yield c;
+      })(),
+      { method: init.method || "GET", url: path, headers: init.headers || {} },
+    );
+    let status = 200;
+    const outChunks = [];
+    const res = {
+      writeHead(s) { status = s; },
+      write(c) { outChunks.push(Buffer.from(c)); },
+      end(c) { if (c) outChunks.push(Buffer.from(c)); },
+    };
+    await listener(req, res);
+    return { status, text: async () => Buffer.concat(outChunks).toString("utf8") };
+  };
+
+  const headers = {
+    authorization: `Bearer ${TEST_BRIDGE_KEY}`,
+    "content-type": "application/json",
+  };
+  await call("/v1/sandbox", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ mode: "command", gpu: "H100" }),
+  });
+  await new Promise((r) => setTimeout(r, 140));
+  const execResp = await call("/v1/sandbox/sb-early-exec-502/exec", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ argv: ["nvidia-smi"] }),
+  });
+  assert.equal(execResp.status, 502);
+  const raw = await execResp.text();
+  assert.ok(!raw.includes(CANARY_MODAL_SECRET), "canary secret must never leak");
+  const parsed = JSON.parse(raw);
+  assert.equal(parsed.sandbox_stopped, true);
+  assert.ok(
+    parsed.active_duration_ms < 65,
+    `expected frozen active_duration_ms <65ms on stopped exec 502, got ${parsed.active_duration_ms}ms`,
+  );
+});
+
+test("Modal bridge falls back to poll() exit watcher when sb.wait() rejects transiently", async () => {
+  const createdMono = performance.now();
+  const modalClient = {
+    apps: { async fromName(name) { return { appId: `ap_${name}` }; } },
+    images: { fromRegistry(tag) { return { tag }; } },
+    sandboxes: {
+      async create() {
+        return {
+          sandboxId: "sb-wait-reject-fallback",
+          async exec() {
+            return {
+              stdout: { async readText() { return ""; } },
+              stderr: { async readText() { return ""; } },
+              async wait() { return 0; },
+            };
+          },
+          async terminate() {},
+          async poll() {
+            return performance.now() - createdMono >= 20 ? 0 : null;
+          },
+          async wait() {
+            throw new Error("transient gRPC stream reset");
+          },
+          detach() {},
+        };
+      },
+    },
+  };
+  const driver = createModalBridgeDriver({ modalClient });
+  const created = await driver.createSandbox({ mode: "worker", gpu: "H100" });
+  await new Promise((r) => setTimeout(r, 160));
+  const st = await driver.getStatus(created.id);
+  assert.equal(st.status, "stopped");
+  assert.ok(
+    st.active_duration_ms < 65,
+    `expected poll() fallback to latch 20ms exit (<65ms) after wait() rejection, got ${st.active_duration_ms}ms`,
+  );
+});
+
+test("Modal bridge rearms poll() exit watcher when destroySandbox fails before confirmation", async () => {
+  let createdMono = 0;
+  let terminateAttempt = 0;
+  let detached = false;
+  const modalClient = {
+    apps: { async fromName(name) { return { appId: `ap_${name}` }; } },
+    images: { fromRegistry(tag) { return { tag }; } },
+    sandboxes: {
+      async create() {
+        createdMono = performance.now();
+        return {
+          sandboxId: "sb-failed-teardown-rearm",
+          async exec() {
+            return {
+              stdout: { async readText() { return ""; } },
+              stderr: { async readText() { return ""; } },
+              async wait() { return 0; },
+            };
+          },
+          async terminate() {
+            terminateAttempt += 1;
+            if (terminateAttempt === 1) {
+              throw new Error("transient terminate RPC error");
+            }
+          },
+          async poll() {
+            return performance.now() - createdMono >= 45 ? 137 : null;
+          },
+          detach() {
+            detached = true;
+          },
+        };
+      },
+    },
+  };
+  const driver = createModalBridgeDriver({
+    modalClient,
+    teardownPollAttempts: 2,
+    teardownPollIntervalMs: 5,
+  });
+  const created = await driver.createSandbox({ mode: "worker", gpu: "H100" });
+
+  // 1st teardown fails in terminate(); 2nd teardown fails confirmation (<45ms). Neither may detach
+  // or permanently disable background exit latching!
+  await assert.rejects(() => driver.destroySandbox(created.id));
+  await assert.rejects(() => driver.destroySandbox(created.id), {
+    status: 502,
+    code: "teardown_unconfirmed",
+  });
+  assert.equal(detached, false, "unconfirmed teardown must not detach live sandbox streams");
+
+  // Sandbox exits at ~45ms; wait 180ms before checking status & retrying destroy.
+  await new Promise((r) => setTimeout(r, 180));
+  const st = await driver.getStatus(created.id);
+  assert.equal(st.status, "stopped");
+  assert.ok(
+    st.active_duration_ms < 90,
+    `expected rearmed poll() watcher to latch ~45ms stop (<90ms), got ${st.active_duration_ms}ms`,
+  );
+  const destroyed = await driver.destroySandbox(created.id);
+  assert.equal(destroyed.destroyed, true);
+  assert.equal(detached, true);
+  assert.ok(destroyed.active_duration_ms < 90);
+});
+
+test("Modal bridge getStatus never regresses stopped->running when an older in-flight poll() resolves null", async () => {
+  let resolveWait;
+  let resolveSlowPoll;
+  let pollCalls = 0;
+  const modalClient = {
+    apps: { async fromName(name) { return { appId: `ap_${name}` }; } },
+    images: { fromRegistry(tag) { return { tag }; } },
+    sandboxes: {
+      async create() {
+        return {
+          sandboxId: "sb-stale-poll-race",
+          async exec() {
+            return {
+              stdout: { async readText() { return ""; } },
+              stderr: { async readText() { return ""; } },
+              async wait() { return 0; },
+            };
+          },
+          async terminate() {},
+          async poll() {
+            pollCalls += 1;
+            if (pollCalls === 1) {
+              return new Promise((r) => {
+                resolveSlowPoll = r;
+              });
+            }
+            return 0;
+          },
+          async wait() {
+            return new Promise((r) => {
+              resolveWait = r;
+            });
+          },
+          detach() {},
+        };
+      },
+    },
+  };
+  const driver = createModalBridgeDriver({ modalClient });
+  const created = await driver.createSandbox({ mode: "worker", gpu: "H100" });
+
+  // Start status #1 whose `sb.poll()` hangs before sandbox exit.
+  const staleStatusPromise = driver.getStatus(created.id);
+  await new Promise((r) => setTimeout(r, 10));
+
+  // Sandbox exits (`sb.wait()` resolves `0`), and status #2 sees `stopped`.
+  resolveWait(0);
+  await new Promise((r) => setTimeout(r, 10));
+  const freshStatus = await driver.getStatus(created.id);
+  assert.equal(freshStatus.status, "stopped");
+  assert.equal(freshStatus.exit_code, 0);
+
+  // Now the older in-flight `sb.poll()` resolves `null`; status #1 must STILL report `stopped`!
+  resolveSlowPoll(null);
+  const staleStatus = await staleStatusPromise;
+  assert.equal(staleStatus.status, "stopped");
+  assert.equal(staleStatus.exit_code, 0);
+});
+
+test("modal-node bridge distinguishes mid-exec sandbox termination from already-stopped exec", async () => {
+  let resolveSandboxWait;
+  let sandboxExitCode = null;
+  const modalClient = {
+    apps: { async fromName() { return { appId: "ap_exec_stop" }; } },
+    images: { fromRegistry(t) { return { t }; } },
+    sandboxes: {
+      async create() {
+        return {
+          sandboxId: "sb-modal-mid-exec-stop",
+          async exec() {
+            if (sandboxExitCode !== null) {
+              throw new Error("sandbox already terminated");
+            }
+            return {
+              stdout: { async readText() { return ""; } },
+              stderr: { async readText() { return ""; } },
+              async wait() {
+                await new Promise((r) => setTimeout(r, 75));
+                sandboxExitCode = 137;
+                resolveSandboxWait?.(137);
+                throw new Error("sandbox terminated during exec");
+              },
+            };
+          },
+          async terminate() {},
+          async poll() { return sandboxExitCode; },
+          async wait() {
+            return new Promise((r) => {
+              resolveSandboxWait = r;
+            });
+          },
+          detach() {},
+        };
+      },
+    },
+  };
+  const driver = createModalBridgeDriver({ modalClient });
+  const server = createModalBridgeHttpServer({ driver, apiKey: TEST_BRIDGE_KEY });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    const createRes = await fetch(`${base}/v1/sandbox`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${TEST_BRIDGE_KEY}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ mode: "command", gpu: "H100" }),
+    });
+    const created = await createRes.json();
+
+    // 1. Mid-exec termination (~75ms): reports `sandbox_stopped: true` AND `exec_ms >= 60`!
+    const midStopRes = await fetch(`${base}/v1/sandbox/${created.id}/exec`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${TEST_BRIDGE_KEY}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ argv: ["sleep", "10"] }),
+    });
+    assert.equal(midStopRes.status, 502);
+    const midStopBody = await midStopRes.json();
+    assert.equal(midStopBody.sandbox_stopped, true);
+    assert.ok(midStopBody.exec_ms >= 60, `expected exec_ms >= 60, got ${midStopBody.exec_ms}`);
+    assert.ok(midStopBody.active_duration_ms >= midStopBody.exec_ms);
+
+    // 2. Subsequent exec on the already-stopped sandbox reports `exec_ms: 0`!
+    const postStopRes = await fetch(`${base}/v1/sandbox/${created.id}/exec`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${TEST_BRIDGE_KEY}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ argv: ["echo", "dead"] }),
+    });
+    assert.equal(postStopRes.status, 502);
+    const postStopBody = await postStopRes.json();
+    assert.equal(postStopBody.sandbox_stopped, true);
+    assert.equal(postStopBody.exec_ms, 0);
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
 });

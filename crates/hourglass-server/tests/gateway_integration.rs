@@ -236,10 +236,30 @@ async fn openapi_parity_and_live_schema_validation() {
             snapshot_pause_supported: false,
             command_mode: true,
             worker_mode: true,
+            gpu_models: Vec::new(),
+            max_gpus: 0,
         },
         BillingModel::ActiveCpu,
     ));
-    let (service, ledger) = make_test_service_with_providers(vec![docker_fake, cf_fake]);
+    let modal_fake: Arc<dyn SandboxProvider> = Arc::new(FakeSandboxProvider::with_capabilities(
+        CapabilityDescriptor {
+            provider_id: "modal".to_string(),
+            os_environment: OsEnvironment::Linux,
+            isolation_tier: IsolationTier::GVisor,
+            egress_modes: vec![EgressCapability::None, EgressCapability::Full],
+            secret_proxy_supported: false,
+            zero_ambient_credentials: true,
+            warm_pool_supported: true,
+            snapshot_pause_supported: true,
+            command_mode: true,
+            worker_mode: true,
+            gpu_models: vec!["A10G".to_string(), "H100".to_string(), "B200".to_string()],
+            max_gpus: 8,
+        },
+        BillingModel::ActiveCpu,
+    ));
+    let (service, ledger) =
+        make_test_service_with_providers(vec![docker_fake, cf_fake, modal_fake]);
     let (base_url, server_task) =
         spawn_test_gateway(service, GatewayAuthConfig::unauthenticated()).await;
     let client = reqwest::Client::new();
@@ -290,8 +310,20 @@ async fn openapi_parity_and_live_schema_validation() {
     );
     let typed_providers: ProvidersListResponse =
         serde_json::from_value(providers_val).expect("deserialize ProvidersListResponse");
-    assert_eq!(typed_providers.providers.len(), 2);
-    assert_eq!(typed_providers.pricing_catalog_version, "2026.12.2");
+    assert_eq!(typed_providers.providers.len(), 3);
+    assert_eq!(typed_providers.pricing_catalog_version, "2026.12.3");
+    let modal_info = typed_providers
+        .providers
+        .iter()
+        .find(|p| p.provider_id == "modal")
+        .expect("modal provider entry");
+    assert_eq!(modal_info.capabilities.max_gpus, 8);
+    assert!(modal_info
+        .rate_card
+        .as_ref()
+        .expect("modal rate card")
+        .gpu_rates
+        .contains_key("H100"));
 
     let create_resp = client
         .post(format!("{base_url}/v1/sandboxes"))
@@ -375,6 +407,71 @@ async fn openapi_parity_and_live_schema_validation() {
         "SandboxStatusEnvelope (resources + peak_memory_mb Some)",
     );
 
+    // Validate GPU `POST /v1/sandboxes` (Capability Gate skipping CPU-only docker/cloudflare to select modal),
+    // GPU `ReceiptResources` (`gpu_model`, `gpu_count`, `gpu_seconds`), and `SandboxStatus.resources.gpu`!
+    let gpu_create_resp = client
+        .post(format!("{base_url}/v1/sandboxes"))
+        .json(&json!({
+            "mode": "command",
+            "image": "nvidia/cuda:12.6.0-base-ubuntu24.04",
+            "resources": {
+                "vcpu": 4.0,
+                "memory_mb": 16384,
+                "gpu": { "model": "H100", "count": 2, "min_vram_gb": 80 }
+            },
+            "strategy": {
+                "type": "fallback_chain",
+                "providers": ["docker", "cloudflare", "modal"]
+            }
+        }))
+        .send()
+        .await
+        .expect("POST /v1/sandboxes with GPU");
+    assert_eq!(gpu_create_resp.status(), 201);
+    let gpu_create_val: Value = gpu_create_resp.json().await.unwrap();
+    assert_matches_openapi_schema(
+        &parsed_doc,
+        &json!({ "$ref": "#/components/schemas/SandboxHandleEnvelope" }),
+        &gpu_create_val,
+        "POST /v1/sandboxes (GPU)",
+    );
+    assert_eq!(gpu_create_val["data"]["provider_id"], "modal");
+    assert_eq!(gpu_create_val["receipt"]["resources"]["gpu_model"], "H100");
+    assert_eq!(gpu_create_val["receipt"]["resources"]["gpu_count"], 2);
+    assert!(
+        gpu_create_val["receipt"]["resources"]["gpu_seconds"]
+            .as_f64()
+            .unwrap()
+            > 0.0
+    );
+
+    let gpu_sbx_id = gpu_create_val["data"]["sandbox_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let gpu_status_val: Value = client
+        .get(format!("{base_url}/v1/sandboxes/{gpu_sbx_id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_matches_openapi_schema(
+        &parsed_doc,
+        &json!({ "$ref": "#/components/schemas/SandboxStatusEnvelope" }),
+        &gpu_status_val,
+        "GET /v1/sandboxes/{id} (GPU)",
+    );
+    assert_eq!(
+        gpu_status_val["data"]["resources"]["gpu"]["model"],
+        json!("H100")
+    );
+    assert_eq!(
+        gpu_status_val["data"]["resources"]["gpu"]["count"],
+        json!(2)
+    );
+
     let stats_val: Value = client
         .get(format!("{base_url}/v1/stats"))
         .send()
@@ -390,6 +487,13 @@ async fn openapi_parity_and_live_schema_validation() {
         "GET /v1/stats",
     );
     assert_eq!(stats_val["summaries"][0]["max_peak_memory_mb"], json!(384));
+    let modal_stats = stats_val["summaries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["provider"] == "modal")
+        .expect("modal stats summary");
+    assert!(modal_stats["total_gpu_seconds"].as_f64().unwrap() > 0.0);
 
     server_task.abort();
 }
@@ -1260,6 +1364,413 @@ async fn cloudflare_provider_sse_and_midstream_error_scrubbing() {
     assert_eq!(parsed_err.failure_code, FailureCode::ExecTimeout);
     assert_eq!(parsed_err.diagnostic_step, DiagnosticStep::Exec);
     assert!(parsed_err.receipt.is_some());
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn modal_gpu_sse_midstream_error_records_elapsed_gpu_seconds_and_sku_cost() {
+    use hourglass_core::adapters::modal::ModalProvider;
+    use hourglass_core::{EnvConfigCredentialSource, GpuSpec, ResourceSpec};
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let canary = DEFAULT_CANARY_SECRET;
+    let bridge = MockServer::start().await;
+    let bridge_key = "modal_bridge_secret_999";
+
+    Mock::given(method("POST"))
+        .and(path("/v1/sandbox"))
+        .and(header("authorization", format!("Bearer {bridge_key}")))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": "sb_modal_sse_gpu_01",
+            "status": "running",
+            "cold_start": true,
+            "provision_ms": 200
+        })))
+        .mount(&bridge)
+        .await;
+
+    let sse_err = format!(
+        "event: stdout\ndata: {{\"data_b64\":\"{}\"}}\n\nevent: error\ndata: {{\"error\":\"gpu kernel failure {canary}\"}}\n\n",
+        BASE64_STANDARD.encode(b"step 1\n")
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/sandbox/sb_modal_sse_gpu_01/exec"))
+        .and(header("accept", "text/event-stream"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(60))
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse_err),
+        )
+        .up_to_n_times(1)
+        .mount(&bridge)
+        .await;
+
+    // Pre-header SDK execution failure (`modal-node` runs `sandbox.exec`, throws after 65ms,
+    // and returns HTTP 500 JSON before SSE headers are sent):
+    Mock::given(method("POST"))
+        .and(path("/v1/sandbox/sb_modal_sse_gpu_01/exec"))
+        .and(header("accept", "text/event-stream"))
+        .respond_with(
+            ResponseTemplate::new(500)
+                .set_delay(Duration::from_millis(65))
+                .set_body_json(json!({
+                    "error": format!("modal sdk post-start failure {canary}")
+                })),
+        )
+        .up_to_n_times(1)
+        .mount(&bridge)
+        .await;
+
+    let mut cfg = HourglassConfig::default();
+    cfg.providers.modal.enabled = true;
+    cfg.default_strategy = hourglass_core::RoutingStrategySpec::Explicit {
+        provider: "modal".to_string(),
+    };
+    let cred_source = Arc::new(
+        EnvConfigCredentialSource::with_env_map(
+            cfg.clone(),
+            BTreeMap::from([
+                ("MODAL_SANDBOX_URL".to_string(), bridge.uri()),
+                ("MODAL_SANDBOX_API_KEY".to_string(), bridge_key.to_string()),
+            ]),
+        )
+        .unwrap(),
+    );
+    let catalog = PricingCatalog::builtin().unwrap();
+    let modal = Arc::new(ModalProvider::new(cred_source).with_pricing_catalog(catalog.clone()));
+    let ledger = Arc::new(LocalLedgerSink::in_memory().unwrap());
+    let service = Arc::new(
+        GatewayService::with_ledger_and_providers(
+            cfg,
+            catalog,
+            vec![Arc::clone(&modal) as Arc<dyn SandboxProvider>],
+            Arc::clone(&ledger),
+        )
+        .unwrap()
+        .with_streaming_backend("modal", modal),
+    );
+
+    let (base_url, server_task) =
+        spawn_test_gateway(service, GatewayAuthConfig::unauthenticated()).await;
+    let client = reqwest::Client::new();
+
+    let mut create_req = CreateSandboxApiRequest::command("nvidia/cuda:12.6.0-base-ubuntu24.04");
+    create_req.resources = ResourceSpec::new(8.0, 32_768).with_gpu(GpuSpec::new("H100", 2));
+    let created: OutcomeEnvelope<SandboxHandle> = client
+        .post(format!("{base_url}/v1/sandboxes"))
+        .json(&create_req)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created.data.sandbox_id, "sb_modal_sse_gpu_01");
+
+    let err_sse_text = client
+        .post(format!("{base_url}/v1/sandboxes/sb_modal_sse_gpu_01/exec"))
+        .header(reqwest::header::ACCEPT, "text/event-stream")
+        .json(&json!({ "argv": ["python3", "train.py"] }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!err_sse_text.contains(canary));
+    assert!(!err_sse_text.contains(bridge_key));
+
+    let mut buf = err_sse_text;
+    let frames = drain_complete_sse_frames(&mut buf);
+    assert!(
+        frames.iter().any(|f| f.event == "stdout"),
+        "expected initial stdout frame before mid-stream error"
+    );
+    let err_frame = frames
+        .iter()
+        .find(|f| f.event == "error")
+        .expect("mid-stream error SSE frame");
+    let parsed_err: ApiErrorResponse = serde_json::from_str(&err_frame.data).unwrap();
+    assert_eq!(parsed_err.failure_code, FailureCode::Provider5xx);
+    let rcpt = parsed_err
+        .receipt
+        .expect("enriched mid-stream GPU error receipt");
+    assert!(!rcpt.outcome.ok);
+    assert_eq!(rcpt.outcome.failure_code, Some(FailureCode::Provider5xx));
+    assert_eq!(rcpt.resources.vcpu, 8.0);
+    assert_eq!(rcpt.resources.memory_mb, 32_768);
+    assert_eq!(rcpt.resources.gpu_model.as_deref(), Some("H100"));
+    assert_eq!(rcpt.resources.gpu_count, Some(2));
+    assert!(
+        rcpt.resources.gpu_seconds.unwrap_or(0.0) > 0.0,
+        "expected non-zero elapsed gpu_seconds on mid-stream SSE error, got {:?}",
+        rcpt.resources.gpu_seconds
+    );
+    assert!(
+        rcpt.cost.catalog_estimated_cost_usd > 0.0,
+        "expected non-zero H100 catalog cost on mid-stream SSE error, got {}",
+        rcpt.cost.catalog_estimated_cost_usd
+    );
+
+    // 2. Pre-header HTTP 500 failure after 65ms of `modal-node` guest execution (`emit_stream_failure_receipt` path)
+    //    must preserve elapsed `exec_ms`, `gpu_seconds > 0.0`, and H100 catalog cost!
+    let pre_hdr_resp = client
+        .post(format!("{base_url}/v1/sandboxes/sb_modal_sse_gpu_01/exec"))
+        .header(reqwest::header::ACCEPT, "text/event-stream")
+        .json(&json!({ "argv": ["python3", "crash_before_headers.py"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pre_hdr_resp.status(), 502);
+    let pre_hdr_body = pre_hdr_resp.text().await.unwrap();
+    assert!(!pre_hdr_body.contains(canary));
+    let pre_hdr_err: ApiErrorResponse = serde_json::from_str(&pre_hdr_body).unwrap();
+    let pre_hdr_rcpt = pre_hdr_err
+        .receipt
+        .expect("pre-header execution failure receipt");
+    assert!(!pre_hdr_rcpt.outcome.ok);
+    assert!(pre_hdr_rcpt.timings.exec_ms.unwrap_or(0) >= 50);
+    assert_eq!(pre_hdr_rcpt.resources.gpu_model.as_deref(), Some("H100"));
+    assert_eq!(pre_hdr_rcpt.resources.gpu_count, Some(2));
+    assert!(pre_hdr_rcpt.resources.gpu_seconds.unwrap_or(0.0) >= 0.1);
+    assert!(pre_hdr_rcpt.cost.catalog_estimated_cost_usd > 0.0);
+
+    // 3. Pre-execution validation failure (`argv: []`) must preserve zero usage (`gpu_seconds == 0.0`).
+    let val_resp = client
+        .post(format!("{base_url}/v1/sandboxes/sb_modal_sse_gpu_01/exec"))
+        .header(reqwest::header::ACCEPT, "text/event-stream")
+        .json(&json!({ "argv": [] }))
+        .send()
+        .await
+        .unwrap();
+    let val_err: ApiErrorResponse = val_resp.json().await.unwrap();
+    let val_rcpt = val_err.receipt.expect("validation failure receipt");
+    assert_eq!(val_rcpt.resources.gpu_seconds, Some(0.0));
+    assert_eq!(val_rcpt.cost.catalog_estimated_cost_usd, 0.0);
+
+    // 4. Client disconnect mid-SSE stream still emits a metered `Exec` receipt (`ok == false`)
+    //    to the ledger without losing allocated GPU usage.
+    let multi_chunk_line = format!(
+        "event: stdout\ndata: {}\n\n",
+        json!({ "data_b64": BASE64_STANDARD.encode("x".repeat(32_768)) })
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/sandbox/sb_modal_sse_gpu_01/exec"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_delay(Duration::from_millis(35))
+                .set_body_string(multi_chunk_line.repeat(8)),
+        )
+        .up_to_n_times(1)
+        .mount(&bridge)
+        .await;
+
+    let before_count = ledger
+        .list_receipts(&hourglass_core::telemetry::ReceiptFilter::new())
+        .unwrap()
+        .len();
+    {
+        let mut disc_resp = client
+            .post(format!("{base_url}/v1/sandboxes/sb_modal_sse_gpu_01/exec"))
+            .header(reqwest::header::ACCEPT, "text/event-stream")
+            .json(&json!({ "argv": ["python3", "disconnect_mid_stream.py"] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(disc_resp.status(), 200);
+        // Read first chunk then drop `disc_resp` before draining the receipt frame!
+        let _first = disc_resp.chunk().await.unwrap();
+        drop(disc_resp);
+    }
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let after_receipts = ledger
+        .list_receipts(&hourglass_core::telemetry::ReceiptFilter::new())
+        .unwrap();
+    assert!(
+        after_receipts.len() > before_count,
+        "client disconnect during SSE exec must still record an Exec receipt in ledger"
+    );
+    let last_rcpt = after_receipts.last().unwrap();
+    assert_eq!(last_rcpt.operation, SandboxOperation::Exec);
+    assert!(
+        last_rcpt.resources.gpu_seconds.unwrap_or(0.0) >= 0.05,
+        "disconnected SSE exec receipt must record elapsed GPU-seconds, got {:?}",
+        last_rcpt.resources.gpu_seconds
+    );
+
+    // 5. SSE `exec` 502 on an already-stopped Modal sandbox preserves zero compute usage
+    //    (`vcpu_seconds == 0.0`, `memory_gb_seconds == 0.0`) rather than charging request latency.
+    Mock::given(method("POST"))
+        .and(path("/v1/sandbox/sb_modal_sse_gpu_01/exec"))
+        .respond_with(
+            ResponseTemplate::new(502)
+                .set_delay(Duration::from_millis(50))
+                .set_body_json(json!({
+                    "error": "provider_5xx",
+                    "failure_code": "provider_5xx",
+                    "diagnostic_step": "exec",
+                    "sandbox_stopped": true,
+                    "active_duration_ms": 10
+                })),
+        )
+        .up_to_n_times(1)
+        .mount(&bridge)
+        .await;
+    let stopped_sse_resp = client
+        .post(format!("{base_url}/v1/sandboxes/sb_modal_sse_gpu_01/exec"))
+        .header(reqwest::header::ACCEPT, "text/event-stream")
+        .json(&json!({ "argv": ["python3", "after_stop.py"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stopped_sse_resp.status(), 502);
+    let stopped_sse_err: ApiErrorResponse = stopped_sse_resp.json().await.unwrap();
+    let stopped_sse_rcpt = stopped_sse_err.receipt.expect("stopped SSE 502 receipt");
+    assert_eq!(stopped_sse_rcpt.resources.vcpu_seconds, 0.0);
+    assert_eq!(stopped_sse_rcpt.resources.memory_gb_seconds, 0.0);
+    assert_eq!(stopped_sse_rcpt.resources.gpu_seconds, Some(0.0));
+    assert_eq!(stopped_sse_rcpt.cost.catalog_estimated_cost_usd, 0.0);
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn daytona_gateway_recovers_and_tears_down_unconfirmed_gpu_mismatch_orphan() {
+    use hourglass_core::adapters::daytona::DaytonaProvider;
+    use hourglass_core::{EnvConfigCredentialSource, GpuSpec, ResourceSpec};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use wiremock::matchers::{bearer_token, method, path};
+    use wiremock::{Mock, MockServer, Request as WireRequest, ResponseTemplate};
+
+    const DTN_KEY: &str = "dtn_gw_orphan_secret_88";
+    let upstream = MockServer::start().await;
+    let delete_calls = Arc::new(AtomicUsize::new(0));
+
+    Mock::given(method("POST"))
+        .and(path("/api/sandbox"))
+        .and(bearer_token(DTN_KEY))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": "dtn_gw_orphan_01",
+            "state": "started",
+            "cpu": 8.0,
+            "memory": 32.0,
+            "gpu": 1,
+            "gpuType": ["H100"]
+        })))
+        .mount(&upstream)
+        .await;
+
+    let del_counter = Arc::clone(&delete_calls);
+    Mock::given(method("DELETE"))
+        .and(path("/api/sandbox/dtn_gw_orphan_01"))
+        .and(bearer_token(DTN_KEY))
+        .respond_with(move |_req: &WireRequest| {
+            let n = del_counter.fetch_add(1, Ordering::SeqCst) + 1;
+            if n <= 3 {
+                ResponseTemplate::new(503).set_body_string("upstream delete 503")
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!({}))
+            }
+        })
+        .mount(&upstream)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/sandbox/dtn_gw_orphan_01"))
+        .and(bearer_token(DTN_KEY))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&upstream)
+        .await;
+
+    let mut cfg = HourglassConfig::default();
+    cfg.providers.daytona.enabled = true;
+    cfg.providers.daytona.api_base_url = Some(format!("{}/api", upstream.uri()));
+    cfg.providers.daytona.toolbox_base_url = Some(format!("{}/toolbox", upstream.uri()));
+    cfg.default_strategy = hourglass_core::RoutingStrategySpec::Explicit {
+        provider: "daytona".to_string(),
+    };
+    let creds = Arc::new(
+        EnvConfigCredentialSource::with_env_map(
+            cfg.clone(),
+            BTreeMap::from([("DAYTONA_API_KEY".to_string(), DTN_KEY.to_string())]),
+        )
+        .unwrap(),
+    );
+    let catalog = PricingCatalog::builtin().unwrap();
+    let daytona: Arc<dyn SandboxProvider> = Arc::new(
+        DaytonaProvider::with_config(creds, cfg.providers.daytona.clone(), Some(catalog.clone()))
+            .with_teardown_poll_policy(2, Duration::from_millis(5)),
+    );
+    let ledger = Arc::new(LocalLedgerSink::in_memory().unwrap());
+    let service = Arc::new(
+        GatewayService::with_ledger_and_providers(cfg, catalog, vec![daytona], Arc::clone(&ledger))
+            .unwrap(),
+    );
+
+    let (base_url, server_task) =
+        spawn_test_gateway(service, GatewayAuthConfig::unauthenticated()).await;
+    let client = reqwest::Client::new();
+
+    // 1. Request 2x H100; Daytona returns 1x H100 and fails all 3 inline cleanup DELETEs with 503.
+    let mut create_req = CreateSandboxApiRequest::command("nvidia/cuda:12.6.0-base-ubuntu24.04");
+    create_req.resources = ResourceSpec::new(8.0, 32_768).with_gpu(GpuSpec::new("H100", 2));
+    let create_resp = client
+        .post(format!("{base_url}/v1/sandboxes"))
+        .json(&create_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), 422);
+    let create_err: ApiErrorResponse = create_resp.json().await.unwrap();
+    assert_eq!(create_err.failure_code, FailureCode::CapabilityUnsatisfied);
+    let create_rcpt = create_err.receipt.expect("422 receipt");
+    let orphan_id = create_rcpt
+        .sandbox_id
+        .clone()
+        .expect("422 receipt carries orphan sandbox_id");
+    assert_eq!(orphan_id, "dtn_gw_orphan_01");
+    assert_eq!(delete_calls.load(Ordering::SeqCst), 3);
+    assert!(
+        create_rcpt.resources.gpu_seconds.unwrap_or(0.0) >= 0.14,
+        "422 receipt meters [started, inline_cleanup_end], got {:?}",
+        create_rcpt.resources.gpu_seconds
+    );
+
+    // 2. Execution and file I/O against the rejected orphan remain blocked with 404.
+    let exec_resp = client
+        .post(format!("{base_url}/v1/sandboxes/{orphan_id}/exec"))
+        .json(&json!({ "argv": ["echo", "blocked"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exec_resp.status(), 404);
+
+    // 3. Gateway DELETE /v1/sandboxes/{id} contacts Daytona, confirms teardown, and meters remaining 1x H100!
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let del_resp = client
+        .delete(format!("{base_url}/v1/sandboxes/{orphan_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), 200);
+    let del_env: OutcomeEnvelope<DestroyAck> = del_resp.json().await.unwrap();
+    assert!(del_env.data.destroyed);
+    assert_eq!(delete_calls.load(Ordering::SeqCst), 4);
+    assert_eq!(del_env.receipt.resources.gpu_count, Some(1));
+    assert_eq!(del_env.receipt.resources.gpu_model.as_deref(), Some("H100"));
+    assert!(del_env.receipt.resources.gpu_seconds.unwrap_or(0.0) >= 0.02);
+    assert!(del_env.receipt.cost.catalog_estimated_cost_usd > 0.0);
+
+    // 4. Subsequent DELETE returns 404 once teardown is confirmed.
+    let del_again = client
+        .delete(format!("{base_url}/v1/sandboxes/{orphan_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_again.status(), 404);
 
     server_task.abort();
 }

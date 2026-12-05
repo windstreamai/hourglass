@@ -22,16 +22,18 @@ use crate::adapters::common::{
     argv_to_posix_command, build_base64_read_command, build_base64_write_command,
     build_provider_receipt, elapsed_ms, is_valid_sandbox_id, map_reqwest_transport_error,
     map_upstream_http_status, normalize_workspace_path, require_valid_sandbox_id,
-    validate_exec_argv,
+    resolve_provider_gpu_allocation, validate_exec_argv,
 };
 use crate::config::{BoatProviderConfig, PricingCatalog};
 use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError};
 use crate::traits::{CredentialSource, ProviderCredentials, RequestAuthContext, SandboxProvider};
+#[cfg(test)]
+use crate::types::EgressPolicy;
 use crate::types::{
-    BillingModel, CapabilityDescriptor, CreateSandboxRequest, EgressCapability, EgressPolicy,
-    ExecOutput, ExecRequest, FileReadResponse, FileWriteRequest, IsolationTier, OsEnvironment,
-    OutcomeEnvelope, Receipt, ReceiptOutcome, ReceiptTimings, ResourceSpec, SandboxHandle,
-    SandboxOperation, SandboxState, SandboxStatus, WorkloadMode,
+    BillingModel, CapabilityDescriptor, CreateSandboxRequest, EgressCapability, ExecOutput,
+    ExecRequest, FileReadResponse, FileWriteRequest, IsolationTier, OsEnvironment, OutcomeEnvelope,
+    Receipt, ReceiptOutcome, ReceiptTimings, ResourceSpec, SandboxHandle, SandboxOperation,
+    SandboxState, SandboxStatus, WorkloadMode,
 };
 
 /// Canonical provider identifier for Boat.dev Sandboxes.
@@ -93,6 +95,8 @@ impl BoatProvider {
             snapshot_pause_supported: true,
             command_mode: true,
             worker_mode: true,
+            gpu_models: Vec::new(),
+            max_gpus: 0,
         }
     }
 
@@ -445,7 +449,10 @@ impl SandboxProvider for BoatProvider {
             WorkloadMode::Command => SandboxOperation::Create,
             WorkloadMode::Worker => SandboxOperation::SpawnWorker,
         };
-        if matches!(req.egress, EgressPolicy::Allowlist(_)) {
+        if !self
+            .capabilities
+            .satisfies(&req.capabilities, req.mode, &req.egress)
+        {
             let err = HourglassError::provider(
                 PROVIDER_ID,
                 FailureCode::CapabilityUnsatisfied,
@@ -459,6 +466,14 @@ impl SandboxProvider for BoatProvider {
                 &req.resources,
             ));
         }
+        resolve_provider_gpu_allocation(
+            &self.capabilities,
+            BillingModel::Uptime,
+            self.pricing_catalog.as_ref(),
+            req,
+            operation,
+            None,
+        )?;
 
         let (api_key, api_base) = self.resolve_creds(None, req.mode, operation, &req.resources)?;
         let payload = BoatCreateRequest {

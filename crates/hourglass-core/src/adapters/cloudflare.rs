@@ -16,6 +16,7 @@ use base64::Engine as _;
 use futures::stream::{self, Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 
+use crate::adapters::common::resolve_provider_gpu_allocation;
 use crate::config::{PricingCatalog, DEFAULT_PRICING_CATALOG_VERSION};
 use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError};
 use crate::traits::{CredentialSource, ProviderCredentials, RequestAuthContext, SandboxProvider};
@@ -48,6 +49,10 @@ struct TrackedSandbox {
 
 fn sanitize_observed_bridge_resources(raw: Option<ResourceSpec>) -> Option<ResourceSpec> {
     raw.filter(|r| r.vcpu.is_finite() && r.vcpu > 0.0 && r.memory_mb > 0)
+        .map(|mut r| {
+            r.gpu = None;
+            r
+        })
 }
 
 /// Cloudflare Containers [`SandboxProvider`] talking to the companion Wrangler HTTP Bridge Worker.
@@ -85,6 +90,8 @@ impl CloudflareProvider {
             snapshot_pause_supported: false,
             command_mode: true,
             worker_mode: true,
+            gpu_models: Vec::new(),
+            max_gpus: 0,
         }
     }
 
@@ -505,6 +512,33 @@ impl SandboxProvider for CloudflareProvider {
                 ));
             }
         };
+
+        if !self
+            .capabilities
+            .satisfies(&req.capabilities, req.mode, &req.egress)
+        {
+            let err = HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::CapabilityUnsatisfied,
+                DiagnosticStep::CapabilityGate,
+            );
+            return Err(self.attach_failure_receipt(
+                err,
+                None,
+                req.mode,
+                operation,
+                &req.resources,
+            ));
+        }
+
+        resolve_provider_gpu_allocation(
+            &self.capabilities,
+            BillingModel::ActiveCpu,
+            self.pricing_catalog.as_ref(),
+            req,
+            operation,
+            None,
+        )?;
 
         if let Some(ceiling) = &self.max_resources {
             if !req.resources.fits_within(ceiling) {
@@ -2540,13 +2574,14 @@ mod tests {
             vcpu: 2.0,
             memory_mb: 2048,
             disk_mb: Some(4096),
+            gpu: None,
         };
 
         let created = provider.create(&create_req).await.unwrap();
         assert!(!created.receipt.cold_start);
         assert_eq!(created.receipt.timings.provision_ms, Some(10));
         assert_eq!(created.receipt.cost.billing_model, BillingModel::ActiveCpu);
-        assert_eq!(created.receipt.cost.pricing_catalog_version, "2026.12.2");
+        assert_eq!(created.receipt.cost.pricing_catalog_version, "2026.12.3");
 
         // Simulate idle wall-clock time between create and exec; active-CPU accounting must NOT include it.
         tokio::time::sleep(Duration::from_millis(80)).await;

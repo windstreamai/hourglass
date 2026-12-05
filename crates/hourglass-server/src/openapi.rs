@@ -593,7 +593,9 @@ fn build_openapi_core_schemas() -> Value {
                         "warm_pool_supported",
                         "snapshot_pause_supported",
                         "command_mode",
-                        "worker_mode"
+                        "worker_mode",
+                        "gpu_models",
+                        "max_gpus"
                     ],
                     "additionalProperties": false,
                     "properties": {
@@ -609,7 +611,12 @@ fn build_openapi_core_schemas() -> Value {
                         "warm_pool_supported": { "type": "boolean" },
                         "snapshot_pause_supported": { "type": "boolean" },
                         "command_mode": { "type": "boolean" },
-                        "worker_mode": { "type": "boolean" }
+                        "worker_mode": { "type": "boolean" },
+                        "gpu_models": {
+                            "type": "array",
+                            "items": { "type": "string" }
+                        },
+                        "max_gpus": { "type": "integer", "minimum": 0 }
                     }
                 },
                 "ProviderRateCard": {
@@ -619,6 +626,7 @@ fn build_openapi_core_schemas() -> Value {
                         "vcpu_per_second_usd",
                         "memory_gb_per_second_usd",
                         "disk_gb_per_second_usd",
+                        "gpu_per_second_usd",
                         "base_invocation_usd"
                     ],
                     "additionalProperties": false,
@@ -628,6 +636,11 @@ fn build_openapi_core_schemas() -> Value {
                         "vcpu_per_second_usd": { "type": "number" },
                         "memory_gb_per_second_usd": { "type": "number" },
                         "disk_gb_per_second_usd": { "type": "number" },
+                        "gpu_per_second_usd": { "type": "number" },
+                        "gpu_rates": {
+                            "type": "object",
+                            "additionalProperties": { "type": "number" }
+                        },
                         "base_invocation_usd": { "type": "number" }
                     }
                 },
@@ -699,6 +712,27 @@ fn build_openapi_core_schemas() -> Value {
                         }
                     }
                 },
+                "GpuSpec": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "model": {
+                            "type": "string",
+                            "description": "Canonical GPU SKU identifier (e.g. T4, L4, A10G, L40S, A100-40GB, A100-80GB, H100, H200, B200)"
+                        },
+                        "count": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "default": 1,
+                            "description": "Number of accelerator devices requested (>= 1, defaults to 1)"
+                        },
+                        "min_vram_gb": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "Optional per-GPU minimum VRAM floor in GiB"
+                        }
+                    }
+                },
                 "ResourceSpec": {
                     "type": "object",
                     "required": ["vcpu", "memory_mb"],
@@ -706,7 +740,8 @@ fn build_openapi_core_schemas() -> Value {
                     "properties": {
                         "vcpu": { "type": "number" },
                         "memory_mb": { "type": "integer", "minimum": 1 },
-                        "disk_mb": { "type": "integer", "minimum": 1 }
+                        "disk_mb": { "type": "integer", "minimum": 1 },
+                        "gpu": { "$ref": "#/components/schemas/GpuSpec" }
                     }
                 },
                 "CapabilityRequirements": {
@@ -897,7 +932,10 @@ fn build_openapi_receipt_and_envelope_schemas() -> Value {
                         "vcpu_seconds": { "type": "number" },
                         "memory_gb_seconds": { "type": "number" },
                         "disk_gb_seconds": { "type": "number" },
-                        "peak_memory_mb": { "type": "integer", "minimum": 0 }
+                        "peak_memory_mb": { "type": "integer", "minimum": 0 },
+                        "gpu_model": { "type": "string" },
+                        "gpu_count": { "type": "integer", "minimum": 1 },
+                        "gpu_seconds": { "type": "number", "minimum": 0 }
                     }
                 },
                 "ReceiptCost": {
@@ -1024,6 +1062,7 @@ fn build_openapi_receipt_and_envelope_schemas() -> Value {
                         "teardown_ms": { "$ref": "#/components/schemas/LatencyStats" },
                         "total_vcpu_seconds": { "type": "number" },
                         "total_memory_gb_seconds": { "type": "number" },
+                        "total_gpu_seconds": { "type": "number", "minimum": 0 },
                         "max_peak_memory_mb": { "type": "integer", "minimum": 0 },
                         "total_catalog_estimated_cost_usd": { "type": "number" },
                         "total_provider_reported_cost_usd": { "type": ["number", "null"] },

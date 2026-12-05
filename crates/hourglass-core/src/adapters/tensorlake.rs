@@ -16,18 +16,22 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::adapters::common::{
-    build_provider_receipt, elapsed_ms, is_valid_sandbox_id, map_reqwest_transport_error,
-    map_upstream_http_status, normalize_workspace_path, percent_encode_component,
-    require_valid_sandbox_id, validate_exec_argv,
+    build_provider_receipt_with_gpu_duration_us, elapsed_ms, format_colon_gpu_spec,
+    is_valid_sandbox_id, map_reqwest_transport_error, map_upstream_http_status,
+    normalize_workspace_path, percent_encode_component, require_valid_sandbox_id,
+    resolve_provider_gpu_allocation, validate_exec_argv, GpuRuntimeCursor,
 };
 use crate::config::{PricingCatalog, TensorlakeProviderConfig};
 use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError};
-use crate::traits::{CredentialSource, ProviderCredentials, RequestAuthContext, SandboxProvider};
+use crate::traits::{
+    CredentialSource, GpuRuntimeStateSnapshot, ProviderCredentials, RequestAuthContext,
+    SandboxProvider,
+};
 use crate::types::{
-    BillingModel, CapabilityDescriptor, CreateSandboxRequest, EgressCapability, EgressPolicy,
-    ExecOutput, ExecRequest, FileReadResponse, FileWriteRequest, IsolationTier, OsEnvironment,
-    OutcomeEnvelope, Receipt, ReceiptOutcome, ReceiptTimings, ResourceSpec, SandboxHandle,
-    SandboxOperation, SandboxState, SandboxStatus, WorkloadMode,
+    resolve_requested_gpu, BillingModel, CapabilityDescriptor, CreateSandboxRequest,
+    EgressCapability, EgressPolicy, ExecOutput, ExecRequest, FileReadResponse, FileWriteRequest,
+    IsolationTier, OsEnvironment, OutcomeEnvelope, Receipt, ReceiptOutcome, ReceiptTimings,
+    ResourceSpec, SandboxHandle, SandboxOperation, SandboxState, SandboxStatus, WorkloadMode,
 };
 
 /// Canonical provider identifier for Tensorlake Sandboxes.
@@ -55,6 +59,8 @@ pub struct TensorlakeProvider {
     default_exec_timeout: Duration,
     process_poll_interval: Duration,
     sessions: RwLock<HashMap<String, TensorlakeSession>>,
+    seeded_fallbacks: RwLock<HashMap<String, ResourceSpec>>,
+    gpu_cursors: RwLock<HashMap<String, GpuRuntimeCursor>>,
 }
 
 impl std::fmt::Debug for TensorlakeProvider {
@@ -68,6 +74,11 @@ impl std::fmt::Debug for TensorlakeProvider {
 
 impl TensorlakeProvider {
     /// Returns the static capability posture for Tensorlake Sandboxes.
+    ///
+    /// CPU-only sandboxes run on Firecracker/Cloud Hypervisor (`IsolationTier::MicroVm`), while
+    /// GPU sandboxes execute under gVisor (`IsolationTier::GVisor`); [`Self::supports_request`]
+    /// and [`Self::create`] enforce that `min_isolation_tier` cannot exceed `GVisor` when a GPU
+    /// is requested.
     pub fn default_capabilities() -> CapabilityDescriptor {
         CapabilityDescriptor {
             provider_id: PROVIDER_ID.to_string(),
@@ -84,6 +95,16 @@ impl TensorlakeProvider {
             snapshot_pause_supported: true,
             command_mode: true,
             worker_mode: false,
+            gpu_models: vec![
+                "T4".to_string(),
+                "L4".to_string(),
+                "A10G".to_string(),
+                "L40S".to_string(),
+                "A100-40GB".to_string(),
+                "A100-80GB".to_string(),
+                "H100".to_string(),
+            ],
+            max_gpus: 8,
         }
     }
 
@@ -115,6 +136,8 @@ impl TensorlakeProvider {
             default_exec_timeout: DEFAULT_EXEC_TIMEOUT,
             process_poll_interval: DEFAULT_PROCESS_POLL_INTERVAL,
             sessions: RwLock::new(HashMap::new()),
+            seeded_fallbacks: RwLock::new(HashMap::new()),
+            gpu_cursors: RwLock::new(HashMap::new()),
         }
     }
 
@@ -220,6 +243,22 @@ impl TensorlakeProvider {
             .cloned()
     }
 
+    fn known_or_seeded_resources(&self, sandbox_id: &str) -> (ResourceSpec, bool) {
+        if let Some(s) = self.session(sandbox_id) {
+            return (s.resources, s.resources_known);
+        }
+        if let Some(seeded) = self
+            .seeded_fallbacks
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(sandbox_id)
+            .cloned()
+        {
+            return (seeded, true);
+        }
+        (ResourceSpec::default(), false)
+    }
+
     /// Returns the number of currently tracked sandbox sessions in memory.
     pub fn active_session_count(&self) -> usize {
         self.sessions
@@ -246,7 +285,7 @@ impl TensorlakeProvider {
             return Ok(override_url.clone());
         }
 
-        let fallback_resources = ResourceSpec::default();
+        let (fallback_resources, resources_known) = self.known_or_seeded_resources(sandbox_id);
         let url = format!("{api_base}/sandboxes/{sandbox_id}");
         let response = self
             .http
@@ -299,7 +338,7 @@ impl TensorlakeProvider {
         let recovered = TensorlakeSession {
             proxy_url,
             resources: fallback_resources,
-            resources_known: false,
+            resources_known,
             created_at: Instant::now(),
         };
 
@@ -308,6 +347,77 @@ impl TensorlakeProvider {
             .entry(sandbox_id.to_string())
             .or_insert_with(|| recovered.clone());
         Ok(entry.proxy_url.clone())
+    }
+
+    fn current_gpu_generation(&self, sandbox_id: &str) -> Option<u64> {
+        self.gpu_cursors
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(sandbox_id)
+            .map(|c| c.generation())
+    }
+
+    fn settle_gpu_operation_us(
+        &self,
+        sandbox_id: &str,
+        expected_generation: Option<u64>,
+        reported_op_ms: u64,
+    ) -> u64 {
+        let now = Instant::now();
+        self.gpu_cursors
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(sandbox_id.to_string())
+            .or_insert_with(GpuRuntimeCursor::seeded)
+            .settle_operation_us(expected_generation, reported_op_ms, false, now)
+    }
+
+    fn settle_gpu_status_us(
+        &self,
+        sandbox_id: &str,
+        expected_generation: Option<u64>,
+        state: SandboxState,
+        active_duration_ms: Option<u64>,
+    ) -> u64 {
+        let now = Instant::now();
+        let is_terminal = matches!(state, SandboxState::Stopped | SandboxState::Failed);
+        let stop_ms = is_terminal.then_some(active_duration_ms).flatten();
+        let mut guard = self.gpu_cursors.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(cursor) = guard.get_mut(sandbox_id) {
+            cursor.settle_status_us(expected_generation, state, stop_ms, now)
+        } else if expected_generation.is_none() {
+            guard.insert(
+                sandbox_id.to_string(),
+                GpuRuntimeCursor::from_provisioned(state, 0, now),
+            );
+            0
+        } else {
+            0
+        }
+    }
+
+    fn settle_gpu_teardown_us(&self, sandbox_id: &str, teardown_ms: u64) -> u64 {
+        const MAX_TOMBSTONES: usize = 4_096;
+        let now = Instant::now();
+        let mut guard = self.gpu_cursors.write().unwrap_or_else(|e| e.into_inner());
+        let delta = if let Some(cursor) = guard.get_mut(sandbox_id) {
+            cursor.settle_teardown_us(teardown_ms, None, now)
+        } else {
+            let mut closed = GpuRuntimeCursor::seeded();
+            let _ = closed.settle_teardown_us(teardown_ms, None, now);
+            guard.insert(sandbox_id.to_string(), closed);
+            teardown_ms.saturating_mul(1_000)
+        };
+        if guard.len() > MAX_TOMBSTONES {
+            if let Some(dead_key) = guard
+                .iter()
+                .find(|(k, v)| v.is_destroyed() && k.as_str() != sandbox_id)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&dead_key);
+            }
+        }
+        delta
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -322,7 +432,33 @@ impl TensorlakeProvider {
         timings: ReceiptTimings,
         outcome: ReceiptOutcome,
     ) -> Receipt {
-        build_provider_receipt(
+        self.make_receipt_with_gpu_us(
+            sandbox_id,
+            mode,
+            operation,
+            cold_start,
+            resources_spec,
+            active_cpu_ms,
+            active_cpu_ms.saturating_mul(1_000),
+            timings,
+            outcome,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_receipt_with_gpu_us(
+        &self,
+        sandbox_id: Option<String>,
+        mode: WorkloadMode,
+        operation: SandboxOperation,
+        cold_start: bool,
+        resources_spec: &ResourceSpec,
+        active_cpu_ms: u64,
+        gpu_us: u64,
+        timings: ReceiptTimings,
+        outcome: ReceiptOutcome,
+    ) -> Receipt {
+        build_provider_receipt_with_gpu_duration_us(
             PROVIDER_ID,
             BillingModel::ActiveCpu,
             self.pricing_catalog.as_ref(),
@@ -332,6 +468,7 @@ impl TensorlakeProvider {
             cold_start,
             resources_spec,
             active_cpu_ms,
+            gpu_us,
             timings,
             outcome,
         )
@@ -369,6 +506,8 @@ struct TensorlakeCreateRequest<'a> {
     image: Option<&'a str>,
     cpus: f64,
     memory_mb: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gpu: Option<&'a str>,
     timeout_secs: u64,
     network: TensorlakeNetworkSpec<'a>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -390,6 +529,8 @@ struct TensorlakeSandboxResponse {
     status: Option<String>,
     #[serde(default, alias = "sandbox_url")]
     url: Option<String>,
+    #[serde(default)]
+    active_duration_ms: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -446,6 +587,65 @@ impl SandboxProvider for TensorlakeProvider {
         &self.capabilities
     }
 
+    fn supports_request(&self, req: &CreateSandboxRequest) -> bool {
+        let requested_gpu = match resolve_requested_gpu(req) {
+            Ok(gpu) => gpu,
+            Err(_) => return false,
+        };
+        if let Some(ref gpu) = requested_gpu {
+            if req
+                .capabilities
+                .min_isolation_tier
+                .is_some_and(|min_tier| min_tier > IsolationTier::GVisor)
+            {
+                return false;
+            }
+            if !self.capabilities.satisfies_gpu(gpu) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn seed_known_sandbox(
+        &self,
+        sandbox_id: &str,
+        _mode: WorkloadMode,
+        resources: &ResourceSpec,
+    ) -> bool {
+        if !is_valid_sandbox_id(sandbox_id) {
+            return false;
+        }
+        self.seeded_fallbacks
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(sandbox_id.to_string(), resources.clone());
+        self.gpu_cursors
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(sandbox_id.to_string())
+            .or_insert_with(GpuRuntimeCursor::seeded);
+        true
+    }
+
+    fn seed_gpu_runtime_state(&self, sandbox_id: &str, state: GpuRuntimeStateSnapshot) {
+        self.gpu_cursors
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                sandbox_id.to_string(),
+                GpuRuntimeCursor::from_snapshot(state, Instant::now()),
+            );
+    }
+
+    fn current_gpu_runtime_state(&self, sandbox_id: &str) -> Option<GpuRuntimeStateSnapshot> {
+        self.gpu_cursors
+            .read()
+            .ok()?
+            .get(sandbox_id)
+            .map(|c| c.snapshot())
+    }
+
     async fn create(
         &self,
         req: &CreateSandboxRequest,
@@ -464,8 +664,57 @@ impl SandboxProvider for TensorlakeProvider {
             ));
         }
 
+        if !self
+            .capabilities
+            .satisfies(&req.capabilities, req.mode, &req.egress)
+        {
+            let err = HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::CapabilityUnsatisfied,
+                DiagnosticStep::CapabilityGate,
+            );
+            return Err(self.attach_failure_receipt(
+                err,
+                None,
+                WorkloadMode::Command,
+                SandboxOperation::Create,
+                &req.resources,
+            ));
+        }
+
+        let allocated_gpu = resolve_provider_gpu_allocation(
+            &self.capabilities,
+            BillingModel::ActiveCpu,
+            self.pricing_catalog.as_ref(),
+            req,
+            SandboxOperation::Create,
+            None,
+        )?;
+        let mut provisional_resources = req.resources.clone();
+        provisional_resources.gpu = allocated_gpu.clone();
+
+        if allocated_gpu.is_some()
+            && req
+                .capabilities
+                .min_isolation_tier
+                .is_some_and(|min_tier| min_tier > IsolationTier::GVisor)
+        {
+            let err = HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::CapabilityUnsatisfied,
+                DiagnosticStep::CapabilityGate,
+            );
+            return Err(self.attach_failure_receipt(
+                err,
+                None,
+                WorkloadMode::Command,
+                SandboxOperation::Create,
+                &provisional_resources,
+            ));
+        }
+
         let (api_key, api_base, sandbox_domain) =
-            self.resolve_creds(None, SandboxOperation::Create, &req.resources)?;
+            self.resolve_creds(None, SandboxOperation::Create, &provisional_resources)?;
 
         let (allow_internet_access, allow_out) = match &req.egress {
             EgressPolicy::None => (false, None),
@@ -474,17 +723,26 @@ impl SandboxProvider for TensorlakeProvider {
         };
         let trimmed_img = req.image.trim();
         let image = (!trimmed_img.is_empty()).then_some(trimmed_img);
+        let gpu_wire = allocated_gpu.as_ref().and_then(format_colon_gpu_spec);
 
         let payload = TensorlakeCreateRequest {
             image,
             cpus: req.resources.vcpu.max(1.0),
             memory_mb: req.resources.memory_mb.max(1024),
+            gpu: gpu_wire.as_deref(),
             timeout_secs: req.ttl_secs.max(1),
             network: TensorlakeNetworkSpec {
                 allow_internet_access,
                 allow_out,
             },
             env: req.env.expose_for_guest_injection(),
+        };
+
+        let allocated_resources = ResourceSpec {
+            vcpu: payload.cpus,
+            memory_mb: payload.memory_mb,
+            disk_mb: None,
+            gpu: allocated_gpu,
         };
 
         let url = format!("{api_base}/sandboxes");
@@ -504,7 +762,7 @@ impl SandboxProvider for TensorlakeProvider {
                     None,
                     WorkloadMode::Command,
                     SandboxOperation::Create,
-                    &req.resources,
+                    &allocated_resources,
                 )
             })?;
 
@@ -518,7 +776,7 @@ impl SandboxProvider for TensorlakeProvider {
                 None,
                 WorkloadMode::Command,
                 SandboxOperation::Create,
-                &req.resources,
+                &allocated_resources,
             ));
         }
 
@@ -533,7 +791,7 @@ impl SandboxProvider for TensorlakeProvider {
                 None,
                 WorkloadMode::Command,
                 SandboxOperation::Create,
-                &req.resources,
+                &allocated_resources,
             )
         })?;
         if !is_valid_sandbox_id(&created.id) {
@@ -547,7 +805,7 @@ impl SandboxProvider for TensorlakeProvider {
                 None,
                 WorkloadMode::Command,
                 SandboxOperation::Create,
-                &req.resources,
+                &allocated_resources,
             ));
         }
 
@@ -563,11 +821,8 @@ impl SandboxProvider for TensorlakeProvider {
             })
             .unwrap_or_else(|| format!("https://{}.{sandbox_domain}", created.id));
 
-        let allocated_resources = ResourceSpec {
-            vcpu: payload.cpus,
-            memory_mb: payload.memory_mb,
-            disk_mb: None,
-        };
+        let now = Instant::now();
+        let state = map_tensorlake_state(created.status.as_deref());
         let provision_ms = elapsed_ms(started).max(1);
         self.sessions
             .write()
@@ -578,15 +833,22 @@ impl SandboxProvider for TensorlakeProvider {
                     proxy_url,
                     resources: allocated_resources.clone(),
                     resources_known: true,
-                    created_at: Instant::now(),
+                    created_at: now,
                 },
+            );
+        self.gpu_cursors
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                created.id.clone(),
+                GpuRuntimeCursor::from_provisioned(state, req.ttl_secs.max(1), now),
             );
 
         let handle = SandboxHandle {
             sandbox_id: created.id.clone(),
             provider_id: PROVIDER_ID.to_string(),
             mode: WorkloadMode::Command,
-            state: map_tensorlake_state(created.status.as_deref()),
+            state,
             provider_instance_id: Some(created.id.clone()),
         };
         let timings = ReceiptTimings {
@@ -612,10 +874,7 @@ impl SandboxProvider for TensorlakeProvider {
         req: &ExecRequest,
     ) -> Result<OutcomeEnvelope<ExecOutput>, HourglassError> {
         let session = self.session(sandbox_id);
-        let resources_spec = session
-            .as_ref()
-            .map(|s| s.resources.clone())
-            .unwrap_or_default();
+        let (resources_spec, _) = self.known_or_seeded_resources(sandbox_id);
         require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Exec).map_err(|err| {
             self.attach_failure_receipt(
                 err,
@@ -679,6 +938,7 @@ impl SandboxProvider for TensorlakeProvider {
             .map(Duration::from_millis)
             .unwrap_or(self.default_exec_timeout);
 
+        let op_generation = self.current_gpu_generation(sandbox_id);
         let started = Instant::now();
 
         let exec_fut = async {
@@ -904,69 +1164,78 @@ impl SandboxProvider for TensorlakeProvider {
             }
         };
 
-        let (exit_code, stdout_str, stderr_str) =
-            match tokio::time::timeout(exec_timeout, exec_fut).await {
-                Ok(Ok(tuple)) => tuple,
-                Ok(Err(hg_err)) => {
-                    let exec_ms = elapsed_ms(started).max(1);
-                    let timings = ReceiptTimings {
-                        exec_ms: Some(exec_ms),
-                        ..ReceiptTimings::default()
-                    };
-                    let metered_ms = if hg_err.failure_code() == FailureCode::ExecTimeout {
-                        exec_ms
-                    } else {
-                        0
-                    };
-                    let rcpt = self.make_receipt(
-                        Some(sandbox_id.to_string()),
-                        WorkloadMode::Command,
-                        SandboxOperation::Exec,
-                        false,
-                        &resources_spec,
-                        metered_ms,
-                        timings,
-                        hg_err.to_receipt_outcome(),
-                    );
-                    return Err(hg_err.with_receipt(rcpt));
-                }
-                Err(_deadline_elapsed) => {
-                    let exec_ms = elapsed_ms(started).max(1);
-                    let err = HourglassError::provider(
-                        PROVIDER_ID,
-                        FailureCode::ExecTimeout,
-                        DiagnosticStep::Exec,
-                    );
-                    let timings = ReceiptTimings {
-                        exec_ms: Some(exec_ms),
-                        ..ReceiptTimings::default()
-                    };
-                    let rcpt = self.make_receipt(
-                        Some(sandbox_id.to_string()),
-                        WorkloadMode::Command,
-                        SandboxOperation::Exec,
-                        false,
-                        &resources_spec,
+        let (exit_code, stdout_str, stderr_str) = match tokio::time::timeout(exec_timeout, exec_fut)
+            .await
+        {
+            Ok(Ok(tuple)) => tuple,
+            Ok(Err(hg_err)) => {
+                let exec_ms = elapsed_ms(started).max(1);
+                let timings = ReceiptTimings {
+                    exec_ms: Some(exec_ms),
+                    ..ReceiptTimings::default()
+                };
+                let (metered_ms, gpu_us) = if hg_err.failure_code() == FailureCode::ExecTimeout {
+                    (
                         exec_ms,
-                        timings,
-                        err.to_receipt_outcome(),
-                    );
-                    return Err(err.with_receipt(rcpt));
-                }
-            };
+                        self.settle_gpu_operation_us(sandbox_id, op_generation, exec_ms),
+                    )
+                } else {
+                    (0, 0)
+                };
+                let rcpt = self.make_receipt_with_gpu_us(
+                    Some(sandbox_id.to_string()),
+                    WorkloadMode::Command,
+                    SandboxOperation::Exec,
+                    false,
+                    &resources_spec,
+                    metered_ms,
+                    gpu_us,
+                    timings,
+                    hg_err.to_receipt_outcome(),
+                );
+                return Err(hg_err.with_receipt(rcpt));
+            }
+            Err(_deadline_elapsed) => {
+                let exec_ms = elapsed_ms(started).max(1);
+                let gpu_us = self.settle_gpu_operation_us(sandbox_id, op_generation, exec_ms);
+                let err = HourglassError::provider(
+                    PROVIDER_ID,
+                    FailureCode::ExecTimeout,
+                    DiagnosticStep::Exec,
+                );
+                let timings = ReceiptTimings {
+                    exec_ms: Some(exec_ms),
+                    ..ReceiptTimings::default()
+                };
+                let rcpt = self.make_receipt_with_gpu_us(
+                    Some(sandbox_id.to_string()),
+                    WorkloadMode::Command,
+                    SandboxOperation::Exec,
+                    false,
+                    &resources_spec,
+                    exec_ms,
+                    gpu_us,
+                    timings,
+                    err.to_receipt_outcome(),
+                );
+                return Err(err.with_receipt(rcpt));
+            }
+        };
 
         let exec_ms = elapsed_ms(started).max(1);
+        let gpu_us = self.settle_gpu_operation_us(sandbox_id, op_generation, exec_ms);
         let timings = ReceiptTimings {
             exec_ms: Some(exec_ms),
             ..ReceiptTimings::default()
         };
-        let receipt = self.make_receipt(
+        let receipt = self.make_receipt_with_gpu_us(
             Some(sandbox_id.to_string()),
             WorkloadMode::Command,
             SandboxOperation::Exec,
             false,
             &resources_spec,
             exec_ms,
+            gpu_us,
             timings,
             ReceiptOutcome::success(),
         );
@@ -986,10 +1255,7 @@ impl SandboxProvider for TensorlakeProvider {
         req: &FileWriteRequest,
     ) -> Result<OutcomeEnvelope<()>, HourglassError> {
         let session = self.session(sandbox_id);
-        let resources_spec = session
-            .as_ref()
-            .map(|s| s.resources.clone())
-            .unwrap_or_default();
+        let (resources_spec, _) = self.known_or_seeded_resources(sandbox_id);
         let (canonical_path, _rel) =
             normalize_workspace_path(&req.path, PROVIDER_ID).map_err(|err| {
                 self.attach_failure_receipt(
@@ -1031,6 +1297,7 @@ impl SandboxProvider for TensorlakeProvider {
 
         let encoded = percent_encode_component(&canonical_path);
         let url = format!("{proxy_url}/api/v1/files?path={encoded}");
+        let op_generation = self.current_gpu_generation(sandbox_id);
         let started = Instant::now();
         let response = self
             .http
@@ -1070,17 +1337,19 @@ impl SandboxProvider for TensorlakeProvider {
         }
         let _ = response.bytes().await;
         let file_io_ms = elapsed_ms(started).max(1);
+        let gpu_us = self.settle_gpu_operation_us(sandbox_id, op_generation, file_io_ms);
         let timings = ReceiptTimings {
             file_io_ms: Some(file_io_ms),
             ..ReceiptTimings::default()
         };
-        let receipt = self.make_receipt(
+        let receipt = self.make_receipt_with_gpu_us(
             Some(sandbox_id.to_string()),
             WorkloadMode::Command,
             SandboxOperation::WriteFile,
             false,
             &resources_spec,
             file_io_ms,
+            gpu_us,
             timings,
             ReceiptOutcome::success(),
         );
@@ -1093,10 +1362,7 @@ impl SandboxProvider for TensorlakeProvider {
         path: &str,
     ) -> Result<OutcomeEnvelope<FileReadResponse>, HourglassError> {
         let session = self.session(sandbox_id);
-        let resources_spec = session
-            .as_ref()
-            .map(|s| s.resources.clone())
-            .unwrap_or_default();
+        let (resources_spec, _) = self.known_or_seeded_resources(sandbox_id);
         let (canonical_path, _rel) =
             normalize_workspace_path(path, PROVIDER_ID).map_err(|err| {
                 self.attach_failure_receipt(
@@ -1138,6 +1404,7 @@ impl SandboxProvider for TensorlakeProvider {
 
         let encoded = percent_encode_component(&canonical_path);
         let url = format!("{proxy_url}/api/v1/files?path={encoded}");
+        let op_generation = self.current_gpu_generation(sandbox_id);
         let started = Instant::now();
         let response = self
             .http
@@ -1189,17 +1456,19 @@ impl SandboxProvider for TensorlakeProvider {
             })?
             .to_vec();
         let file_io_ms = elapsed_ms(started).max(1);
+        let gpu_us = self.settle_gpu_operation_us(sandbox_id, op_generation, file_io_ms);
         let timings = ReceiptTimings {
             file_io_ms: Some(file_io_ms),
             ..ReceiptTimings::default()
         };
-        let receipt = self.make_receipt(
+        let receipt = self.make_receipt_with_gpu_us(
             Some(sandbox_id.to_string()),
             WorkloadMode::Command,
             SandboxOperation::ReadFile,
             false,
             &resources_spec,
             file_io_ms,
+            gpu_us,
             timings,
             ReceiptOutcome::success(),
         );
@@ -1217,10 +1486,8 @@ impl SandboxProvider for TensorlakeProvider {
         sandbox_id: &str,
     ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError> {
         let session = self.session(sandbox_id);
-        let resources_spec = session
-            .as_ref()
-            .map(|s| s.resources.clone())
-            .unwrap_or_default();
+        let pre_get_generation = self.current_gpu_generation(sandbox_id);
+        let (resources_spec, resources_known) = self.known_or_seeded_resources(sandbox_id);
         require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Status).map_err(
             |err| {
                 self.attach_failure_receipt(
@@ -1292,15 +1559,19 @@ impl SandboxProvider for TensorlakeProvider {
             .as_ref()
             .map(|s| elapsed_ms(s.created_at))
             .unwrap_or(0);
-        let known_resources = session
-            .as_ref()
-            .filter(|s| s.resources_known)
-            .map(|s| s.resources.clone());
+        let state = map_tensorlake_state(parsed.status.as_deref());
+        let gpu_us = self.settle_gpu_status_us(
+            sandbox_id,
+            pre_get_generation,
+            state,
+            parsed.active_duration_ms,
+        );
+        let known_resources = resources_known.then(|| resources_spec.clone());
         let status_out = SandboxStatus {
             sandbox_id: parsed.id,
             provider_id: PROVIDER_ID.to_string(),
             mode: WorkloadMode::Command,
-            state: map_tensorlake_state(parsed.status.as_deref()),
+            state,
             exit_code: None,
             active_duration_ms: Some(active_ms),
             failure_code: None,
@@ -1311,13 +1582,14 @@ impl SandboxProvider for TensorlakeProvider {
             active_duration_ms: Some(active_ms),
             ..ReceiptTimings::default()
         };
-        let receipt = self.make_receipt(
+        let receipt = self.make_receipt_with_gpu_us(
             Some(sandbox_id.to_string()),
             WorkloadMode::Command,
             SandboxOperation::Status,
             false,
             &resources_spec,
             0,
+            gpu_us,
             timings,
             ReceiptOutcome::success(),
         );
@@ -1342,11 +1614,7 @@ impl SandboxProvider for TensorlakeProvider {
     }
 
     async fn destroy(&self, sandbox_id: &str) -> Result<OutcomeEnvelope<()>, HourglassError> {
-        let session = self.session(sandbox_id);
-        let resources_spec = session
-            .as_ref()
-            .map(|s| s.resources.clone())
-            .unwrap_or_default();
+        let (resources_spec, _) = self.known_or_seeded_resources(sandbox_id);
         require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Teardown).map_err(
             |err| {
                 self.attach_failure_receipt(
@@ -1406,19 +1674,25 @@ impl SandboxProvider for TensorlakeProvider {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(sandbox_id);
+        self.seeded_fallbacks
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(sandbox_id);
 
         let teardown_ms = elapsed_ms(started).max(1);
+        let gpu_us = self.settle_gpu_teardown_us(sandbox_id, teardown_ms);
         let timings = ReceiptTimings {
             teardown_ms: Some(teardown_ms),
             ..ReceiptTimings::default()
         };
-        let receipt = self.make_receipt(
+        let receipt = self.make_receipt_with_gpu_us(
             Some(sandbox_id.to_string()),
             WorkloadMode::Command,
             SandboxOperation::Destroy,
             false,
             &resources_spec,
             teardown_ms,
+            gpu_us,
             timings,
             ReceiptOutcome::success(),
         );
@@ -1843,5 +2117,264 @@ mod tests {
             .expect("read_file uses recovered proxy URL");
         assert_eq!(read_out.data.contents, b"\x00\xfftl");
         assert_eq!(describe_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn tensorlake_gpu_wires_colon_spec_and_enforces_gvisor_isolation_ceiling() {
+        let control_server = MockServer::start().await;
+
+        struct GpuCreateResponder;
+        impl Respond for GpuCreateResponder {
+            fn respond(&self, req: &WireRequest) -> ResponseTemplate {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                assert_eq!(body["gpu"], json!("H100:2"));
+                ResponseTemplate::new(201).set_body_json(json!({
+                    "id": "tl_gpu_01",
+                    "status": "running"
+                }))
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path("/sandboxes"))
+            .and(bearer_token(TEST_TL_KEY))
+            .respond_with(GpuCreateResponder)
+            .mount(&control_server)
+            .await;
+
+        let provider = tensorlake_for(&control_server.uri());
+
+        // 1. CPU-only request satisfies `MicroVm` floor.
+        let mut cpu_microvm = CreateSandboxRequest::command("ubuntu:24.04");
+        cpu_microvm.capabilities.min_isolation_tier = Some(IsolationTier::MicroVm);
+        assert!(provider.supports_request(&cpu_microvm));
+
+        // 2. GPU request with `min_isolation_tier = MicroVm` MUST fail closed because Tensorlake GPU
+        //    sandboxes run on `IsolationTier::GVisor`!
+        let mut gpu_microvm = CreateSandboxRequest::command("nvidia/cuda:12.6.0-base-ubuntu24.04");
+        gpu_microvm.resources =
+            ResourceSpec::new(8.0, 32_768).with_gpu(crate::types::GpuSpec::new("H100", 2));
+        gpu_microvm.capabilities.min_isolation_tier = Some(IsolationTier::MicroVm);
+        assert!(!provider.supports_request(&gpu_microvm));
+        let iso_err = provider.create(&gpu_microvm).await.unwrap_err();
+        assert_eq!(iso_err.failure_code(), FailureCode::CapabilityUnsatisfied);
+        assert_eq!(iso_err.diagnostic_step(), DiagnosticStep::CapabilityGate);
+
+        // 3. GPU request with `min_isolation_tier = GVisor` succeeds and records GPU receipts.
+        let mut gpu_gvisor = gpu_microvm;
+        gpu_gvisor.capabilities.min_isolation_tier = Some(IsolationTier::GVisor);
+        assert!(provider.supports_request(&gpu_gvisor));
+        let created = provider
+            .create(&gpu_gvisor)
+            .await
+            .expect("create GPU on tensorlake");
+        assert_eq!(created.receipt.resources.gpu_model.as_deref(), Some("H100"));
+        assert_eq!(created.receipt.resources.gpu_count, Some(2));
+        assert!(created.receipt.cost.catalog_estimated_cost_usd > 0.0);
+    }
+
+    #[tokio::test]
+    async fn tensorlake_stateless_reattach_seeds_gpu_and_preserves_zero_delta_status_metering() {
+        use crate::router::SandboxRouter;
+        use crate::types::{GpuSpec, RoutingStrategySpec};
+
+        let control_server = MockServer::start().await;
+        let proxy_server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/sandboxes/tl_reattach_gpu_01"))
+            .and(bearer_token(TEST_TL_KEY))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "tl_reattach_gpu_01",
+                "status": "running",
+                "url": proxy_server.uri()
+            })))
+            .mount(&control_server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/api/v1/processes"))
+            .and(bearer_token(TEST_TL_KEY))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "exit_code": 0,
+                "stdout": "ok\n",
+                "stderr": ""
+            })))
+            .mount(&proxy_server)
+            .await;
+
+        Mock::given(method("DELETE"))
+            .and(path("/sandboxes/tl_reattach_gpu_01"))
+            .and(bearer_token(TEST_TL_KEY))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "ok": true })))
+            .mount(&control_server)
+            .await;
+
+        let provider: Arc<dyn SandboxProvider> = Arc::new(tensorlake_for(&control_server.uri()));
+        let router = SandboxRouter::builder()
+            .providers(vec![provider])
+            .default_strategy(RoutingStrategySpec::Explicit {
+                provider: "tensorlake".to_string(),
+            })
+            .build();
+
+        let seeded_spec = ResourceSpec::new(4.0, 16_384).with_gpu(GpuSpec::new("H100", 2));
+        router.register_sandbox_with_resources(
+            "tl_reattach_gpu_01",
+            "tensorlake",
+            WorkloadMode::Command,
+            seeded_spec.clone(),
+        );
+
+        // 1. Initial stateless `status` before any in-process cursor timestamp exists emits `0.0`
+        //    GPU-seconds (never manufacturing cumulative `active_duration_ms`).
+        let st_initial = router
+            .status("tl_reattach_gpu_01")
+            .await
+            .expect("initial stateless Tensorlake GPU status");
+        assert_eq!(st_initial.data.resources, Some(seeded_spec.clone()));
+        assert_eq!(st_initial.receipt.resources.vcpu_seconds, 0.0);
+        assert_eq!(
+            st_initial.receipt.resources.gpu_model.as_deref(),
+            Some("H100")
+        );
+        assert_eq!(st_initial.receipt.resources.gpu_count, Some(2));
+        assert_eq!(st_initial.receipt.resources.gpu_seconds, Some(0.0));
+        assert_eq!(st_initial.receipt.cost.catalog_estimated_cost_usd, 0.0);
+
+        // 2. Subsequent background GPU runtime is settled incrementally on `status` and `destroy`
+        //    without double-counting `exec` intervals, while CPU stays strictly `ActiveCpu`.
+        let window_started = Instant::now();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let exec_env = router
+            .exec("tl_reattach_gpu_01", &ExecRequest::new(["nvidia-smi"]))
+            .await
+            .expect("stateless Tensorlake GPU exec");
+        assert_eq!(
+            exec_env.receipt.resources.gpu_model.as_deref(),
+            Some("H100")
+        );
+        assert_eq!(exec_env.receipt.resources.gpu_count, Some(2));
+        assert!(exec_env.receipt.resources.gpu_seconds.unwrap() > 0.0);
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let st_delta = router
+            .status("tl_reattach_gpu_01")
+            .await
+            .expect("incremental Tensorlake GPU status");
+        assert_eq!(st_delta.receipt.resources.vcpu_seconds, 0.0);
+        assert_eq!(st_delta.receipt.resources.memory_gb_seconds, 0.0);
+        assert!(
+            st_delta.receipt.resources.gpu_seconds.unwrap() >= 0.04,
+            "status must settle post-exec background 2x H100 runtime, got {:?}",
+            st_delta.receipt.resources.gpu_seconds
+        );
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let destroyed = router
+            .destroy("tl_reattach_gpu_01")
+            .await
+            .expect("Tensorlake GPU destroy");
+        let total_window_s = window_started.elapsed().as_secs_f64();
+        let total_gpu_s = exec_env.receipt.resources.gpu_seconds.unwrap()
+            + st_delta.receipt.resources.gpu_seconds.unwrap()
+            + destroyed.receipt.resources.gpu_seconds.unwrap();
+        assert!(destroyed.receipt.resources.gpu_seconds.unwrap() >= 0.03);
+        assert!(
+            total_gpu_s <= 2.0 * total_window_s + 0.02,
+            "exec + status + destroy GPU-seconds ({total_gpu_s}) must not double-count intervals over 2 * window ({})",
+            2.0 * total_window_s
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_running_status_after_stopped_status_does_not_reopen_gpu_cursor_on_destroy() {
+        use crate::types::GpuSpec;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let control_server = MockServer::start().await;
+        let get_seq = Arc::new(AtomicUsize::new(0));
+        let slow_entered = Arc::new(tokio::sync::Notify::new());
+        let slow_entered_hook = Arc::clone(&slow_entered);
+        let get_seq_hook = Arc::clone(&get_seq);
+
+        Mock::given(method("POST"))
+            .and(path("/sandboxes"))
+            .and(bearer_token(TEST_TL_KEY))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "id": "tl_stale_status_gpu_01",
+                "status": "running",
+                "url": "https://tl_stale_status_gpu_01.sandbox.tensorlake.ai"
+            })))
+            .mount(&control_server)
+            .await;
+
+        // Request #1: delayed `running` (120ms); Request #2: fast `terminated` (`Stopped`).
+        Mock::given(method("GET"))
+            .and(path("/sandboxes/tl_stale_status_gpu_01"))
+            .and(bearer_token(TEST_TL_KEY))
+            .respond_with(move |_req: &wiremock::Request| {
+                let n = get_seq_hook.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    slow_entered_hook.notify_waiters();
+                    ResponseTemplate::new(200)
+                        .set_delay(Duration::from_millis(120))
+                        .set_body_json(json!({
+                            "id": "tl_stale_status_gpu_01",
+                            "status": "running"
+                        }))
+                } else {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "id": "tl_stale_status_gpu_01",
+                        "status": "terminated",
+                        "active_duration_ms": 20
+                    }))
+                }
+            })
+            .mount(&control_server)
+            .await;
+
+        Mock::given(method("DELETE"))
+            .and(path("/sandboxes/tl_stale_status_gpu_01"))
+            .and(bearer_token(TEST_TL_KEY))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "ok": true })))
+            .mount(&control_server)
+            .await;
+
+        let provider = Arc::new(tensorlake_for(&control_server.uri()));
+        let mut req = CreateSandboxRequest::command("nvidia/cuda:12.6.0-base-ubuntu24.04");
+        req.resources = ResourceSpec::new(4.0, 16_384).with_gpu(GpuSpec::new("H100", 2));
+        provider.create(&req).await.expect("create GPU sandbox");
+
+        let wait_slow = slow_entered.notified();
+        let p_slow = Arc::clone(&provider);
+        let slow_fut = tokio::spawn(async move { p_slow.status("tl_stale_status_gpu_01").await });
+        wait_slow.await;
+
+        // Newer `status` completes first observing `Stopped` (`terminated`), closing the cursor.
+        let fast_st = provider
+            .status("tl_stale_status_gpu_01")
+            .await
+            .expect("fast stopped status");
+        assert_eq!(fast_st.data.state, SandboxState::Stopped);
+
+        // Delayed `Running` status from gen 0 completes later and MUST NOT reopen the cursor!
+        let slow_st = slow_fut.await.unwrap().expect("delayed running status");
+        assert_eq!(slow_st.receipt.resources.gpu_seconds, Some(0.0));
+        assert!(
+            !provider
+                .current_gpu_runtime_state("tl_stale_status_gpu_01")
+                .unwrap()
+                .active,
+            "stale Running status must not reactivate stopped Tensorlake GPU cursor"
+        );
+
+        // Wait 60ms and call `destroy`: stopped interval MUST bill `0.0` GPU-seconds!
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let del = provider
+            .destroy("tl_stale_status_gpu_01")
+            .await
+            .expect("destroy stopped Tensorlake GPU sandbox");
+        assert_eq!(del.receipt.resources.gpu_seconds, Some(0.0));
     }
 }

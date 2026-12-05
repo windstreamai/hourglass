@@ -12,10 +12,11 @@ use crate::config::DEFAULT_PRICING_CATALOG_VERSION;
 use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError};
 use crate::traits::SandboxProvider;
 use crate::types::{
-    BillingModel, CapabilityDescriptor, CreateSandboxRequest, EgressCapability, ExecOutput,
-    ExecRequest, FileReadResponse, FileWriteRequest, IsolationTier, OsEnvironment, OutcomeEnvelope,
-    Receipt, ReceiptCost, ReceiptOutcome, ReceiptResources, ReceiptTimings, ResourceSpec,
-    SandboxHandle, SandboxOperation, SandboxState, SandboxStatus, SecretEnvMap, WorkloadMode,
+    resolve_requested_gpu, BillingModel, CapabilityDescriptor, CreateSandboxRequest,
+    EgressCapability, ExecOutput, ExecRequest, FileReadResponse, FileWriteRequest, GpuSpec,
+    IsolationTier, OsEnvironment, OutcomeEnvelope, Receipt, ReceiptCost, ReceiptOutcome,
+    ReceiptResources, ReceiptTimings, ResourceSpec, SandboxHandle, SandboxOperation, SandboxState,
+    SandboxStatus, SecretEnvMap, WorkloadMode,
 };
 
 /// Default canary token injected into guest `SecretEnvMap` and simulated upstream failures.
@@ -437,6 +438,8 @@ impl FakeSandboxProvider {
                 snapshot_pause_supported: false,
                 command_mode: true,
                 worker_mode: true,
+                gpu_models: Vec::new(),
+                max_gpus: 0,
             },
             billing_model: BillingModel::Local,
             failure_injection: None,
@@ -564,13 +567,59 @@ impl SandboxProvider for FakeSandboxProvider {
             WorkloadMode::Command => SandboxOperation::Create,
             WorkloadMode::Worker => SandboxOperation::SpawnWorker,
         };
-        self.check_failure_injection(None, req.mode, op, &req.resources)?;
+
+        let mut allocated_resources = req.resources.clone();
+        match resolve_requested_gpu(req) {
+            Ok(Some(gpu)) => {
+                if !self.capabilities.satisfies_gpu(&gpu) {
+                    let base_err = HourglassError::provider(
+                        &self.capabilities.provider_id,
+                        FailureCode::CapabilityUnsatisfied,
+                        DiagnosticStep::CapabilityGate,
+                    );
+                    let receipt = self.make_receipt(
+                        None,
+                        req.mode,
+                        op,
+                        &req.resources,
+                        ReceiptTimings::default(),
+                        base_err.to_receipt_outcome(),
+                    );
+                    return Err(base_err.with_receipt(receipt));
+                }
+                let selected_model = self.capabilities.select_gpu_model(&gpu);
+                allocated_resources.gpu = Some(GpuSpec {
+                    model: selected_model,
+                    count: gpu.count,
+                    min_vram_gb: gpu.min_vram_gb,
+                });
+            }
+            Ok(None) => {}
+            Err(_) => {
+                let base_err = HourglassError::provider(
+                    &self.capabilities.provider_id,
+                    FailureCode::CapabilityUnsatisfied,
+                    DiagnosticStep::CapabilityGate,
+                );
+                let receipt = self.make_receipt(
+                    None,
+                    req.mode,
+                    op,
+                    &req.resources,
+                    ReceiptTimings::default(),
+                    base_err.to_receipt_outcome(),
+                );
+                return Err(base_err.with_receipt(receipt));
+            }
+        }
+
+        self.check_failure_injection(None, req.mode, op, &allocated_resources)?;
 
         let sandbox_id = CreateSandboxRequest::new_sandbox_id();
         let entry = FakeSandboxEntry {
             mode: req.mode,
             state: SandboxState::Running,
-            resources: req.resources.clone(),
+            resources: allocated_resources.clone(),
             files: BTreeMap::new(),
             _guest_env: req.env.expose_for_guest_injection().clone(),
         };
@@ -590,7 +639,7 @@ impl SandboxProvider for FakeSandboxProvider {
             Some(sandbox_id),
             req.mode,
             op,
-            &req.resources,
+            &allocated_resources,
             ReceiptTimings {
                 provision_ms: Some(5),
                 ..ReceiptTimings::default()
@@ -923,6 +972,8 @@ mod tests {
             snapshot_pause_supported: true,
             command_mode: true,
             worker_mode: false,
+            gpu_models: Vec::new(),
+            max_gpus: 0,
         };
         let provider = FakeSandboxProvider::with_capabilities(caps, BillingModel::Uptime);
         let receipts = run_mode_aware_conformance(&provider, "ubuntu:24.04")

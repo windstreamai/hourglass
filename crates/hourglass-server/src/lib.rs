@@ -13,12 +13,12 @@ use hourglass_core::{FailureCode, HourglassConfig, HourglassError, PricingCatalo
 use tokio::net::TcpListener;
 
 pub use auth::{
-    GATEWAY_API_KEY_ENV, GatewayAuthConfig, HEADER_HOURGLASS_PROVIDER_KEY, HEADER_PROVIDER_API_KEY,
-    constant_time_verify_digest, extract_request_auth_context,
+    constant_time_verify_digest, extract_request_auth_context, GatewayAuthConfig,
+    GATEWAY_API_KEY_ENV, HEADER_HOURGLASS_PROVIDER_KEY, HEADER_PROVIDER_API_KEY,
 };
-pub use error::{ApiError, ApiErrorResponse, scrubbed_message_for_error, status_code_for_error};
+pub use error::{scrubbed_message_for_error, status_code_for_error, ApiError, ApiErrorResponse};
 pub use openapi::{build_openapi_document, openapi_json_string};
-pub use routes::{GatewayRouterState, build_router};
+pub use routes::{build_router, GatewayRouterState};
 pub use service::{
     CreateSandboxApiRequest, DestroyAck, ExecSseFrame, ExecStreamChunkPayload,
     ExecStreamExitPayload, FileReadApiResponse, FileWriteAck, GatewayService, HealthResponse,
@@ -47,9 +47,12 @@ pub async fn serve_with_auth(
 ) -> Result<(), HourglassError> {
     let bind_addr = config.server.bind.clone();
     let service = Arc::new(GatewayService::from_config(config, catalog)?);
-    let listener = TcpListener::bind(&bind_addr)
-        .await
-        .map_err(|_| HourglassError::routing(FailureCode::InternalError, hourglass_core::DiagnosticStep::Config))?;
+    let listener = TcpListener::bind(&bind_addr).await.map_err(|_| {
+        HourglassError::routing(
+            FailureCode::InternalError,
+            hourglass_core::DiagnosticStep::Config,
+        )
+    })?;
     serve_listener(listener, service, auth).await
 }
 
@@ -60,9 +63,12 @@ pub async fn serve_listener(
     auth: GatewayAuthConfig,
 ) -> Result<(), HourglassError> {
     let router = build_router(service, auth);
-    axum::serve(listener, router)
-        .await
-        .map_err(|_| HourglassError::routing(FailureCode::InternalError, hourglass_core::DiagnosticStep::Config))
+    axum::serve(listener, router).await.map_err(|_| {
+        HourglassError::routing(
+            FailureCode::InternalError,
+            hourglass_core::DiagnosticStep::Config,
+        )
+    })
 }
 
 #[cfg(test)]

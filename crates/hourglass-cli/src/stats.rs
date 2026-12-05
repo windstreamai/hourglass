@@ -7,9 +7,11 @@ use std::path::Path;
 
 use clap::Args;
 use hourglass_core::telemetry::{LocalLedgerSink, ReceiptFilter};
-use hourglass_core::{HourglassConfig, HourglassError, PricingCatalog, WorkloadMode};
+use hourglass_core::{
+    HourglassConfig, HourglassError, PricingCatalog, TelemetrySinkKind, WorkloadMode,
+};
 
-use crate::format::{CliWorkloadMode, TableOutputFormat, format_benchmark_summaries};
+use crate::format::{format_benchmark_summaries, CliWorkloadMode, TableOutputFormat};
 
 /// Arguments for `hourglass stats`.
 #[derive(Debug, Clone, Args, Default, PartialEq, Eq)]
@@ -38,12 +40,23 @@ pub fn run_stats(
     catalog: &PricingCatalog,
 ) -> Result<String, HourglassError> {
     config.validate()?;
-    let ledger_path = args
-        .ledger
-        .as_deref()
-        .map(Path::new)
-        .unwrap_or(config.telemetry.ledger_path.as_path());
-    let ledger = LocalLedgerSink::open(ledger_path)?;
+    let (ledger_path, jsonl_path) = match args.ledger.as_deref() {
+        Some(override_str) => (Path::new(override_str), None),
+        None => (
+            config.telemetry.ledger_path.as_path(),
+            if config.telemetry.sink == TelemetrySinkKind::LocalLedger {
+                config.telemetry.jsonl_path.as_deref()
+            } else {
+                None
+            },
+        ),
+    };
+    let ledger = LocalLedgerSink::open_with_jsonl(ledger_path, jsonl_path)?;
+    if let Some(store) =
+        crate::commands::CliSandboxStateStore::from_ledger_and_jsonl_path(ledger_path, jsonl_path)
+    {
+        store.replay_pending_receipts_into_ledger(&ledger)?;
+    }
     run_stats_from_ledger(args, &ledger, catalog)
 }
 

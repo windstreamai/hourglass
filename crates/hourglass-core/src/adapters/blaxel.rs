@@ -18,16 +18,19 @@ use uuid::Uuid;
 use crate::adapters::common::{
     argv_to_posix_command, build_provider_receipt, elapsed_ms, encode_rel_path_segments,
     is_valid_sandbox_id, map_reqwest_transport_error, map_upstream_http_status,
-    normalize_workspace_path, require_valid_sandbox_id, validate_exec_argv,
+    normalize_workspace_path, require_valid_sandbox_id, resolve_provider_gpu_allocation,
+    validate_exec_argv,
 };
 use crate::config::{BlaxelProviderConfig, PricingCatalog};
 use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError};
 use crate::traits::{CredentialSource, ProviderCredentials, RequestAuthContext, SandboxProvider};
+#[cfg(test)]
+use crate::types::EgressPolicy;
 use crate::types::{
-    BillingModel, CapabilityDescriptor, CreateSandboxRequest, EgressCapability, EgressPolicy,
-    ExecOutput, ExecRequest, FileReadResponse, FileWriteRequest, IsolationTier, OsEnvironment,
-    OutcomeEnvelope, Receipt, ReceiptOutcome, ReceiptTimings, ResourceSpec, SandboxHandle,
-    SandboxOperation, SandboxState, SandboxStatus, WorkloadMode,
+    BillingModel, CapabilityDescriptor, CreateSandboxRequest, EgressCapability, ExecOutput,
+    ExecRequest, FileReadResponse, FileWriteRequest, IsolationTier, OsEnvironment, OutcomeEnvelope,
+    Receipt, ReceiptOutcome, ReceiptTimings, ResourceSpec, SandboxHandle, SandboxOperation,
+    SandboxState, SandboxStatus, WorkloadMode,
 };
 
 /// Canonical provider identifier for Blaxel Sandboxes.
@@ -83,6 +86,8 @@ impl BlaxelProvider {
             snapshot_pause_supported: true,
             command_mode: true,
             worker_mode: true,
+            gpu_models: Vec::new(),
+            max_gpus: 0,
         }
     }
 
@@ -449,6 +454,7 @@ fn extract_observed_blaxel_resources(resp: &BlaxelSandboxResponse) -> Option<Res
         vcpu,
         memory_mb,
         disk_mb: None,
+        gpu: None,
     })
 }
 
@@ -509,7 +515,10 @@ impl SandboxProvider for BlaxelProvider {
             WorkloadMode::Command => SandboxOperation::Create,
             WorkloadMode::Worker => SandboxOperation::SpawnWorker,
         };
-        if matches!(req.egress, EgressPolicy::Allowlist(_)) {
+        if !self
+            .capabilities
+            .satisfies(&req.capabilities, req.mode, &req.egress)
+        {
             let err = HourglassError::provider(
                 PROVIDER_ID,
                 FailureCode::CapabilityUnsatisfied,
@@ -523,6 +532,14 @@ impl SandboxProvider for BlaxelProvider {
                 &req.resources,
             ));
         }
+        resolve_provider_gpu_allocation(
+            &self.capabilities,
+            BillingModel::ActiveCpu,
+            self.pricing_catalog.as_ref(),
+            req,
+            operation,
+            None,
+        )?;
 
         let (api_key, api_base, workspace, region) =
             self.resolve_creds(None, req.mode, operation, &req.resources)?;
@@ -627,6 +644,7 @@ impl SandboxProvider for BlaxelProvider {
             vcpu: req.resources.vcpu,
             memory_mb: payload.spec.runtime.memory,
             disk_mb: req.resources.disk_mb,
+            gpu: None,
         });
         let provision_ms = elapsed_ms(started).max(1);
         self.sessions

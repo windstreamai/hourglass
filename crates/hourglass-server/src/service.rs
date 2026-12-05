@@ -237,6 +237,26 @@ pub trait StreamingExecBackend: Send + Sync {
         sandbox_id: &'a str,
         req: &'a ExecRequest,
     ) -> BoxFuture<'a, Result<ExecEventStream, HourglassError>>;
+
+    /// Optional allocated-GPU runtime generation token captured before starting `exec_stream`.
+    fn current_gpu_generation(&self, _sandbox_id: &str) -> Option<u64> {
+        None
+    }
+
+    /// Atomically settles incremental allocated-GPU seconds for `sandbox_id` upon stream
+    /// completion, error, or client disconnect.
+    fn settle_allocated_gpu_seconds(
+        &self,
+        _sandbox_id: &str,
+        _expected_generation: Option<u64>,
+        spec: &ResourceSpec,
+        fallback_exec_ms: u64,
+    ) -> Option<f64> {
+        spec.gpu
+            .as_ref()
+            .filter(|g| g.is_valid())
+            .map(|g| (g.count as f64) * ((fallback_exec_ms as f64) / 1000.0))
+    }
 }
 
 impl StreamingExecBackend for CloudflareProvider {
@@ -256,6 +276,25 @@ impl StreamingExecBackend for ModalProvider {
         req: &'a ExecRequest,
     ) -> BoxFuture<'a, Result<ExecEventStream, HourglassError>> {
         Box::pin(async move { ModalProvider::exec_stream(self, sandbox_id, req).await })
+    }
+
+    fn current_gpu_generation(&self, sandbox_id: &str) -> Option<u64> {
+        ModalProvider::current_gpu_generation(self, sandbox_id)
+    }
+
+    fn settle_allocated_gpu_seconds(
+        &self,
+        sandbox_id: &str,
+        expected_generation: Option<u64>,
+        spec: &ResourceSpec,
+        fallback_exec_ms: u64,
+    ) -> Option<f64> {
+        self.settle_stream_gpu_seconds_for_generation(
+            sandbox_id,
+            expected_generation,
+            spec,
+            fallback_exec_ms,
+        )
     }
 }
 
@@ -318,7 +357,8 @@ impl GatewayService {
 
         if config.providers.docker.enabled {
             let docker =
-                DockerProvider::with_catalog(Arc::clone(&credential_source), catalog.clone());
+                DockerProvider::with_catalog(Arc::clone(&credential_source), catalog.clone())
+                    .with_docker_config(&config.providers.docker);
             providers.push(Arc::new(docker));
         }
 
@@ -568,6 +608,11 @@ impl GatewayService {
         &self,
         id: &str,
     ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError> {
+        if self.router.owner_provider_id(id).is_none() {
+            if let Some(provider_id) = self.find_unregistered_cleanup_owner(id) {
+                return self.router.status_on(&provider_id, id).await;
+            }
+        }
         self.router.status(id).await
     }
 
@@ -602,12 +647,36 @@ impl GatewayService {
         };
 
         if let Some(streaming_backend) = self.streaming_backends.get(&provider_id).cloned() {
+            let tracked_spec = self.router.sandbox_resources(id).unwrap_or_default();
+            let stream_gpu_generation = streaming_backend.current_gpu_generation(id);
             let started = Instant::now();
             let event_stream = match streaming_backend.exec_stream(id, &req).await {
                 Ok(stream) => stream,
                 Err(err) => {
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
+                    let pre_header_exec_ms = match err.receipt().and_then(|r| r.timings.exec_ms) {
+                        Some(adapter_ms) => adapter_ms,
+                        None if err.receipt().is_none()
+                            && err.config_error.is_none()
+                            && err.diagnostic_step() == DiagnosticStep::Exec
+                            && matches!(
+                                err.failure_code(),
+                                FailureCode::ExecTimeout | FailureCode::Provider5xx
+                            ) =>
+                        {
+                            elapsed_ms
+                        }
+                        None => 0,
+                    };
                     return Err(self
-                        .emit_stream_failure_receipt(err, id, &provider_id)
+                        .emit_stream_failure_receipt(
+                            err,
+                            id,
+                            &provider_id,
+                            stream_gpu_generation,
+                            &tracked_spec,
+                            pre_header_exec_ms,
+                        )
                         .await);
                 }
             };
@@ -621,42 +690,67 @@ impl GatewayService {
             tokio::spawn(async move {
                 let mut stream = event_stream;
                 let mut had_error = false;
+                let mut saw_exit = false;
+                let mut client_disconnected = false;
 
-                while let Some(next_item) = stream.next().await {
+                loop {
+                    let next_item = tokio::select! {
+                        biased;
+                        _ = tx.closed() => {
+                            client_disconnected = true;
+                            break;
+                        }
+                        item = stream.next() => item,
+                    };
+                    let Some(next_item) = next_item else {
+                        break;
+                    };
                     match next_item {
                         Ok(ExecStreamEvent::Stdout { data }) => {
                             let payload = ExecStreamChunkPayload::from_bytes(&data);
                             if tx.send(ExecSseFrame::Stdout(payload)).await.is_err() {
-                                return;
+                                client_disconnected = true;
+                                break;
                             }
                         }
                         Ok(ExecStreamEvent::Stderr { data }) => {
                             let payload = ExecStreamChunkPayload::from_bytes(&data);
                             if tx.send(ExecSseFrame::Stderr(payload)).await.is_err() {
-                                return;
+                                client_disconnected = true;
+                                break;
                             }
                         }
                         Ok(ExecStreamEvent::Exit { exit_code }) => {
+                            saw_exit = true;
                             if tx
                                 .send(ExecSseFrame::Exit(ExecStreamExitPayload { exit_code }))
                                 .await
                                 .is_err()
                             {
-                                return;
+                                client_disconnected = true;
+                                break;
                             }
                         }
                         Err(mut hg_err) => {
                             had_error = true;
                             let exec_ms = started.elapsed().as_millis() as u64;
-                            let rcpt = hg_err.receipt().cloned().unwrap_or_else(|| {
-                                build_gateway_exec_receipt(
-                                    &catalog,
-                                    &provider_id_owned,
+                            let gpu_seconds_override = streaming_backend
+                                .settle_allocated_gpu_seconds(
                                     &sandbox_id_owned,
+                                    stream_gpu_generation,
+                                    &tracked_spec,
                                     exec_ms,
-                                    hg_err.to_receipt_outcome(),
-                                )
-                            });
+                                );
+                            let rcpt = enrich_gateway_stream_error_receipt(
+                                hg_err.receipt(),
+                                &catalog,
+                                &provider_id_owned,
+                                &sandbox_id_owned,
+                                &tracked_spec,
+                                exec_ms,
+                                gpu_seconds_override,
+                                hg_err.to_receipt_outcome(),
+                            );
                             let _ = sink.emit(&rcpt).await;
                             hg_err = hg_err.with_receipt(rcpt);
                             let _ = tx
@@ -669,17 +763,34 @@ impl GatewayService {
                     }
                 }
 
+                drop(stream);
+
                 if !had_error {
                     let exec_ms = started.elapsed().as_millis() as u64;
+                    let gpu_seconds_override = streaming_backend.settle_allocated_gpu_seconds(
+                        &sandbox_id_owned,
+                        stream_gpu_generation,
+                        &tracked_spec,
+                        exec_ms,
+                    );
+                    let outcome = if client_disconnected && !saw_exit {
+                        ReceiptOutcome::failure(FailureCode::InternalError, DiagnosticStep::Exec)
+                    } else {
+                        ReceiptOutcome::success()
+                    };
                     let receipt = build_gateway_exec_receipt(
                         &catalog,
                         &provider_id_owned,
                         &sandbox_id_owned,
+                        &tracked_spec,
                         exec_ms,
-                        ReceiptOutcome::success(),
+                        gpu_seconds_override,
+                        outcome,
                     );
                     let _ = sink.emit(&receipt).await;
-                    let _ = tx.send(ExecSseFrame::Receipt(receipt)).await;
+                    if !client_disconnected {
+                        let _ = tx.send(ExecSseFrame::Receipt(receipt)).await;
+                    }
                 }
             });
 
@@ -748,6 +859,11 @@ impl GatewayService {
         &self,
         id: &str,
     ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError> {
+        if self.router.owner_provider_id(id).is_none() {
+            if let Some(provider_id) = self.find_unregistered_cleanup_owner(id) {
+                return self.router.drain_on(&provider_id, id).await;
+            }
+        }
         self.router.drain(id).await
     }
 
@@ -757,11 +873,31 @@ impl GatewayService {
         id: &str,
     ) -> Result<OutcomeEnvelope<DestroyAck>, HourglassError> {
         let sandbox_id = id.to_string();
-        let outcome = self.router.destroy(id).await?;
+        let outcome = if self.router.owner_provider_id(id).is_none() {
+            if let Some(provider_id) = self.find_unregistered_cleanup_owner(id) {
+                self.router.destroy_on(&provider_id, id).await?
+            } else {
+                self.router.destroy(id).await?
+            }
+        } else {
+            self.router.destroy(id).await?
+        };
         Ok(outcome.map(|()| DestroyAck {
             sandbox_id,
             destroyed: true,
         }))
+    }
+
+    fn find_unregistered_cleanup_owner(&self, id: &str) -> Option<String> {
+        self.router
+            .providers()
+            .iter()
+            .find(|p| {
+                p.current_gpu_runtime_state(id)
+                    .is_some_and(|state| !state.destroyed)
+                    || p.current_sandbox_resources(id).is_some()
+            })
+            .map(|p| p.provider_id().to_string())
     }
 
     /// Queries per-`(provider, mode, measurement_vantage)` benchmark summaries from the active
@@ -843,21 +979,43 @@ impl GatewayService {
         err.with_receipt(receipt)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn emit_stream_failure_receipt(
         &self,
         err: HourglassError,
         sandbox_id: &str,
         provider_id: &str,
+        expected_generation: Option<u64>,
+        spec: &ResourceSpec,
+        elapsed_exec_ms: u64,
     ) -> HourglassError {
-        let receipt = err.receipt().cloned().unwrap_or_else(|| {
-            build_gateway_exec_receipt(
-                &self.catalog,
-                provider_id,
-                sandbox_id,
-                0,
-                err.to_receipt_outcome(),
-            )
-        });
+        // When `err` does not already carry an adapter-settled GPU receipt (e.g. a custom test
+        // backend returning a bare error after `elapsed_exec_ms > 0`), settle via the backend if
+        // metered; otherwise preserve the adapter's attached `gpu_seconds`.
+        let gpu_seconds_override = match err.receipt() {
+            Some(ex) if ex.timings.exec_ms.is_some() || elapsed_exec_ms == 0 => {
+                ex.resources.gpu_seconds
+            }
+            _ if elapsed_exec_ms > 0 => self.streaming_backends.get(provider_id).and_then(|b| {
+                b.settle_allocated_gpu_seconds(
+                    sandbox_id,
+                    expected_generation,
+                    spec,
+                    elapsed_exec_ms,
+                )
+            }),
+            _ => None,
+        };
+        let receipt = enrich_gateway_stream_error_receipt(
+            err.receipt(),
+            &self.catalog,
+            provider_id,
+            sandbox_id,
+            spec,
+            elapsed_exec_ms,
+            gpu_seconds_override,
+            err.to_receipt_outcome(),
+        );
         let _ = self.sink.emit(&receipt).await;
         err.with_receipt(receipt)
     }
@@ -874,6 +1032,16 @@ impl GatewayService {
         let safe_sandbox_id = sandbox_id
             .filter(|id| hourglass_core::telemetry::is_safe_receipt_identifier(id, false))
             .map(str::to_string);
+        let (gpu_model, gpu_count, gpu_seconds) = match &spec.gpu {
+            Some(gpu) if gpu.is_valid() => (
+                gpu.model
+                    .as_deref()
+                    .map(hourglass_core::canonicalize_gpu_model),
+                Some(gpu.count),
+                Some(0.0),
+            ),
+            _ => (None, None, None),
+        };
         let resources = ReceiptResources {
             vcpu: if spec.vcpu.is_finite() && spec.vcpu > 0.0 {
                 spec.vcpu
@@ -889,6 +1057,9 @@ impl GatewayService {
             memory_gb_seconds: 0.0,
             disk_gb_seconds: None,
             peak_memory_mb: None,
+            gpu_model,
+            gpu_count,
+            gpu_seconds,
         };
         let billing_model = self
             .catalog
@@ -915,15 +1086,141 @@ impl GatewayService {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn enrich_gateway_stream_error_receipt(
+    existing: Option<&Receipt>,
+    catalog: &PricingCatalog,
+    provider_id: &str,
+    sandbox_id: &str,
+    tracked_spec: &ResourceSpec,
+    elapsed_exec_ms: u64,
+    gpu_seconds_override: Option<f64>,
+    outcome: ReceiptOutcome,
+) -> Receipt {
+    let Some(ex) = existing else {
+        return build_gateway_exec_receipt(
+            catalog,
+            provider_id,
+            sandbox_id,
+            tracked_spec,
+            elapsed_exec_ms,
+            gpu_seconds_override,
+            outcome,
+        );
+    };
+
+    let timing_exec_ms = ex.timings.exec_ms.unwrap_or(elapsed_exec_ms);
+
+    // When the adapter already attached `timings.exec_ms` (e.g. Modal pre-header 502 on an
+    // already-stopped sandbox where `vcpu_seconds == 0.0` while `exec_ms > 0`), preserve the
+    // adapter's metered compute duration rather than re-inflating CPU/memory from request latency.
+    let mut resources = if ex.timings.exec_ms.is_some() {
+        let adapter_active_secs = if ex.resources.vcpu.is_finite() && ex.resources.vcpu > 0.0 {
+            (ex.resources.vcpu_seconds / ex.resources.vcpu).max(0.0)
+        } else {
+            0.0
+        };
+        let memory_gb = (tracked_spec.memory_mb as f64) / 1024.0;
+        let disk_gb_seconds = tracked_spec
+            .disk_mb
+            .map(|mb| ((mb as f64) / 1024.0) * adapter_active_secs)
+            .or(ex.resources.disk_gb_seconds);
+        let (gpu_model, gpu_count, default_gpu_secs) = match &tracked_spec.gpu {
+            Some(gpu) if gpu.is_valid() => (
+                gpu.model
+                    .as_deref()
+                    .map(hourglass_core::canonicalize_gpu_model),
+                Some(gpu.count),
+                Some((gpu.count as f64) * adapter_active_secs),
+            ),
+            _ => (
+                ex.resources.gpu_model.clone(),
+                ex.resources.gpu_count,
+                ex.resources.gpu_seconds,
+            ),
+        };
+        ReceiptResources {
+            vcpu: tracked_spec.vcpu,
+            memory_mb: tracked_spec.memory_mb,
+            vcpu_seconds: tracked_spec.vcpu * adapter_active_secs,
+            memory_gb_seconds: memory_gb * adapter_active_secs,
+            disk_gb_seconds,
+            peak_memory_mb: ex.resources.peak_memory_mb,
+            gpu_model,
+            gpu_count,
+            gpu_seconds: gpu_seconds_override
+                .or(ex.resources.gpu_seconds)
+                .or(default_gpu_secs),
+        }
+    } else {
+        let mut r = ReceiptResources::from_spec_and_duration_ms(tracked_spec, timing_exec_ms)
+            .with_peak_memory_mb(ex.resources.peak_memory_mb);
+        if let Some(gpu_secs) = gpu_seconds_override {
+            if r.gpu_count.is_some() {
+                r.gpu_seconds = Some(gpu_secs);
+            }
+        }
+        r
+    };
+    if resources.gpu_count.is_none() {
+        resources.gpu_seconds = None;
+    }
+
+    let provider_reported_cost_usd = ex
+        .cost
+        .provider_reported_cost_usd
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    let cost = catalog
+        .build_receipt_cost(provider_id, &resources, provider_reported_cost_usd)
+        .unwrap_or(ReceiptCost {
+            billing_model: BillingModel::Local,
+            pricing_catalog_version: catalog.pricing_catalog_version.clone(),
+            catalog_estimated_cost_usd: 0.0,
+            provider_reported_cost_usd,
+        });
+    let safe_sandbox_id = hourglass_core::telemetry::is_safe_receipt_identifier(sandbox_id, false)
+        .then(|| sandbox_id.to_string());
+    let safe_provider = if hourglass_core::telemetry::is_safe_receipt_identifier(provider_id, false)
+    {
+        provider_id
+    } else {
+        GATEWAY_PROVIDER_ID
+    };
+    let mut rcpt = Receipt::new(
+        safe_sandbox_id,
+        safe_provider,
+        WorkloadMode::Command,
+        SandboxOperation::Exec,
+        false,
+        ReceiptTimings {
+            exec_ms: Some(timing_exec_ms),
+            ..ReceiptTimings::default()
+        },
+        resources,
+        cost,
+        outcome,
+    );
+    if hourglass_core::telemetry::is_safe_receipt_identifier(&ex.receipt_id, false) {
+        rcpt.receipt_id = ex.receipt_id.clone();
+    }
+    rcpt
+}
+
 fn build_gateway_exec_receipt(
     catalog: &PricingCatalog,
     provider_id: &str,
     sandbox_id: &str,
+    spec: &ResourceSpec,
     exec_ms: u64,
+    gpu_seconds_override: Option<f64>,
     outcome: ReceiptOutcome,
 ) -> Receipt {
-    let spec = ResourceSpec::default();
-    let resources = ReceiptResources::from_spec_and_duration_ms(&spec, exec_ms);
+    let mut resources = ReceiptResources::from_spec_and_duration_ms(spec, exec_ms);
+    if let Some(gpu_secs) = gpu_seconds_override {
+        if resources.gpu_count.is_some() {
+            resources.gpu_seconds = Some(gpu_secs);
+        }
+    }
     let cost = catalog
         .build_receipt_cost(provider_id, &resources, None)
         .unwrap_or(ReceiptCost {

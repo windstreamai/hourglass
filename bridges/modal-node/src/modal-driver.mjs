@@ -2,6 +2,23 @@ import crypto from "node:crypto";
 import http from "node:http";
 
 const SANDBOX_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
+const MODAL_GPU_SPEC_PATTERN = /^(T4|L4|A10G|L40S|A100-40GB|A100-80GB|H100|H200|B200)(?::([1-8]))?$/i;
+
+export function normalizeModalGpuSpec(raw) {
+  if (raw === undefined || raw === null || raw === "") {
+    return undefined;
+  }
+  if (typeof raw !== "string") {
+    throw new BridgeHttpError(400, "capability_unsatisfied", "capability_gate");
+  }
+  const match = MODAL_GPU_SPEC_PATTERN.exec(raw.trim());
+  if (!match) {
+    throw new BridgeHttpError(400, "capability_unsatisfied", "capability_gate");
+  }
+  const sku = match[1].toUpperCase();
+  const count = match[2] ? Number(match[2]) : 1;
+  return count > 1 ? `${sku}:${count}` : sku;
+}
 
 export class BridgeHttpError extends Error {
   constructor(status, code, step) {
@@ -84,6 +101,7 @@ export function createModalBridgeDriver({
   defaultAppName = "hourglass-sandboxes",
   teardownPollAttempts = 20,
   teardownPollIntervalMs = 250,
+  exitWatchIntervalMs = 5,
 }) {
   if (!modalClient) {
     throw new Error("modalClient is required");
@@ -104,6 +122,7 @@ export function createModalBridgeDriver({
     const env =
       body.env && typeof body.env === "object" && !Array.isArray(body.env) ? body.env : {};
 
+    const gpu = normalizeModalGpuSpec(body.gpu);
     const app = await modalClient.apps.fromName(appName, { createIfMissing: true });
     const image = modalClient.images.fromRegistry(imageRef);
     const requestedVcpu = Number(body.vcpu);
@@ -114,6 +133,7 @@ export function createModalBridgeDriver({
       cpu: vcpu / 2, // Modal reserves physical cores, with two vCPUs per core.
       memoryMiB: Number(body.memory_mb) > 0 ? Number(body.memory_mb) : 512,
       env,
+      ...(gpu ? { gpu } : {}),
     };
     const entrypoint =
       Array.isArray(body.entrypoint) && body.entrypoint.length > 0
@@ -127,11 +147,69 @@ export function createModalBridgeDriver({
       : await modalClient.sandboxes.create(app, image, createOpts);
 
     const id = sb.sandboxId;
-    sessions.set(id, {
+    const entry = {
       sb,
       mode,
       createdAt: performance.now(),
-    });
+      ttlMs: createOpts.timeoutMs,
+      stoppedAt: null,
+      exitCode: null,
+      watchTimer: null,
+      activeDestroyCount: 0,
+      waitActive: false,
+      ensureExitWatcher: null,
+    };
+    function startPollExitWatcher() {
+      if (
+        exitWatchIntervalMs <= 0 ||
+        typeof sb.poll !== "function" ||
+        entry.watchTimer !== null ||
+        entry.stoppedAt !== null ||
+        entry.activeDestroyCount > 0
+      ) {
+        return;
+      }
+      let pollInFlight = false;
+      const timer = setInterval(() => {
+        if (pollInFlight || entry.stoppedAt !== null || entry.activeDestroyCount > 0) {
+          return;
+        }
+        pollInFlight = true;
+        Promise.resolve()
+          .then(() => sb.poll())
+          .then((code) => {
+            latchSandboxExit(entry, code);
+          })
+          .catch(() => {})
+          .finally(() => {
+            pollInFlight = false;
+          });
+      }, exitWatchIntervalMs);
+      timer.unref?.();
+      entry.watchTimer = timer;
+    }
+    entry.ensureExitWatcher = startPollExitWatcher;
+
+    if (typeof sb.wait === "function") {
+      entry.waitActive = true;
+      Promise.resolve()
+        .then(() => sb.wait())
+        .then((code) => {
+          entry.waitActive = false;
+          if (Number.isInteger(code)) {
+            latchSandboxExit(entry, code);
+          } else if (entry.stoppedAt === null) {
+            startPollExitWatcher();
+          }
+        })
+        .catch(() => {
+          entry.waitActive = false;
+          startPollExitWatcher();
+        });
+    } else {
+      startPollExitWatcher();
+    }
+    sessions.set(id, entry);
 
     return {
       id,
@@ -154,23 +232,49 @@ export function createModalBridgeDriver({
     if (!Array.isArray(body.argv) || body.argv.length === 0 || !body.argv[0]) {
       throw new BridgeHttpError(400, "invalid_request", "exec");
     }
+    const preExecStopped = Number.isInteger(entry.exitCode) || entry.stoppedAt !== null;
     const started = performance.now();
-    const proc = await entry.sb.exec(body.argv.map(String), {
-      workdir: typeof body.cwd === "string" && body.cwd.length > 0 ? body.cwd : undefined,
-      env: body.env && typeof body.env === "object" ? body.env : undefined,
-      timeoutMs: Number(body.timeout_ms) > 0 ? Number(body.timeout_ms) : undefined,
-    });
-    const [stdoutText, stderrText, exitCode] = await Promise.all([
-      proc.stdout.readText(),
-      proc.stderr.readText(),
-      proc.wait(),
-    ]);
-    return {
-      exit_code: exitCode,
-      stdout_b64: Buffer.from(stdoutText, "utf8").toString("base64"),
-      stderr_b64: Buffer.from(stderrText, "utf8").toString("base64"),
-      exec_ms: Math.max(1, Math.round(performance.now() - started)),
-    };
+    let procSpawned = false;
+    try {
+      const proc = await entry.sb.exec(body.argv.map(String), {
+        workdir: typeof body.cwd === "string" && body.cwd.length > 0 ? body.cwd : undefined,
+        env: body.env && typeof body.env === "object" ? body.env : undefined,
+        timeoutMs: Number(body.timeout_ms) > 0 ? Number(body.timeout_ms) : undefined,
+      });
+      procSpawned = true;
+      const [stdoutText, stderrText, exitCode] = await Promise.all([
+        proc.stdout.readText(),
+        proc.stderr.readText(),
+        proc.wait(),
+      ]);
+      return {
+        exit_code: exitCode,
+        stdout_b64: Buffer.from(stdoutText, "utf8").toString("base64"),
+        stderr_b64: Buffer.from(stderrText, "utf8").toString("base64"),
+        exec_ms: Math.max(1, Math.round(performance.now() - started)),
+      };
+    } catch (err) {
+      let executedMs = 0;
+      if (!preExecStopped && (procSpawned || (entry.stoppedAt !== null && entry.stoppedAt > started))) {
+        try {
+          await observeStoppedDurationMs(id);
+        } catch {
+          // Best-effort stop probe only.
+        }
+        const lifetimeEnd = entry.createdAt + entry.ttlMs;
+        const stopBound =
+          entry.stoppedAt !== null
+            ? Math.min(entry.stoppedAt, lifetimeEnd)
+            : Math.min(performance.now(), lifetimeEnd);
+        if (stopBound > started) {
+          executedMs = Math.max(1, Math.round(stopBound - started));
+        }
+      }
+      if (err && typeof err === "object") {
+        err.hgExecDurationMs = executedMs;
+      }
+      throw err;
+    }
   }
 
   async function writeFile(id, workspacePath, rawBuffer) {
@@ -202,16 +306,39 @@ export function createModalBridgeDriver({
     };
   }
 
+  function latchSandboxExit(entry, code) {
+    if (!Number.isInteger(code)) {
+      return;
+    }
+    if (!Number.isInteger(entry.exitCode)) {
+      entry.exitCode = code;
+    }
+    if (entry.stoppedAt === null) {
+      entry.stoppedAt = performance.now();
+    }
+    if (entry.watchTimer !== null) {
+      clearInterval(entry.watchTimer);
+      entry.watchTimer = null;
+    }
+  }
+
   async function getStatus(id) {
     const entry = requireSession(id, "status");
-    const pollCode = await entry.sb.poll();
-    const running = !Number.isInteger(pollCode);
+    if (!Number.isInteger(entry.exitCode)) {
+      const observed = await entry.sb.poll();
+      latchSandboxExit(entry, observed);
+    }
+    const exitCode = entry.exitCode;
+    const running = !Number.isInteger(exitCode);
+    const effectiveEnd = entry.stoppedAt ?? performance.now();
+    const rawActiveMs = Math.max(1, Math.round(effectiveEnd - entry.createdAt));
+    const activeDurationMs = Math.min(rawActiveMs, entry.ttlMs);
     return {
       id,
       mode: entry.mode,
       status: running ? "running" : "stopped",
-      exit_code: running ? null : pollCode,
-      active_duration_ms: Math.max(1, Math.round(performance.now() - entry.createdAt)),
+      exit_code: running ? null : exitCode,
+      active_duration_ms: activeDurationMs,
     };
   }
 
@@ -228,35 +355,79 @@ export function createModalBridgeDriver({
 
   async function destroySandbox(id) {
     const entry = requireSession(id, "teardown");
+    entry.activeDestroyCount += 1;
+    if (entry.watchTimer !== null) {
+      clearInterval(entry.watchTimer);
+      entry.watchTimer = null;
+    }
     const started = performance.now();
-    await entry.sb.terminate();
-
-    let confirmed = false;
-    for (let attempt = 0; attempt < teardownPollAttempts; attempt++) {
-      const pollExit = await entry.sb.poll();
-      if (Number.isInteger(pollExit)) {
-        confirmed = true;
-        break;
-      }
-      if (attempt + 1 < teardownPollAttempts) {
-        await new Promise((r) => setTimeout(r, teardownPollIntervalMs));
-      }
-    }
-
     try {
-      entry.sb.detach?.();
-    } catch {
-      // Ignore local gRPC stream detach cleanup errors after termination poll.
-    }
+      await entry.sb.terminate();
 
-    if (!confirmed) {
-      throw new BridgeHttpError(502, "teardown_unconfirmed", "teardown");
+      let confirmed = Number.isInteger(entry.exitCode);
+      for (let attempt = 0; !confirmed && attempt < teardownPollAttempts; attempt++) {
+        const pollExit = await entry.sb.poll();
+        latchSandboxExit(entry, pollExit);
+        if (Number.isInteger(entry.exitCode)) {
+          confirmed = true;
+          break;
+        }
+        if (attempt + 1 < teardownPollAttempts) {
+          await new Promise((r) => setTimeout(r, teardownPollIntervalMs));
+        }
+      }
+
+      if (!confirmed) {
+        throw new BridgeHttpError(502, "teardown_unconfirmed", "teardown");
+      }
+
+      try {
+        entry.sb.detach?.();
+      } catch {
+        // Ignore local gRPC stream detach cleanup errors after confirmed termination.
+      }
+
+      const effectiveEnd = entry.stoppedAt ?? performance.now();
+      const rawActiveMs = Math.max(1, Math.round(effectiveEnd - entry.createdAt));
+      const activeDurationMs = Math.min(rawActiveMs, entry.ttlMs);
+      sessions.delete(id);
+      return {
+        destroyed: true,
+        teardown_ms: Math.max(1, Math.round(performance.now() - started)),
+        active_duration_ms: activeDurationMs,
+      };
+    } finally {
+      entry.activeDestroyCount = Math.max(0, entry.activeDestroyCount - 1);
+      if (
+        entry.activeDestroyCount === 0 &&
+        sessions.has(id) &&
+        entry.stoppedAt === null &&
+        !entry.waitActive
+      ) {
+        entry.ensureExitWatcher?.();
+      }
     }
-    sessions.delete(id);
-    return {
-      destroyed: true,
-      teardown_ms: Math.max(1, Math.round(performance.now() - started)),
-    };
+  }
+
+  async function observeStoppedDurationMs(id) {
+    const entry = sessions.get(id);
+    if (!entry) {
+      return null;
+    }
+    if (!Number.isInteger(entry.exitCode) && typeof entry.sb.poll === "function") {
+      try {
+        const observed = await entry.sb.poll();
+        latchSandboxExit(entry, observed);
+      } catch {
+        // Fall through and check if a concurrent watcher latched `entry.exitCode`.
+      }
+    }
+    if (!Number.isInteger(entry.exitCode)) {
+      return null;
+    }
+    const effectiveEnd = entry.stoppedAt ?? performance.now();
+    const rawActiveMs = Math.max(1, Math.round(effectiveEnd - entry.createdAt));
+    return Math.min(rawActiveMs, entry.ttlMs);
   }
 
   return {
@@ -267,6 +438,7 @@ export function createModalBridgeDriver({
     getStatus,
     drainSandbox,
     destroySandbox,
+    observeStoppedDurationMs,
   };
 }
 
@@ -296,6 +468,7 @@ function sendJson(res, status, payload, extraHeaders = {}) {
 export function createModalBridgeRequestListener({ driver, apiKey }) {
   return async (req, res) => {
     let pathname = "/";
+    let targetSandboxId = null;
     try {
       const rawUrl = req.url || "/";
       // Reject raw `..` segments before URL normalization collapses them.
@@ -341,6 +514,7 @@ export function createModalBridgeRequestListener({ driver, apiKey }) {
       const slashIdx = rest.indexOf("/");
       if (slashIdx === -1) {
         const id = validateSandboxId(rest);
+        targetSandboxId = id;
         if (req.method === "GET") {
           sendJson(res, 200, await driver.getStatus(id));
           return;
@@ -353,6 +527,7 @@ export function createModalBridgeRequestListener({ driver, apiKey }) {
       }
 
       const id = validateSandboxId(rest.slice(0, slashIdx));
+      targetSandboxId = id;
       const subroute = rest.slice(slashIdx + 1);
 
       if (subroute === "exec" && req.method === "POST") {
@@ -405,11 +580,30 @@ export function createModalBridgeRequestListener({ driver, apiKey }) {
 
       throw new BridgeHttpError(404, "not_found", "routing");
     } catch (err) {
+      let stoppedMeta = {};
+      if (targetSandboxId && typeof driver.observeStoppedDurationMs === "function") {
+        try {
+          const stoppedActiveMs = await driver.observeStoppedDurationMs(targetSandboxId);
+          if (Number.isInteger(stoppedActiveMs) && stoppedActiveMs > 0) {
+            stoppedMeta = {
+              sandbox_stopped: true,
+              active_duration_ms: stoppedActiveMs,
+            };
+          }
+        } catch {
+          // Best-effort stop probe only.
+        }
+      }
+      const execMeta = Number.isInteger(err?.hgExecDurationMs)
+        ? { exec_ms: err.hgExecDurationMs }
+        : {};
       if (err instanceof BridgeHttpError) {
         sendJson(res, err.status, {
           error: err.code,
           failure_code: err.code,
           diagnostic_step: err.step,
+          ...stoppedMeta,
+          ...execMeta,
         });
         return;
       }
@@ -425,6 +619,8 @@ export function createModalBridgeRequestListener({ driver, apiKey }) {
         error: "provider_5xx",
         failure_code: "provider_5xx",
         diagnostic_step: step,
+        ...stoppedMeta,
+        ...execMeta,
       });
     }
   };

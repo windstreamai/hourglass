@@ -10,10 +10,11 @@ use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError}
 use crate::router::filter_eligible_providers;
 use crate::router::strategies::strategy_from_spec;
 use crate::telemetry::NoopReceiptSink;
-use crate::traits::{ReceiptSink, SandboxProvider};
+use crate::traits::{GpuRuntimeStateSnapshot, ReceiptSink, SandboxProvider};
 use crate::types::{
-    BillingModel, CapabilityDescriptor, CreateSandboxRequest, ExecOutput, ExecRequest,
-    FileReadResponse, FileWriteRequest, OutcomeEnvelope, Receipt, ReceiptCost, ReceiptOutcome,
+    canonicalize_gpu_model, is_safe_gpu_model_id, resolve_requested_gpu, BillingModel,
+    CapabilityDescriptor, CreateSandboxRequest, ExecOutput, ExecRequest, FileReadResponse,
+    FileWriteRequest, GpuSpec, OutcomeEnvelope, Receipt, ReceiptCost, ReceiptOutcome,
     ReceiptResources, ReceiptTimings, ResourceSpec, RoutingStrategySpec, SandboxHandle,
     SandboxOperation, SandboxState, SandboxStatus, WorkloadMode,
 };
@@ -25,6 +26,7 @@ struct ActiveSandboxEntry {
     provider_id: String,
     mode: WorkloadMode,
     resources: ResourceSpec,
+    adapter_tracks_resources: bool,
 }
 
 /// Builder for configuring and constructing a [`SandboxRouter`].
@@ -166,6 +168,7 @@ impl SandboxRouter {
         let mut deduped = Vec::with_capacity(providers.len());
         let mut by_id = HashMap::with_capacity(providers.len());
         for provider in providers {
+            provider.attach_background_receipt_sink(Arc::clone(&sink));
             let id = provider.provider_id().to_string();
             if let Some(existing_idx) = deduped
                 .iter()
@@ -256,6 +259,15 @@ impl SandboxRouter {
             .clone()
     }
 
+    /// Returns the tracked [`ResourceSpec`] for `sandbox_id` if currently active in the router.
+    pub fn sandbox_resources(&self, sandbox_id: &str) -> Option<ResourceSpec> {
+        self.sandbox_metadata
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(sandbox_id)
+            .map(|entry| entry.resources.clone())
+    }
+
     /// Explicitly registers or re-attaches a `(sandbox_id, provider_id)` binding in the router's
     /// ownership table (e.g. for stateless CLI or gateway recovery).
     pub fn register_sandbox(
@@ -266,7 +278,54 @@ impl SandboxRouter {
     ) {
         let sandbox_id = sandbox_id.into();
         let provider_id = provider_id.into();
-        self.record_sandbox_owner(&sandbox_id, &provider_id, mode, ResourceSpec::default());
+        self.record_sandbox_owner_internal(
+            &sandbox_id,
+            &provider_id,
+            mode,
+            ResourceSpec::default(),
+            true,
+        );
+    }
+
+    /// Explicitly registers or re-attaches a `(sandbox_id, provider_id, mode, resources)` binding
+    /// in the router's ownership table (and seeds the owning adapter) so stateless cross-process
+    /// operations preserve GPU and CPU/memory specs.
+    pub fn register_sandbox_with_resources(
+        &self,
+        sandbox_id: impl Into<String>,
+        provider_id: impl Into<String>,
+        mode: WorkloadMode,
+        resources: ResourceSpec,
+    ) {
+        let sandbox_id = sandbox_id.into();
+        let provider_id = provider_id.into();
+        let adapter_tracks = self
+            .providers_by_id
+            .get(&provider_id)
+            .is_some_and(|provider| provider.seed_known_sandbox(&sandbox_id, mode, &resources));
+        self.record_sandbox_owner_internal(
+            &sandbox_id,
+            &provider_id,
+            mode,
+            resources,
+            adapter_tracks,
+        );
+    }
+
+    /// Seeds persisted allocated-GPU runtime accounting state onto the provider owning `sandbox_id`.
+    pub fn seed_sandbox_gpu_runtime_state(&self, sandbox_id: &str, state: GpuRuntimeStateSnapshot) {
+        if let Some(provider_id) = self.owner_provider_id(sandbox_id) {
+            if let Some(provider) = self.providers_by_id.get(&provider_id) {
+                provider.seed_gpu_runtime_state(sandbox_id, state);
+            }
+        }
+    }
+
+    /// Reads the current allocated-GPU runtime accounting snapshot from the provider owning `sandbox_id`.
+    pub fn sandbox_gpu_runtime_state(&self, sandbox_id: &str) -> Option<GpuRuntimeStateSnapshot> {
+        let provider_id = self.owner_provider_id(sandbox_id)?;
+        let provider = self.providers_by_id.get(&provider_id)?;
+        provider.current_gpu_runtime_state(sandbox_id)
     }
 
     /// Provisions a sandbox through the two-stage Capability Gate + `RoutingStrategy` pipeline.
@@ -313,6 +372,7 @@ impl SandboxRouter {
                         WorkloadMode::Command,
                         SandboxOperation::Exec,
                         &ResourceSpec::default(),
+                        false,
                     )
                     .await);
             }
@@ -350,6 +410,7 @@ impl SandboxRouter {
                         WorkloadMode::Command,
                         SandboxOperation::WriteFile,
                         &ResourceSpec::default(),
+                        false,
                     )
                     .await);
             }
@@ -387,6 +448,7 @@ impl SandboxRouter {
                         WorkloadMode::Command,
                         SandboxOperation::ReadFile,
                         &ResourceSpec::default(),
+                        false,
                     )
                     .await);
             }
@@ -423,6 +485,7 @@ impl SandboxRouter {
                         WorkloadMode::Command,
                         SandboxOperation::Status,
                         &ResourceSpec::default(),
+                        false,
                     )
                     .await);
             }
@@ -458,6 +521,7 @@ impl SandboxRouter {
                         WorkloadMode::Worker,
                         SandboxOperation::Drain,
                         &ResourceSpec::default(),
+                        false,
                     )
                     .await);
             }
@@ -489,6 +553,7 @@ impl SandboxRouter {
                         WorkloadMode::Command,
                         SandboxOperation::Destroy,
                         &ResourceSpec::default(),
+                        false,
                     )
                     .await);
             }
@@ -518,6 +583,11 @@ impl SandboxRouter {
         let provider_refs: Vec<&dyn SandboxProvider> =
             self.providers.iter().map(Arc::as_ref).collect();
 
+        let mut effective_req_resources = req.resources.clone();
+        if let Ok(Some(gpu)) = resolve_requested_gpu(req) {
+            effective_req_resources.gpu = Some(gpu);
+        }
+
         // Stage 1: Capability Gate security boundary.
         let eligible = filter_eligible_providers(&provider_refs, req);
         if eligible.is_empty() {
@@ -532,7 +602,8 @@ impl SandboxRouter {
                     ROUTER_GATE_PROVIDER_ID,
                     req.mode,
                     SandboxOperation::RouteGate,
-                    &req.resources,
+                    &effective_req_resources,
+                    false,
                 )
                 .await);
         }
@@ -552,7 +623,8 @@ impl SandboxRouter {
                         ROUTER_GATE_PROVIDER_ID,
                         req.mode,
                         SandboxOperation::RouteGate,
-                        &req.resources,
+                        &effective_req_resources,
+                        false,
                     )
                     .await);
             }
@@ -572,7 +644,8 @@ impl SandboxRouter {
                         ROUTER_GATE_PROVIDER_ID,
                         req.mode,
                         SandboxOperation::RouteGate,
-                        &req.resources,
+                        &effective_req_resources,
+                        false,
                     )
                     .await);
             }
@@ -584,7 +657,8 @@ impl SandboxRouter {
                         ROUTER_GATE_PROVIDER_ID,
                         req.mode,
                         SandboxOperation::RouteGate,
-                        &req.resources,
+                        &effective_req_resources,
+                        false,
                     )
                     .await);
             }
@@ -618,17 +692,42 @@ impl SandboxRouter {
             match attempt_result {
                 Ok(mut envelope) => {
                     envelope.data.provider_id = candidate_id.to_string();
+                    let mut tracked_resources = effective_req_resources.clone();
+                    if envelope.receipt.resources.vcpu.is_finite()
+                        && envelope.receipt.resources.vcpu > 0.0
+                    {
+                        tracked_resources.vcpu = envelope.receipt.resources.vcpu;
+                    }
+                    if envelope.receipt.resources.memory_mb > 0 {
+                        tracked_resources.memory_mb = envelope.receipt.resources.memory_mb;
+                    }
+                    if let Some(gpu_count) = envelope.receipt.resources.gpu_count.filter(|&c| c > 0)
+                    {
+                        tracked_resources.gpu = Some(GpuSpec {
+                            model: envelope
+                                .receipt
+                                .resources
+                                .gpu_model
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|m| is_safe_gpu_model_id(m))
+                                .map(canonicalize_gpu_model),
+                            count: gpu_count,
+                            min_vram_gb: tracked_resources.gpu.as_ref().and_then(|g| g.min_vram_gb),
+                        });
+                    }
                     self.record_sandbox_owner(
                         &envelope.data.sandbox_id,
                         candidate_id,
                         envelope.data.mode,
-                        req.resources.clone(),
+                        tracked_resources,
                     );
                     envelope.receipt = self.prepare_success_receipt(
                         envelope.receipt,
                         Some(&envelope.data.sandbox_id),
                         candidate_id,
                         envelope.data.mode,
+                        None,
                     );
                     self.sink.emit(&envelope.receipt).await?;
                     return Ok(envelope);
@@ -642,7 +741,8 @@ impl SandboxRouter {
                             candidate_id,
                             req.mode,
                             op,
-                            &req.resources,
+                            &effective_req_resources,
+                            false,
                         )
                         .await;
 
@@ -680,6 +780,7 @@ impl SandboxRouter {
                         entry.mode,
                         SandboxOperation::Exec,
                         &entry.resources,
+                        !entry.adapter_tracks_resources,
                     )
                     .await);
             }
@@ -687,25 +788,37 @@ impl SandboxRouter {
 
         match provider.exec(sandbox_id, req).await {
             Ok(mut envelope) => {
+                let synced =
+                    self.sync_tracked_sandbox_resources(provider.as_ref(), sandbox_id, None);
+                let fallback_spec = (!entry.adapter_tracks_resources && synced.is_none())
+                    .then_some(&entry.resources);
                 envelope.receipt = self.prepare_success_receipt(
                     envelope.receipt,
                     Some(sandbox_id),
                     provider.provider_id(),
                     WorkloadMode::Command,
+                    fallback_spec,
                 );
                 self.sink.emit(&envelope.receipt).await?;
                 Ok(envelope)
             }
-            Err(err) => Err(self
-                .emit_and_attach_failure(
-                    err,
-                    Some(sandbox_id),
-                    provider.provider_id(),
-                    entry.mode,
-                    SandboxOperation::Exec,
-                    &entry.resources,
-                )
-                .await),
+            Err(err) => {
+                let synced =
+                    self.sync_tracked_sandbox_resources(provider.as_ref(), sandbox_id, None);
+                let effective_spec = synced.as_ref().unwrap_or(&entry.resources);
+                let allow_gpu_backfill = !entry.adapter_tracks_resources && synced.is_none();
+                Err(self
+                    .emit_and_attach_failure(
+                        err,
+                        Some(sandbox_id),
+                        provider.provider_id(),
+                        entry.mode,
+                        SandboxOperation::Exec,
+                        effective_spec,
+                        allow_gpu_backfill,
+                    )
+                    .await)
+            }
         }
     }
 
@@ -727,6 +840,7 @@ impl SandboxRouter {
                         entry.mode,
                         SandboxOperation::WriteFile,
                         &entry.resources,
+                        !entry.adapter_tracks_resources,
                     )
                     .await);
             }
@@ -734,25 +848,37 @@ impl SandboxRouter {
 
         match provider.write_file(sandbox_id, req).await {
             Ok(mut envelope) => {
+                let synced =
+                    self.sync_tracked_sandbox_resources(provider.as_ref(), sandbox_id, None);
+                let fallback_spec = (!entry.adapter_tracks_resources && synced.is_none())
+                    .then_some(&entry.resources);
                 envelope.receipt = self.prepare_success_receipt(
                     envelope.receipt,
                     Some(sandbox_id),
                     provider.provider_id(),
                     WorkloadMode::Command,
+                    fallback_spec,
                 );
                 self.sink.emit(&envelope.receipt).await?;
                 Ok(envelope)
             }
-            Err(err) => Err(self
-                .emit_and_attach_failure(
-                    err,
-                    Some(sandbox_id),
-                    provider.provider_id(),
-                    entry.mode,
-                    SandboxOperation::WriteFile,
-                    &entry.resources,
-                )
-                .await),
+            Err(err) => {
+                let synced =
+                    self.sync_tracked_sandbox_resources(provider.as_ref(), sandbox_id, None);
+                let effective_spec = synced.as_ref().unwrap_or(&entry.resources);
+                let allow_gpu_backfill = !entry.adapter_tracks_resources && synced.is_none();
+                Err(self
+                    .emit_and_attach_failure(
+                        err,
+                        Some(sandbox_id),
+                        provider.provider_id(),
+                        entry.mode,
+                        SandboxOperation::WriteFile,
+                        effective_spec,
+                        allow_gpu_backfill,
+                    )
+                    .await)
+            }
         }
     }
 
@@ -774,6 +900,7 @@ impl SandboxRouter {
                         entry.mode,
                         SandboxOperation::ReadFile,
                         &entry.resources,
+                        !entry.adapter_tracks_resources,
                     )
                     .await);
             }
@@ -781,25 +908,37 @@ impl SandboxRouter {
 
         match provider.read_file(sandbox_id, path).await {
             Ok(mut envelope) => {
+                let synced =
+                    self.sync_tracked_sandbox_resources(provider.as_ref(), sandbox_id, None);
+                let fallback_spec = (!entry.adapter_tracks_resources && synced.is_none())
+                    .then_some(&entry.resources);
                 envelope.receipt = self.prepare_success_receipt(
                     envelope.receipt,
                     Some(sandbox_id),
                     provider.provider_id(),
                     WorkloadMode::Command,
+                    fallback_spec,
                 );
                 self.sink.emit(&envelope.receipt).await?;
                 Ok(envelope)
             }
-            Err(err) => Err(self
-                .emit_and_attach_failure(
-                    err,
-                    Some(sandbox_id),
-                    provider.provider_id(),
-                    entry.mode,
-                    SandboxOperation::ReadFile,
-                    &entry.resources,
-                )
-                .await),
+            Err(err) => {
+                let synced =
+                    self.sync_tracked_sandbox_resources(provider.as_ref(), sandbox_id, None);
+                let effective_spec = synced.as_ref().unwrap_or(&entry.resources);
+                let allow_gpu_backfill = !entry.adapter_tracks_resources && synced.is_none();
+                Err(self
+                    .emit_and_attach_failure(
+                        err,
+                        Some(sandbox_id),
+                        provider.provider_id(),
+                        entry.mode,
+                        SandboxOperation::ReadFile,
+                        effective_spec,
+                        allow_gpu_backfill,
+                    )
+                    .await)
+            }
         }
     }
 
@@ -820,6 +959,7 @@ impl SandboxRouter {
                         entry.mode,
                         SandboxOperation::Status,
                         &entry.resources,
+                        !entry.adapter_tracks_resources,
                     )
                     .await);
             }
@@ -827,26 +967,41 @@ impl SandboxRouter {
 
         match provider.status(sandbox_id).await {
             Ok(mut envelope) => {
+                let synced = self.sync_tracked_sandbox_resources(
+                    provider.as_ref(),
+                    sandbox_id,
+                    envelope.data.resources.as_ref(),
+                );
+                let fallback_spec = (!entry.adapter_tracks_resources && synced.is_none())
+                    .then_some(&entry.resources);
                 envelope.receipt = self.prepare_status_receipt(
                     envelope.receipt,
                     &envelope.data,
                     Some(sandbox_id),
                     provider.provider_id(),
                     DiagnosticStep::Status,
+                    fallback_spec,
                 );
                 self.sink.emit(&envelope.receipt).await?;
                 Ok(envelope)
             }
-            Err(err) => Err(self
-                .emit_and_attach_failure(
-                    err,
-                    Some(sandbox_id),
-                    provider.provider_id(),
-                    entry.mode,
-                    SandboxOperation::Status,
-                    &entry.resources,
-                )
-                .await),
+            Err(err) => {
+                let synced =
+                    self.sync_tracked_sandbox_resources(provider.as_ref(), sandbox_id, None);
+                let effective_spec = synced.as_ref().unwrap_or(&entry.resources);
+                let allow_gpu_backfill = !entry.adapter_tracks_resources && synced.is_none();
+                Err(self
+                    .emit_and_attach_failure(
+                        err,
+                        Some(sandbox_id),
+                        provider.provider_id(),
+                        entry.mode,
+                        SandboxOperation::Status,
+                        effective_spec,
+                        allow_gpu_backfill,
+                    )
+                    .await)
+            }
         }
     }
 
@@ -867,6 +1022,7 @@ impl SandboxRouter {
                         WorkloadMode::Worker,
                         SandboxOperation::Drain,
                         &entry.resources,
+                        !entry.adapter_tracks_resources,
                     )
                     .await);
             }
@@ -874,26 +1030,41 @@ impl SandboxRouter {
 
         match provider.drain(sandbox_id).await {
             Ok(mut envelope) => {
+                let synced = self.sync_tracked_sandbox_resources(
+                    provider.as_ref(),
+                    sandbox_id,
+                    envelope.data.resources.as_ref(),
+                );
+                let fallback_spec = (!entry.adapter_tracks_resources && synced.is_none())
+                    .then_some(&entry.resources);
                 envelope.receipt = self.prepare_status_receipt(
                     envelope.receipt,
                     &envelope.data,
                     Some(sandbox_id),
                     provider.provider_id(),
                     DiagnosticStep::Drain,
+                    fallback_spec,
                 );
                 self.sink.emit(&envelope.receipt).await?;
                 Ok(envelope)
             }
-            Err(err) => Err(self
-                .emit_and_attach_failure(
-                    err,
-                    Some(sandbox_id),
-                    provider.provider_id(),
-                    WorkloadMode::Worker,
-                    SandboxOperation::Drain,
-                    &entry.resources,
-                )
-                .await),
+            Err(err) => {
+                let synced =
+                    self.sync_tracked_sandbox_resources(provider.as_ref(), sandbox_id, None);
+                let effective_spec = synced.as_ref().unwrap_or(&entry.resources);
+                let allow_gpu_backfill = !entry.adapter_tracks_resources && synced.is_none();
+                Err(self
+                    .emit_and_attach_failure(
+                        err,
+                        Some(sandbox_id),
+                        provider.provider_id(),
+                        WorkloadMode::Worker,
+                        SandboxOperation::Drain,
+                        effective_spec,
+                        allow_gpu_backfill,
+                    )
+                    .await)
+            }
         }
     }
 
@@ -914,6 +1085,7 @@ impl SandboxRouter {
                         entry.mode,
                         SandboxOperation::Destroy,
                         &entry.resources,
+                        !entry.adapter_tracks_resources,
                     )
                     .await);
             }
@@ -923,11 +1095,13 @@ impl SandboxRouter {
             Ok(mut envelope) => {
                 self.remove_sandbox_owner(sandbox_id);
                 let mode = envelope.receipt.mode;
+                let fallback_spec = (!entry.adapter_tracks_resources).then_some(&entry.resources);
                 envelope.receipt = self.prepare_success_receipt(
                     envelope.receipt,
                     Some(sandbox_id),
                     provider.provider_id(),
                     mode,
+                    fallback_spec,
                 );
                 self.sink.emit(&envelope.receipt).await?;
                 Ok(envelope)
@@ -940,6 +1114,7 @@ impl SandboxRouter {
                     entry.mode,
                     SandboxOperation::Destroy,
                     &entry.resources,
+                    !entry.adapter_tracks_resources,
                 )
                 .await),
         }
@@ -951,6 +1126,17 @@ impl SandboxRouter {
         provider_id: &str,
         mode: WorkloadMode,
         resources: ResourceSpec,
+    ) {
+        self.record_sandbox_owner_internal(sandbox_id, provider_id, mode, resources, true);
+    }
+
+    fn record_sandbox_owner_internal(
+        &self,
+        sandbox_id: &str,
+        provider_id: &str,
+        mode: WorkloadMode,
+        resources: ResourceSpec,
+        adapter_tracks_resources: bool,
     ) {
         self.sandbox_owners
             .write()
@@ -965,8 +1151,29 @@ impl SandboxRouter {
                     provider_id: provider_id.to_string(),
                     mode,
                     resources,
+                    adapter_tracks_resources,
                 },
             );
+    }
+
+    fn sync_tracked_sandbox_resources(
+        &self,
+        provider: &dyn SandboxProvider,
+        sandbox_id: &str,
+        status_resources: Option<&ResourceSpec>,
+    ) -> Option<ResourceSpec> {
+        let observed = status_resources
+            .cloned()
+            .or_else(|| provider.current_sandbox_resources(sandbox_id))?;
+        let mut guard = self
+            .sandbox_metadata
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(existing) = guard.get_mut(sandbox_id) {
+            existing.resources = observed.clone();
+            existing.adapter_tracks_resources = true;
+        }
+        Some(observed)
     }
 
     fn remove_sandbox_owner(&self, sandbox_id: &str) {
@@ -1005,6 +1212,7 @@ impl SandboxRouter {
                 provider_id,
                 mode: WorkloadMode::Command,
                 resources: ResourceSpec::default(),
+                adapter_tracks_resources: true,
             });
         }
 
@@ -1029,6 +1237,7 @@ impl SandboxRouter {
                 provider_id: provider_id.to_string(),
                 mode: fallback_mode,
                 resources: ResourceSpec::default(),
+                adapter_tracks_resources: true,
             })
     }
 
@@ -1062,12 +1271,87 @@ impl SandboxRouter {
             .unwrap_or(default_model)
     }
 
+    fn enrich_receipt_from_fallback_spec(
+        &self,
+        receipt: &mut Receipt,
+        fallback_spec: Option<&ResourceSpec>,
+    ) -> bool {
+        receipt.resources.gpu_model = receipt
+            .resources
+            .gpu_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| is_safe_gpu_model_id(m))
+            .map(canonicalize_gpu_model);
+        if receipt.resources.gpu_count == Some(0) {
+            receipt.resources.gpu_count = None;
+        }
+        if receipt
+            .resources
+            .gpu_seconds
+            .is_some_and(|s| !s.is_finite() || s < 0.0)
+        {
+            receipt.resources.gpu_seconds = None;
+        }
+
+        let Some(gpu) = fallback_spec
+            .and_then(|spec| spec.gpu.as_ref())
+            .filter(|gpu| gpu.is_valid())
+        else {
+            return false;
+        };
+
+        let metered_secs = if receipt.resources.vcpu.is_finite()
+            && receipt.resources.vcpu > 0.0
+            && receipt.resources.vcpu_seconds.is_finite()
+            && receipt.resources.vcpu_seconds > 0.0
+        {
+            receipt.resources.vcpu_seconds / receipt.resources.vcpu
+        } else if receipt.operation != SandboxOperation::Status
+            && (receipt.outcome.ok
+                || receipt.outcome.failure_code == Some(FailureCode::ExecTimeout))
+        {
+            receipt
+                .timings
+                .exec_ms
+                .or(receipt.timings.file_io_ms)
+                .or(receipt.timings.drain_ms)
+                .or(receipt.timings.teardown_ms)
+                .unwrap_or(0) as f64
+                / 1000.0
+        } else {
+            0.0
+        };
+
+        let mut changed = false;
+        if receipt.resources.gpu_count.is_none() {
+            receipt.resources.gpu_count = Some(gpu.count);
+            changed = true;
+        }
+        if receipt.resources.gpu_model.is_none() {
+            if let Some(ref model) = gpu.model {
+                receipt.resources.gpu_model = Some(canonicalize_gpu_model(model));
+                changed = true;
+            }
+        }
+        if receipt.resources.gpu_seconds.is_none() {
+            let eff_count = receipt.resources.gpu_count.unwrap_or(gpu.count);
+            receipt.resources.gpu_seconds = Some((eff_count as f64) * metered_secs);
+            if metered_secs > 0.0 {
+                changed = true;
+            }
+        }
+
+        changed
+    }
+
     fn prepare_success_receipt(
         &self,
         mut receipt: Receipt,
         sandbox_id_fallback: Option<&str>,
         canonical_provider_id: &str,
         expected_mode: WorkloadMode,
+        fallback_spec: Option<&ResourceSpec>,
     ) -> Receipt {
         if sanitize_identifier(&receipt.receipt_id).is_none() {
             receipt.receipt_id = Receipt::new_receipt_id();
@@ -1083,13 +1367,15 @@ impl SandboxRouter {
         receipt.measurement_vantage = receipt.mode.measurement_vantage();
         receipt.outcome = ReceiptOutcome::success();
 
+        let changed = self.enrich_receipt_from_fallback_spec(&mut receipt, fallback_spec);
+
         sanitize_cost_numbers(&mut receipt.cost);
 
         if let Some(catalog) = &self.pricing_catalog {
             receipt.cost.pricing_catalog_version = catalog.pricing_catalog_version.clone();
             if let Some(card) = catalog.providers.get(&receipt.provider) {
                 receipt.cost.billing_model = card.billing_model;
-                if receipt.cost.catalog_estimated_cost_usd == 0.0 {
+                if receipt.cost.catalog_estimated_cost_usd == 0.0 || changed {
                     receipt.cost.catalog_estimated_cost_usd =
                         card.estimate_cost_usd(&receipt.resources);
                 }
@@ -1108,14 +1394,21 @@ impl SandboxRouter {
         sandbox_id_fallback: Option<&str>,
         canonical_provider_id: &str,
         default_step: DiagnosticStep,
+        fallback_spec: Option<&ResourceSpec>,
     ) -> Receipt {
         let prior_step = receipt.outcome.diagnostic_step;
         let prior_code = receipt.outcome.failure_code;
+        let effective_fallback = if status.resources.is_some() {
+            None
+        } else {
+            fallback_spec
+        };
         let mut prepared = self.prepare_success_receipt(
             receipt,
             sandbox_id_fallback,
             canonical_provider_id,
             status.mode,
+            effective_fallback,
         );
         if status.state == SandboxState::Failed {
             if let Some(code) = status.failure_code.or(prior_code) {
@@ -1126,6 +1419,7 @@ impl SandboxRouter {
         prepared
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_failure_receipt(
         &self,
         err: &HourglassError,
@@ -1134,6 +1428,7 @@ impl SandboxRouter {
         mode: WorkloadMode,
         operation: SandboxOperation,
         spec: &ResourceSpec,
+        allow_gpu_backfill: bool,
     ) -> Receipt {
         let safe_provider =
             sanitize_identifier(provider_id).unwrap_or_else(|| ROUTER_GATE_PROVIDER_ID.to_string());
@@ -1153,12 +1448,38 @@ impl SandboxRouter {
                 .or(safe_sandbox_id);
             receipt.measurement_vantage = receipt.mode.measurement_vantage();
             receipt.outcome = outcome;
+            let changed = self.enrich_receipt_from_fallback_spec(
+                &mut receipt,
+                allow_gpu_backfill.then_some(spec),
+            );
             sanitize_cost_numbers(&mut receipt.cost);
             receipt.cost.pricing_catalog_version = self.catalog_version_str().to_string();
             receipt.cost.billing_model =
                 self.billing_model_for(&safe_provider, receipt.cost.billing_model);
+            if changed
+                && (receipt.resources.vcpu_seconds > 0.0
+                    || receipt.resources.gpu_seconds.is_some_and(|s| s > 0.0))
+            {
+                if let Some(card) = self
+                    .pricing_catalog
+                    .as_ref()
+                    .and_then(|cat| cat.providers.get(&safe_provider))
+                {
+                    receipt.cost.catalog_estimated_cost_usd =
+                        card.estimate_cost_usd(&receipt.resources);
+                }
+            }
             return receipt;
         }
+
+        let (gpu_model, gpu_count, gpu_seconds) = match &spec.gpu {
+            Some(gpu) if gpu.is_valid() => (
+                gpu.model.as_deref().map(canonicalize_gpu_model),
+                Some(gpu.count),
+                Some(0.0),
+            ),
+            _ => (None, None, None),
+        };
 
         let resources = ReceiptResources {
             vcpu: if spec.vcpu.is_finite() && spec.vcpu > 0.0 {
@@ -1175,6 +1496,9 @@ impl SandboxRouter {
             memory_gb_seconds: 0.0,
             disk_gb_seconds: None,
             peak_memory_mb: None,
+            gpu_model,
+            gpu_count,
+            gpu_seconds,
         };
 
         Receipt::new(
@@ -1195,6 +1519,7 @@ impl SandboxRouter {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn emit_and_attach_failure(
         &self,
         err: HourglassError,
@@ -1203,9 +1528,17 @@ impl SandboxRouter {
         mode: WorkloadMode,
         operation: SandboxOperation,
         spec: &ResourceSpec,
+        allow_gpu_backfill: bool,
     ) -> HourglassError {
-        let receipt =
-            self.prepare_failure_receipt(&err, sandbox_id, provider_id, mode, operation, spec);
+        let receipt = self.prepare_failure_receipt(
+            &err,
+            sandbox_id,
+            provider_id,
+            mode,
+            operation,
+            spec,
+            allow_gpu_backfill,
+        );
         if let Err(sink_err) = self.sink.emit(&receipt).await {
             tracing::warn!(
                 sink_code = %sink_err.failure_code(),

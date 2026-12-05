@@ -169,6 +169,8 @@ impl E2bProvider {
             snapshot_pause_supported: true,
             command_mode: true,
             worker_mode: false,
+            gpu_models: Vec::new(),
+            max_gpus: 0,
         }
     }
 
@@ -720,6 +722,15 @@ impl SandboxProvider for E2bProvider {
             return Err(err.with_receipt(receipt));
         }
 
+        crate::adapters::common::resolve_provider_gpu_allocation(
+            &self.capabilities,
+            BillingModel::Uptime,
+            self.pricing_catalog.as_ref(),
+            req,
+            SandboxOperation::Create,
+            None,
+        )?;
+
         let (api_key, api_base_url) = self.resolve_control_credentials(
             None,
             WorkloadMode::Command,
@@ -838,6 +849,7 @@ impl SandboxProvider for E2bProvider {
                     vcpu,
                     memory_mb,
                     disk_mb: None,
+                    gpu: None,
                 })
             }
             _ => None,
@@ -1418,6 +1430,7 @@ impl SandboxProvider for E2bProvider {
                     vcpu,
                     memory_mb,
                     disk_mb: None,
+                    gpu: None,
                 };
                 let mut guard = self
                     .sessions
@@ -2412,7 +2425,7 @@ mod tests {
             assert_eq!(rcpt.mode, WorkloadMode::Command);
             assert_eq!(rcpt.measurement_vantage, MeasurementVantage::InPath);
             assert_eq!(rcpt.cost.billing_model, BillingModel::Uptime);
-            assert_eq!(rcpt.cost.pricing_catalog_version, "2026.12.2");
+            assert_eq!(rcpt.cost.pricing_catalog_version, "2026.12.3");
             assert!(rcpt.outcome.ok);
         }
         assert!(receipts[0].timings.provision_ms.is_some());

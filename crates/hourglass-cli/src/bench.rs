@@ -14,14 +14,15 @@ use hourglass_core::router::SandboxRouter;
 use hourglass_core::telemetry::{LocalLedgerSink, ReceiptFilter};
 use hourglass_core::{
     BillingModel, ConfigErrorKind, CreateSandboxRequest, DiagnosticStep, EgressCapability,
-    EgressPolicy, ExecRequest, FailureCode, FileWriteRequest, HourglassConfig, HourglassError,
-    OsEnvironment, PricingCatalog, Receipt, ReceiptCost, ReceiptOutcome, ReceiptResources,
-    ReceiptSink, ReceiptTimings, RoutingStrategySpec, SandboxOperation, SandboxProvider,
-    TelemetrySinkKind, WorkloadMode, DEFAULT_PRICING_CATALOG_VERSION,
+    EgressPolicy, ExecRequest, FailureCode, FileWriteRequest, GpuSpec, HourglassConfig,
+    HourglassError, OsEnvironment, PricingCatalog, Receipt, ReceiptCost, ReceiptOutcome,
+    ReceiptResources, ReceiptSink, ReceiptTimings, RoutingStrategySpec, SandboxOperation,
+    SandboxProvider, TelemetrySinkKind, WorkloadMode, DEFAULT_PRICING_CATALOG_VERSION,
 };
 
 use crate::commands::{
-    build_cli_providers, combine_ledger_with_configured_sink, CANONICAL_PROVIDER_IDS,
+    build_cli_providers, combine_ledger_with_configured_sink, parse_cli_gpu_flags,
+    CANONICAL_PROVIDER_IDS,
 };
 use crate::format::{format_benchmark_summaries, CliWorkloadMode, TableOutputFormat};
 
@@ -61,6 +62,14 @@ pub struct BenchCommandArgs {
     /// Optional file path where the rendered benchmark report is also written.
     #[arg(long, value_name = "FILE")]
     pub output: Option<PathBuf>,
+
+    /// Optional GPU accelerator request (`<MODEL>`, `<MODEL>:<COUNT>`, `:<COUNT>`, or `<COUNT>`, e.g. `H100`, `A10G:2`).
+    #[arg(long, value_name = "SPEC")]
+    pub gpu: Option<String>,
+
+    /// Optional per-GPU minimum VRAM floor in GiB (implies 1 GPU when `--gpu` is omitted).
+    #[arg(long, value_name = "GIB")]
+    pub min_vram_gb: Option<u64>,
 }
 
 impl Default for BenchCommandArgs {
@@ -73,6 +82,8 @@ impl Default for BenchCommandArgs {
             ledger: None,
             format: TableOutputFormat::Markdown,
             output: None,
+            gpu: None,
+            min_vram_gb: None,
         }
     }
 }
@@ -190,6 +201,8 @@ async fn run_bench_with_providers_and_sink(
     sink: Arc<dyn ReceiptSink>,
     providers: Vec<Arc<dyn SandboxProvider>>,
 ) -> Result<String, HourglassError> {
+    let requested_gpu = parse_cli_gpu_flags(args.gpu.as_deref(), args.min_vram_gb)?;
+
     let router = SandboxRouter::builder()
         .providers(providers)
         .receipt_sink(Arc::clone(&sink))
@@ -224,13 +237,22 @@ async fn run_bench_with_providers_and_sink(
                         provider_id,
                         &args.image,
                         &egress,
+                        requested_gpu.as_ref(),
                         &explicit,
                         &payload_1kib,
                     )
                     .await?;
                 }
                 WorkloadMode::Worker => {
-                    run_worker_trial(&router, provider_id, &args.image, &egress, &explicit).await;
+                    run_worker_trial(
+                        &router,
+                        provider_id,
+                        &args.image,
+                        &egress,
+                        requested_gpu.as_ref(),
+                        &explicit,
+                    )
+                    .await;
                 }
             }
         }
@@ -260,12 +282,14 @@ async fn run_command_trial(
     provider_id: &str,
     image: &str,
     egress: &EgressPolicy,
+    requested_gpu: Option<&GpuSpec>,
     explicit: &RoutingStrategySpec,
     payload_1kib: &[u8],
 ) -> Result<(), HourglassError> {
     let effective_image = resolve_bench_image(router, provider_id, image);
     let mut create_req = CreateSandboxRequest::command(effective_image);
     create_req.egress = egress.clone();
+    create_req.resources.gpu = requested_gpu.cloned();
 
     let created = match router.create(&create_req, Some(explicit)).await {
         Ok(env) => env,
@@ -325,6 +349,7 @@ async fn run_worker_trial(
     provider_id: &str,
     image: &str,
     egress: &EgressPolicy,
+    requested_gpu: Option<&GpuSpec>,
     explicit: &RoutingStrategySpec,
 ) {
     let entrypoint = if is_windows_provider(router, provider_id) {
@@ -341,6 +366,7 @@ async fn run_worker_trial(
     let effective_image = resolve_bench_image(router, provider_id, image);
     let mut worker_req = CreateSandboxRequest::worker(effective_image, entrypoint);
     worker_req.egress = egress.clone();
+    worker_req.resources.gpu = requested_gpu.cloned();
     worker_req.drain_grace_secs = Some(5);
 
     let spawned = match router.spawn_worker(&worker_req, Some(explicit)).await {

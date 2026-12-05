@@ -4,14 +4,51 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 
 use crate::config::HourglassConfig;
 use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError};
 use crate::types::{
-    CapabilityDescriptor, CreateSandboxRequest, ExecOutput, ExecRequest, FileReadResponse,
-    FileWriteRequest, OutcomeEnvelope, Receipt, ResourceSpec, SandboxHandle, SandboxStatus,
-    WorkloadMode,
+    resolve_requested_gpu, CapabilityDescriptor, CreateSandboxRequest, ExecOutput, ExecRequest,
+    FileReadResponse, FileWriteRequest, OutcomeEnvelope, Receipt, ResourceSpec, SandboxHandle,
+    SandboxStatus, WorkloadMode,
 };
+
+/// Serializable non-secret allocated-GPU runtime cursor snapshot persisted across stateless CLI
+/// invocations (`create` -> `status`/`exec`/`drain`/`destroy`) so inter-command GPU allocation
+/// runtime is settled once across both `ActiveCpu` (`modal`, `tensorlake`) and `Uptime` (`daytona`)
+/// providers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuRuntimeStateSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at_epoch_us: Option<u64>,
+    #[serde(default)]
+    pub settled_runtime_us: u64,
+    /// Frozen unpaid runtime in microseconds accrued prior to a background reaper or terminal
+    /// pause before a settlement receipt was emitted (`0` once settled).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub unbilled_carry_us: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
+    #[serde(default = "default_gpu_runtime_active")]
+    pub active: bool,
+    #[serde(default)]
+    pub destroyed: bool,
+    #[serde(default)]
+    pub generation: u64,
+    /// Whether the persisted CPU/memory dimensions on `ResourceSpec` have been authoritatively
+    /// confirmed by the provider (`true` by default; `false` only prior to Daytona's first CPU/RAM observation).
+    #[serde(default = "default_gpu_runtime_active")]
+    pub cpu_memory_confirmed: bool,
+}
+
+const fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
+const fn default_gpu_runtime_active() -> bool {
+    true
+}
 
 /// Provider adapter contract supporting imperative `Command` mode and outbound `Worker` mode.
 ///
@@ -33,6 +70,14 @@ pub trait SandboxProvider: Send + Sync {
         None
     }
 
+    /// Optional per-device GPU VRAM hint in GiB used by the Capability Gate when a provider
+    /// exposes generic local GPUs or custom GPU SKUs not in the built-in VRAM table.
+    fn gpu_vram_hint_gb(&self) -> Option<u64> {
+        self.max_resources()
+            .and_then(|c| c.gpu)
+            .and_then(|g| g.min_vram_gb)
+    }
+
     /// Request-aware eligibility check invoked by [`crate::router::filter_eligible_providers`].
     ///
     /// By default, enforces [`Self::max_resources`] against `req.resources` and
@@ -41,7 +86,21 @@ pub trait SandboxProvider: Send + Sync {
     /// can override this method so Stage 1 filtering neither over-clamps explicit overrides nor
     /// admits generic requests that exceed built-in tiers.
     fn supports_request(&self, req: &CreateSandboxRequest) -> bool {
-        if let Some(ceiling) = self.max_resources() {
+        let requested_gpu = match resolve_requested_gpu(req) {
+            Ok(gpu) => gpu,
+            Err(_) => return false,
+        };
+        let ceiling = self.max_resources();
+        if let Some(ref gpu) = requested_gpu {
+            if !self.capabilities().satisfies_gpu_within_ceiling(
+                gpu,
+                self.gpu_vram_hint_gb(),
+                ceiling.as_ref(),
+            ) {
+                return false;
+            }
+        }
+        if let Some(ceiling) = ceiling {
             if !req.resources.fits_within(&ceiling) {
                 return false;
             }
@@ -53,6 +112,42 @@ pub trait SandboxProvider: Send + Sync {
         }
         true
     }
+
+    /// Optional hook invoked by [`crate::router::SandboxRouter::register_sandbox_with_resources`]
+    /// to hydrate persisted sandbox metadata (`mode` and `resources`) into a fresh adapter instance
+    /// across stateless CLI or gateway restarts.
+    ///
+    /// Returns `true` when the adapter natively tracks the seeded allocation so the router does not
+    /// apply fallback backfill heuristics over authoritative upstream observations.
+    fn seed_known_sandbox(
+        &self,
+        _sandbox_id: &str,
+        _mode: WorkloadMode,
+        _resources: &ResourceSpec,
+    ) -> bool {
+        false
+    }
+
+    /// Returns the provider's current authoritative [`ResourceSpec`] for `sandbox_id` when known,
+    /// allowing [`crate::router::SandboxRouter`] to synchronize its tracked allocation after
+    /// operations that observe upstream hardware changes (`status`, `drain`, or stateless `exec`).
+    fn current_sandbox_resources(&self, _sandbox_id: &str) -> Option<ResourceSpec> {
+        None
+    }
+
+    /// Hydrates a persisted [`GpuRuntimeStateSnapshot`] onto a GPU-capable adapter (`modal`,
+    /// `tensorlake`, `daytona`) across stateless CLI invocations.
+    fn seed_gpu_runtime_state(&self, _sandbox_id: &str, _state: GpuRuntimeStateSnapshot) {}
+
+    /// Exports the current [`GpuRuntimeStateSnapshot`] for `sandbox_id` so stateless CLI callers
+    /// can persist incremental allocated-GPU accounting across processes.
+    fn current_gpu_runtime_state(&self, _sandbox_id: &str) -> Option<GpuRuntimeStateSnapshot> {
+        None
+    }
+
+    /// Attaches a [`ReceiptSink`] used by background cleanup reapers and completed-cleanup session
+    /// pruning to durably emit final [`Receipt`]s for post-create orphan intervals.
+    fn attach_background_receipt_sink(&self, _sink: std::sync::Arc<dyn ReceiptSink>) {}
 
     /// Provisions a sandbox in `Command` or `Worker` mode according to `req.mode`.
     async fn create(

@@ -89,6 +89,7 @@ impl PartialNamespaceResources {
             vcpu: self.vcpu?,
             memory_mb: self.memory_mb?,
             disk_mb: self.disk_mb,
+            gpu: None,
         })
     }
 }
@@ -140,6 +141,8 @@ impl NamespaceProvider {
             snapshot_pause_supported: true,
             command_mode: true,
             worker_mode: true,
+            gpu_models: Vec::new(),
+            max_gpus: 0,
         }
     }
 
@@ -678,6 +681,7 @@ fn provisioned_namespace_resources(requested: &ResourceSpec) -> ResourceSpec {
         vcpu: f64::from(vcpu),
         memory_mb,
         disk_mb: requested.disk_mb,
+        gpu: None,
     }
 }
 
@@ -965,6 +969,31 @@ impl SandboxProvider for NamespaceProvider {
             WorkloadMode::Command => SandboxOperation::Create,
             WorkloadMode::Worker => SandboxOperation::SpawnWorker,
         };
+        if !self
+            .capabilities
+            .satisfies(&req.capabilities, req.mode, &req.egress)
+        {
+            let err = HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::CapabilityUnsatisfied,
+                DiagnosticStep::CapabilityGate,
+            );
+            return Err(self.attach_failure_receipt(
+                err,
+                None,
+                req.mode,
+                operation,
+                &req.resources,
+            ));
+        }
+        crate::adapters::common::resolve_provider_gpu_allocation(
+            &self.capabilities,
+            BillingModel::Uptime,
+            self.pricing_catalog.as_ref(),
+            req,
+            operation,
+            None,
+        )?;
         let mut effective_resources = provisioned_namespace_resources(&req.resources);
 
         let network_policy = match &req.egress {

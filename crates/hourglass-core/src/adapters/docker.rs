@@ -30,18 +30,21 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use uuid::Uuid;
 
-use crate::config::{HourglassConfig, PricingCatalog, DEFAULT_PRICING_CATALOG_VERSION};
+use crate::adapters::common::resolve_provider_gpu_allocation;
+use crate::config::{
+    DockerProviderConfig, HourglassConfig, PricingCatalog, DEFAULT_PRICING_CATALOG_VERSION,
+};
 use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError};
 use crate::traits::{
     CredentialSource, EnvConfigCredentialSource, ProviderCredentials, RequestAuthContext,
     SandboxProvider,
 };
 use crate::types::{
-    BillingModel, CapabilityDescriptor, CreateSandboxRequest, EgressCapability, EgressPolicy,
-    ExecOutput, ExecRequest, FileReadResponse, FileWriteRequest, IsolationTier, OsEnvironment,
-    OutcomeEnvelope, Receipt, ReceiptCost, ReceiptOutcome, ReceiptResources, ReceiptTimings,
-    ResourceSpec, SandboxHandle, SandboxOperation, SandboxState, SandboxStatus, SecretEnvMap,
-    WorkloadMode,
+    canonicalize_gpu_model, is_safe_gpu_model_id, BillingModel, CapabilityDescriptor,
+    CreateSandboxRequest, EgressCapability, EgressPolicy, ExecOutput, ExecRequest,
+    FileReadResponse, FileWriteRequest, IsolationTier, OsEnvironment, OutcomeEnvelope, Receipt,
+    ReceiptCost, ReceiptOutcome, ReceiptResources, ReceiptTimings, ResourceSpec, SandboxHandle,
+    SandboxOperation, SandboxState, SandboxStatus, SecretEnvMap, WorkloadMode,
 };
 
 /// Canonical provider identifier for the Docker Engine adapter.
@@ -342,6 +345,12 @@ fn build_docker_run_args(spec: &DockerRunSpec, env_file: Option<&Path>) -> Vec<S
     args.push(format_vcpu(spec.resources.vcpu));
     args.push("--memory".to_string());
     args.push(format!("{}m", spec.resources.memory_mb));
+    if let Some(ref gpu) = spec.resources.gpu {
+        if gpu.count > 0 {
+            args.push("--gpus".to_string());
+            args.push(format!("count={},capabilities=gpu", gpu.count));
+        }
+    }
 
     if let Some(path) = env_file {
         args.push("--env-file".to_string());
@@ -1035,6 +1044,7 @@ struct DockerSandboxRecord {
 /// Local Docker Engine [`SandboxProvider`] supporting `Command` and `Worker` modes.
 pub struct DockerProvider {
     capabilities: CapabilityDescriptor,
+    gpu_vram_gb: Option<u64>,
     credential_source: Arc<dyn CredentialSource>,
     runtime: Arc<dyn DockerRuntime>,
     catalog: Option<PricingCatalog>,
@@ -1051,12 +1061,14 @@ impl fmt::Debug for DockerProvider {
         f.debug_struct("DockerProvider")
             .field("provider_id", &self.capabilities.provider_id)
             .field("capabilities", &self.capabilities)
+            .field("gpu_vram_gb", &self.gpu_vram_gb)
             .finish()
     }
 }
 
 impl DockerProvider {
-    /// Canonical [`CapabilityDescriptor`] advertised by the local Docker Engine provider.
+    /// Canonical [`CapabilityDescriptor`] advertised by the local Docker Engine provider
+    /// (`gpu_models: []`, `max_gpus: 0` unless opted in via [`Self::with_docker_config`]).
     pub fn default_capabilities() -> CapabilityDescriptor {
         CapabilityDescriptor {
             provider_id: PROVIDER_ID.to_string(),
@@ -1069,6 +1081,8 @@ impl DockerProvider {
             snapshot_pause_supported: false,
             command_mode: true,
             worker_mode: true,
+            gpu_models: Vec::new(),
+            max_gpus: 0,
         }
     }
 
@@ -1115,6 +1129,7 @@ impl DockerProvider {
     ) -> Self {
         Self {
             capabilities: Self::default_capabilities(),
+            gpu_vram_gb: None,
             credential_source,
             runtime,
             catalog,
@@ -1125,6 +1140,58 @@ impl DockerProvider {
             inspect_timeout: Duration::from_millis(DEFAULT_INSPECT_TIMEOUT_MS),
             teardown_timeout: Duration::from_millis(DEFAULT_TEARDOWN_TIMEOUT_MS),
         }
+    }
+
+    /// Applies `[providers.docker]` GPU passthrough settings (`enable_gpu`, `gpu_models`, `max_gpus`, `gpu_vram_gb`).
+    ///
+    /// Local Docker `--gpus count=<N>,capabilities=gpu` selects from the host's GPU pool without
+    /// per-SKU device UUID pinning, so `DockerProvider` only advertises a homogeneous single-SKU
+    /// pool (or an unnamed generic GPU pool). Heterogeneous `gpu_models` lists fail closed (`max_gpus = 0`).
+    pub fn with_docker_config(mut self, cfg: &DockerProviderConfig) -> Self {
+        if cfg.enable_gpu {
+            if cfg.max_gpus == Some(0) || cfg.gpu_vram_gb == Some(0) {
+                self.capabilities.max_gpus = 0;
+                self.capabilities.gpu_models.clear();
+                self.gpu_vram_gb = None;
+                return self;
+            }
+            let mut deduped = Vec::new();
+            for raw in &cfg.gpu_models {
+                let trimmed = raw.trim();
+                if trimmed != raw || !is_safe_gpu_model_id(trimmed) {
+                    self.capabilities.max_gpus = 0;
+                    self.capabilities.gpu_models.clear();
+                    self.gpu_vram_gb = None;
+                    return self;
+                }
+                let canon = canonicalize_gpu_model(trimmed);
+                if !deduped.contains(&canon) {
+                    deduped.push(canon);
+                }
+            }
+            if deduped.len() > 1 {
+                self.capabilities.max_gpus = 0;
+                self.capabilities.gpu_models.clear();
+                self.gpu_vram_gb = None;
+                return self;
+            }
+            if let (Some(only_sku), Some(vram)) = (deduped.first(), cfg.gpu_vram_gb) {
+                if crate::types::known_gpu_model_vram_gb(only_sku).is_some_and(|kv| vram > kv) {
+                    self.capabilities.max_gpus = 0;
+                    self.capabilities.gpu_models.clear();
+                    self.gpu_vram_gb = None;
+                    return self;
+                }
+            }
+            self.capabilities.max_gpus = cfg.max_gpus.unwrap_or(1);
+            self.capabilities.gpu_models = deduped;
+            self.gpu_vram_gb = cfg.gpu_vram_gb.filter(|&v| v > 0);
+        } else {
+            self.capabilities.max_gpus = 0;
+            self.capabilities.gpu_models.clear();
+            self.gpu_vram_gb = None;
+        }
+        self
     }
 
     fn build_cost(&self, resources: &ReceiptResources) -> ReceiptCost {
@@ -1324,6 +1391,10 @@ impl SandboxProvider for DockerProvider {
         &self.capabilities
     }
 
+    fn gpu_vram_hint_gb(&self) -> Option<u64> {
+        self.gpu_vram_gb
+    }
+
     async fn create(
         &self,
         req: &CreateSandboxRequest,
@@ -1374,6 +1445,17 @@ impl SandboxProvider for DockerProvider {
             ));
         }
 
+        let allocated_gpu = resolve_provider_gpu_allocation(
+            &self.capabilities,
+            BillingModel::Local,
+            self.catalog.as_ref(),
+            req,
+            op,
+            self.gpu_vram_gb,
+        )?;
+        let mut allocated_resources = req.resources.clone();
+        allocated_resources.gpu = allocated_gpu;
+
         let trimmed_image = req.image.trim();
         if trimmed_image.is_empty() || trimmed_image.starts_with('-') {
             let err = HourglassError::provider(
@@ -1387,7 +1469,7 @@ impl SandboxProvider for DockerProvider {
                 req.mode,
                 op,
                 true,
-                &req.resources,
+                &allocated_resources,
                 0,
                 ReceiptTimings::default(),
             ));
@@ -1409,7 +1491,7 @@ impl SandboxProvider for DockerProvider {
                         req.mode,
                         op,
                         true,
-                        &req.resources,
+                        &allocated_resources,
                         0,
                         ReceiptTimings::default(),
                     ));
@@ -1430,7 +1512,7 @@ impl SandboxProvider for DockerProvider {
                         req.mode,
                         op,
                         true,
-                        &req.resources,
+                        &allocated_resources,
                         0,
                         ReceiptTimings::default(),
                     ));
@@ -1439,7 +1521,7 @@ impl SandboxProvider for DockerProvider {
             }
         };
 
-        let docker_host = self.resolve_docker_host(None, req.mode, op, &req.resources)?;
+        let docker_host = self.resolve_docker_host(None, req.mode, op, &allocated_resources)?;
         let default_step = match req.mode {
             WorkloadMode::Command => DiagnosticStep::Provision,
             WorkloadMode::Worker => DiagnosticStep::WorkerBoot,
@@ -1454,7 +1536,7 @@ impl SandboxProvider for DockerProvider {
             entrypoint_args,
             env: req.env.clone(),
             egress: req.egress.clone(),
-            resources: req.resources.clone(),
+            resources: allocated_resources.clone(),
             timeout: self.provision_timeout,
         };
 
@@ -1470,7 +1552,7 @@ impl SandboxProvider for DockerProvider {
                     req.mode,
                     op,
                     true,
-                    &req.resources,
+                    &allocated_resources,
                     provision_ms,
                     ReceiptTimings {
                         provision_ms: Some(provision_ms),
@@ -1507,7 +1589,7 @@ impl SandboxProvider for DockerProvider {
                         req.mode,
                         op,
                         true,
-                        &req.resources,
+                        &allocated_resources,
                         provision_ms,
                         ReceiptTimings {
                             provision_ms: Some(provision_ms),
@@ -1530,7 +1612,7 @@ impl SandboxProvider for DockerProvider {
                         req.mode,
                         op,
                         true,
-                        &req.resources,
+                        &allocated_resources,
                         provision_ms,
                         ReceiptTimings {
                             provision_ms: Some(provision_ms),
@@ -1547,7 +1629,7 @@ impl SandboxProvider for DockerProvider {
         let record = DockerSandboxRecord {
             container_id: container_id.clone(),
             mode: req.mode,
-            resources: req.resources.clone(),
+            resources: allocated_resources.clone(),
             created_at: Instant::now(),
             _ttl_secs: req.ttl_secs,
             drain_grace_secs: req.drain_grace_secs.unwrap_or(DEFAULT_DRAIN_GRACE_SECS),
@@ -1571,7 +1653,7 @@ impl SandboxProvider for DockerProvider {
             req.mode,
             op,
             true,
-            &req.resources,
+            &allocated_resources,
             provision_ms.max(1),
             None,
             ReceiptTimings {
@@ -2045,7 +2127,7 @@ impl SandboxProvider for DockerProvider {
             SandboxOperation::Status,
             false,
             &record.resources,
-            active_duration_ms.max(1),
+            0,
             peak_memory_mb,
             ReceiptTimings {
                 active_duration_ms: Some(active_duration_ms),
@@ -2135,7 +2217,7 @@ impl SandboxProvider for DockerProvider {
                     SandboxOperation::Drain,
                     false,
                     &record.resources,
-                    active_duration_ms.max(1),
+                    drain_ms.max(1),
                     peak_memory_mb,
                     ReceiptTimings {
                         drain_ms: Some(drain_ms),
@@ -2689,8 +2771,13 @@ mod tests {
             assert_eq!(rcpt.measurement_vantage, MeasurementVantage::InPath);
             assert_eq!(rcpt.cost.billing_model, BillingModel::Local);
             assert_eq!(rcpt.cost.catalog_estimated_cost_usd, 0.0);
-            assert!(rcpt.resources.vcpu_seconds > 0.0);
-            assert!(rcpt.resources.memory_gb_seconds > 0.0);
+            if rcpt.operation == SandboxOperation::Status {
+                assert_eq!(rcpt.resources.vcpu_seconds, 0.0);
+                assert_eq!(rcpt.resources.memory_gb_seconds, 0.0);
+            } else {
+                assert!(rcpt.resources.vcpu_seconds > 0.0);
+                assert!(rcpt.resources.memory_gb_seconds > 0.0);
+            }
         }
         for rcpt in &receipts[6..] {
             assert_eq!(rcpt.provider, "docker");
@@ -3292,6 +3379,7 @@ fi
             vcpu: 2.0,
             memory_mb: 1024,
             disk_mb: Some(4096),
+            gpu: None,
         };
         let created = provider.create(&cmd_req).await.expect("create command");
         let cmd_id = created.data.sandbox_id;
@@ -3350,5 +3438,119 @@ fi
 
         let destroyed_worker = provider.destroy(&worker_id).await.unwrap();
         assert_eq!(destroyed_worker.receipt.resources.peak_memory_mb, Some(612));
+    }
+
+    #[tokio::test]
+    async fn docker_provider_disables_gpu_by_default_and_passes_gpus_flag_when_enabled() {
+        let rt = MockDockerRuntime::new();
+        let default_provider = make_mock_provider(rt.clone());
+        assert_eq!(default_provider.capabilities().max_gpus, 0);
+
+        let mut gpu_req = CreateSandboxRequest::command("nvidia/cuda:12.6.0-base-ubuntu24.04");
+        gpu_req.resources =
+            ResourceSpec::new(4.0, 8192).with_gpu(crate::types::GpuSpec::new("RTX-4090", 1));
+        assert!(!default_provider.supports_request(&gpu_req));
+        let err = default_provider.create(&gpu_req).await.unwrap_err();
+        assert_eq!(err.failure_code(), FailureCode::CapabilityUnsatisfied);
+        assert_eq!(err.diagnostic_step(), DiagnosticStep::CapabilityGate);
+
+        // Opt-in local NVIDIA runtime (`enable_gpu = true`):
+        let gpu_cfg = DockerProviderConfig {
+            enabled: true,
+            enable_gpu: true,
+            gpu_models: vec!["rtx-4090".into()],
+            max_gpus: Some(2),
+            gpu_vram_gb: Some(24),
+        };
+        let gpu_provider = default_provider.with_docker_config(&gpu_cfg);
+        assert_eq!(gpu_provider.capabilities().max_gpus, 2);
+        assert_eq!(gpu_provider.capabilities().gpu_models, vec!["RTX-4090"]);
+        assert!(gpu_provider.supports_request(&gpu_req));
+
+        let run_args = build_docker_run_args(
+            &DockerRunSpec {
+                docker_host: None,
+                mode: WorkloadMode::Command,
+                image: "nvidia/cuda:12.6.0-base-ubuntu24.04".into(),
+                entrypoint_prog: "sleep".into(),
+                entrypoint_args: vec!["infinity".into()],
+                env: SecretEnvMap::new(),
+                egress: EgressPolicy::None,
+                resources: gpu_req.resources.clone(),
+                timeout: Duration::from_secs(30),
+            },
+            None,
+        );
+        let gpus_pos = run_args
+            .iter()
+            .position(|a| a == "--gpus")
+            .expect("expected --gpus flag");
+        assert_eq!(run_args[gpus_pos + 1], "count=1,capabilities=gpu");
+
+        let created = gpu_provider
+            .create(&gpu_req)
+            .await
+            .expect("create GPU docker container");
+        assert_eq!(
+            created.receipt.resources.gpu_model.as_deref(),
+            Some("RTX-4090")
+        );
+        assert_eq!(created.receipt.resources.gpu_count, Some(1));
+        assert!(created.receipt.resources.gpu_seconds.unwrap() > 0.0);
+        assert_eq!(created.receipt.cost.catalog_estimated_cost_usd, 0.0);
+
+        // Observational `status` polls on local Docker GPU containers keep cumulative `active_duration_ms`
+        // metadata while metering 0.0 incremental `gpu_seconds` / `vcpu_seconds`.
+        for _ in 0..2 {
+            let st_gpu = gpu_provider
+                .status(&created.data.sandbox_id)
+                .await
+                .expect("docker GPU status");
+            assert_eq!(st_gpu.receipt.resources.vcpu_seconds, 0.0);
+            assert_eq!(
+                st_gpu.receipt.resources.gpu_model.as_deref(),
+                Some("RTX-4090")
+            );
+            assert_eq!(st_gpu.receipt.resources.gpu_count, Some(1));
+            assert_eq!(st_gpu.receipt.resources.gpu_seconds, Some(0.0));
+        }
+
+        // Heterogeneous GPU SKU lists, zero `max_gpus`, zero `gpu_vram_gb`, or VRAM > known SKU
+        // capacity must fail closed when constructing `DockerProvider::with_docker_config`.
+        for bad_cfg in [
+            DockerProviderConfig {
+                enabled: true,
+                enable_gpu: true,
+                gpu_models: vec!["RTX-4090".into(), "H100".into()],
+                max_gpus: Some(2),
+                gpu_vram_gb: None,
+            },
+            DockerProviderConfig {
+                enabled: true,
+                enable_gpu: true,
+                gpu_models: vec!["RTX-4090".into()],
+                max_gpus: Some(0),
+                gpu_vram_gb: None,
+            },
+            DockerProviderConfig {
+                enabled: true,
+                enable_gpu: true,
+                gpu_models: vec!["RTX-4090".into()],
+                max_gpus: Some(1),
+                gpu_vram_gb: Some(0),
+            },
+            DockerProviderConfig {
+                enabled: true,
+                enable_gpu: true,
+                gpu_models: vec!["RTX-4090".into()],
+                max_gpus: Some(1),
+                gpu_vram_gb: Some(48),
+            },
+        ] {
+            let disabled = make_mock_provider(rt.clone()).with_docker_config(&bad_cfg);
+            assert_eq!(disabled.capabilities().max_gpus, 0);
+            assert!(disabled.capabilities().gpu_models.is_empty());
+            assert!(!disabled.supports_request(&gpu_req));
+        }
     }
 }

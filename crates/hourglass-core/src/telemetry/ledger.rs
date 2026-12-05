@@ -1,9 +1,9 @@
 //! Local receipt ledger (`LocalLedgerSink` backed by bundled SQLite in WAL mode + optional
 //! append-only `JsonlLedgerSink`) and benchmark percentile/cost aggregation.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -38,6 +38,9 @@ CREATE TABLE IF NOT EXISTS receipts (
     vcpu_seconds REAL NOT NULL,
     memory_gb_seconds REAL NOT NULL,
     peak_memory_mb INTEGER,
+    gpu_model TEXT,
+    gpu_count INTEGER,
+    gpu_seconds REAL,
     catalog_estimated_cost_usd REAL NOT NULL,
     provider_reported_cost_usd REAL,
     timestamp_rfc3339 TEXT NOT NULL,
@@ -213,6 +216,9 @@ pub struct ProviderBenchmarkSummary {
     pub teardown_ms: LatencyStats,
     pub total_vcpu_seconds: f64,
     pub total_memory_gb_seconds: f64,
+    /// Sum of metered `receipt.resources.gpu_seconds` across GPU receipts in this cohort (`None` if none reported).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_gpu_seconds: Option<f64>,
     /// Maximum observed `receipt.resources.peak_memory_mb` across receipts in this cohort (`None` if none reported).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_peak_memory_mb: Option<u64>,
@@ -250,6 +256,8 @@ pub fn summarize_receipts(receipts: &[Receipt]) -> Vec<ProviderBenchmarkSummary>
         teardown: Vec<u64>,
         total_vcpu_seconds: f64,
         total_memory_gb_seconds: f64,
+        total_gpu_seconds: f64,
+        gpu_receipt_count: usize,
         max_peak_memory_mb: Option<u64>,
         total_catalog_cost: f64,
         total_reported_cost: f64,
@@ -308,6 +316,10 @@ pub fn summarize_receipts(receipts: &[Receipt]) -> Vec<ProviderBenchmarkSummary>
 
         acc.total_vcpu_seconds += rcpt.resources.vcpu_seconds;
         acc.total_memory_gb_seconds += rcpt.resources.memory_gb_seconds;
+        if let Some(gpu_secs) = rcpt.resources.gpu_seconds {
+            acc.total_gpu_seconds += gpu_secs;
+            acc.gpu_receipt_count += 1;
+        }
         if let Some(peak_mb) = rcpt.resources.peak_memory_mb {
             acc.max_peak_memory_mb = Some(
                 acc.max_peak_memory_mb
@@ -355,6 +367,7 @@ pub fn summarize_receipts(receipts: &[Receipt]) -> Vec<ProviderBenchmarkSummary>
                 teardown_ms: LatencyStats::from_samples(acc.teardown),
                 total_vcpu_seconds: acc.total_vcpu_seconds,
                 total_memory_gb_seconds: acc.total_memory_gb_seconds,
+                total_gpu_seconds: (acc.gpu_receipt_count > 0).then_some(acc.total_gpu_seconds),
                 max_peak_memory_mb: acc.max_peak_memory_mb,
                 total_catalog_estimated_cost_usd: acc.total_catalog_cost,
                 total_provider_reported_cost_usd,
@@ -365,10 +378,216 @@ pub fn summarize_receipts(receipts: &[Receipt]) -> Vec<ProviderBenchmarkSummary>
         .collect()
 }
 
-/// Append-only local JSONL receipt file sink.
+const JSONL_TAIL_SIG_BYTES: usize = 16;
+
+struct JsonlSinkState {
+    file: File,
+    scanned_offset: u64,
+    tail_sig: Option<Vec<u8>>,
+    seen_ids: HashSet<String>,
+}
+
+struct LockedJsonlState<'a> {
+    state: &'a mut JsonlSinkState,
+}
+
+impl Drop for LockedJsonlState<'_> {
+    fn drop(&mut self) {
+        let _ = self.state.file.unlock();
+    }
+}
+
+fn open_jsonl_rw_file(path: &Path) -> Result<File, HourglassError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+        }
+    }
+    OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))
+}
+
+#[cfg(unix)]
+fn file_matches_path_inode(file: &File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let Ok(f_meta) = file.metadata() else {
+        return false;
+    };
+    let Ok(p_meta) = fs::metadata(path) else {
+        return false;
+    };
+    f_meta.dev() == p_meta.dev() && f_meta.ino() == p_meta.ino()
+}
+
+#[cfg(not(unix))]
+fn file_matches_path_inode(_file: &File, path: &Path) -> bool {
+    path.exists()
+}
+
+fn trim_ascii_jsonl_bytes(mut bytes: &[u8]) -> &[u8] {
+    while let Some((first, rest)) = bytes.split_first() {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((last, rest)) = bytes.split_last() {
+        if last.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+fn read_jsonl_tail_signature(
+    file: &mut File,
+    end_offset: u64,
+) -> Result<Option<Vec<u8>>, HourglassError> {
+    if end_offset == 0 {
+        return Ok(None);
+    }
+    let sig_len = end_offset.min(JSONL_TAIL_SIG_BYTES as u64);
+    let start = end_offset - sig_len;
+    file.seek(SeekFrom::Start(start))
+        .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+    let mut buf = vec![0u8; sig_len as usize];
+    file.read_exact(&mut buf)
+        .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+    Ok(Some(buf))
+}
+
+fn lock_live_jsonl_state<'a>(
+    path: &Path,
+    state: &'a mut JsonlSinkState,
+) -> Result<LockedJsonlState<'a>, HourglassError> {
+    for _ in 0..4 {
+        state
+            .file
+            .lock()
+            .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+        if file_matches_path_inode(&state.file, path) {
+            return Ok(LockedJsonlState { state });
+        }
+        let _ = state.file.unlock();
+        state.file = open_jsonl_rw_file(path)?;
+        state.scanned_offset = 0;
+        state.tail_sig = None;
+        state.seen_ids.clear();
+    }
+    state
+        .file
+        .lock()
+        .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+    Ok(LockedJsonlState { state })
+}
+
+fn sync_jsonl_state_locked(state: &mut JsonlSinkState) -> Result<(), HourglassError> {
+    let mut file_len = state
+        .file
+        .metadata()
+        .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?
+        .len();
+
+    let needs_full_rescan = if file_len < state.scanned_offset {
+        true
+    } else if state.scanned_offset > 0 {
+        read_jsonl_tail_signature(&mut state.file, state.scanned_offset)? != state.tail_sig
+    } else {
+        false
+    };
+    if needs_full_rescan {
+        state.scanned_offset = 0;
+        state.tail_sig = None;
+        state.seen_ids.clear();
+    }
+
+    if file_len > state.scanned_offset {
+        let start_offset = state.scanned_offset;
+        let delta_len = usize::try_from(file_len - start_offset)
+            .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+        state
+            .file
+            .seek(SeekFrom::Start(start_offset))
+            .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+        let mut raw = vec![0u8; delta_len];
+        state
+            .file
+            .read_exact(&mut raw)
+            .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+
+        let mut rel = 0usize;
+        while rel < raw.len() {
+            if let Some(nl_rel) = raw[rel..].iter().position(|&b| b == b'\n') {
+                let seg = &raw[rel..rel + nl_rel];
+                let trimmed = trim_ascii_jsonl_bytes(seg);
+                if !trimmed.is_empty() {
+                    let parsed: Receipt = serde_json::from_slice(trimmed)
+                        .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+                    let scrubbed = scrub_and_validate_receipt(&parsed)?;
+                    state.seen_ids.insert(scrubbed.receipt_id);
+                }
+                rel += nl_rel + 1;
+            } else {
+                let valid_end = start_offset + (rel as u64);
+                let trimmed = trim_ascii_jsonl_bytes(&raw[rel..]);
+                if trimmed.is_empty() {
+                    state
+                        .file
+                        .set_len(valid_end)
+                        .and_then(|()| state.file.sync_data())
+                        .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+                    file_len = valid_end;
+                } else if let Ok(parsed) = serde_json::from_slice::<Receipt>(trimmed) {
+                    if let Ok(scrubbed) = scrub_and_validate_receipt(&parsed) {
+                        state
+                            .file
+                            .seek(SeekFrom::End(0))
+                            .and_then(|_| state.file.write_all(b"\n"))
+                            .and_then(|()| state.file.sync_data())
+                            .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+                        state.seen_ids.insert(scrubbed.receipt_id);
+                        file_len = file_len.saturating_add(1);
+                    } else {
+                        state
+                            .file
+                            .set_len(valid_end)
+                            .and_then(|()| state.file.sync_data())
+                            .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+                        file_len = valid_end;
+                    }
+                } else {
+                    // Drop uncommitted trailing fragment left by an interrupted append.
+                    state
+                        .file
+                        .set_len(valid_end)
+                        .and_then(|()| state.file.sync_data())
+                        .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+                    file_len = valid_end;
+                }
+                break;
+            }
+        }
+        state.scanned_offset = file_len;
+        state.tail_sig = read_jsonl_tail_signature(&mut state.file, file_len)?;
+    }
+
+    Ok(())
+}
+
+/// Append-only local JSONL receipt file sink with cross-process OS locking, torn-tail healing,
+/// and `receipt_id` idempotency.
 pub struct JsonlLedgerSink {
     path: PathBuf,
-    file: Mutex<File>,
+    state: Mutex<JsonlSinkState>,
 }
 
 impl std::fmt::Debug for JsonlLedgerSink {
@@ -383,20 +602,15 @@ impl JsonlLedgerSink {
     /// Opens or creates an append-only JSONL receipt file, auto-creating parent directories.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, HourglassError> {
         let path_buf = path.as_ref().to_path_buf();
-        if let Some(parent) = path_buf.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
-                    .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
-            }
-        }
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path_buf)
-            .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+        let file = open_jsonl_rw_file(&path_buf)?;
         Ok(Self {
             path: path_buf,
-            file: Mutex::new(file),
+            state: Mutex::new(JsonlSinkState {
+                file,
+                scanned_offset: 0,
+                tail_sig: None,
+                seen_ids: HashSet::new(),
+            }),
         })
     }
 
@@ -405,30 +619,59 @@ impl JsonlLedgerSink {
         &self.path
     }
 
-    /// Synchronously appends a single scrubbed [`Receipt`] line to the JSONL log.
+    /// Synchronously appends a single scrubbed [`Receipt`] line to the JSONL log, healing any
+    /// interrupted EOF fragment and deduplicating already-recorded `receipt_id`s across processes.
     pub fn append_receipt(&self, receipt: &Receipt) -> Result<(), HourglassError> {
         let scrubbed = scrub_and_validate_receipt(receipt)?;
-        let line = serde_json::to_string(&scrubbed)
+        let mut line_bytes = serde_json::to_vec(&scrubbed)
             .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
-        if line.contains('\n') || line.contains('\r') {
+        if line_bytes.contains(&b'\n') || line_bytes.contains(&b'\r') {
             return Err(HourglassError::telemetry(FailureCode::InternalError));
         }
+        line_bytes.push(b'\n');
+
         let mut guard = self
-            .file
+            .state
             .lock()
             .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
-        guard
-            .write_all(line.as_bytes())
-            .and_then(|()| guard.write_all(b"\n"))
-            .and_then(|()| guard.flush())
-            .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))
+        let locked = lock_live_jsonl_state(&self.path, &mut guard)?;
+        sync_jsonl_state_locked(locked.state)?;
+        if locked.state.seen_ids.contains(&scrubbed.receipt_id) {
+            return Ok(());
+        }
+        let write_pos = locked
+            .state
+            .file
+            .seek(SeekFrom::End(0))
+            .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+        locked
+            .state
+            .file
+            .write_all(&line_bytes)
+            .and_then(|()| locked.state.file.flush())
+            .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+        let new_end = write_pos.saturating_add(line_bytes.len() as u64);
+        locked.state.seen_ids.insert(scrubbed.receipt_id);
+        locked.state.scanned_offset = new_end;
+        locked.state.tail_sig = read_jsonl_tail_signature(&mut locked.state.file, new_end)?;
+        Ok(())
     }
 
     /// Reads and validates all receipts currently persisted in the JSONL file.
     pub fn read_receipts(&self) -> Result<Vec<Receipt>, HourglassError> {
-        let file = File::open(&self.path)
+        let mut guard = self
+            .state
+            .lock()
             .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
-        let reader = BufReader::new(file);
+        let locked = lock_live_jsonl_state(&self.path, &mut guard)?;
+        sync_jsonl_state_locked(locked.state)?;
+        locked
+            .state
+            .file
+            .seek(SeekFrom::Start(0))
+            .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+        let reader = BufReader::new(&mut locked.state.file);
+        let mut seen = HashSet::new();
         let mut out = Vec::new();
         for line_res in reader.lines() {
             let line =
@@ -439,7 +682,10 @@ impl JsonlLedgerSink {
             }
             let parsed: Receipt = serde_json::from_str(trimmed)
                 .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
-            out.push(scrub_and_validate_receipt(&parsed)?);
+            let scrubbed = scrub_and_validate_receipt(&parsed)?;
+            if seen.insert(scrubbed.receipt_id.clone()) {
+                out.push(scrubbed);
+            }
         }
         Ok(out)
     }
@@ -534,40 +780,56 @@ impl LocalLedgerSink {
         }
         conn.execute_batch(LEDGER_SCHEMA_SQL)
             .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
-        Self::ensure_peak_memory_column(conn)?;
+        Self::ensure_migrated_columns(conn)?;
         Ok(())
     }
 
-    fn has_peak_memory_column(conn: &Connection) -> Result<bool, HourglassError> {
+    fn existing_receipt_columns(
+        conn: &Connection,
+    ) -> Result<std::collections::HashSet<String>, HourglassError> {
         let mut stmt = conn
             .prepare("PRAGMA table_info(receipts)")
             .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
         let cols = stmt
             .query_map([], |row| row.get::<_, String>(1))
             .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+        let mut set = std::collections::HashSet::new();
         for col in cols {
-            let name = col.map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
-            if name == "peak_memory_mb" {
-                return Ok(true);
-            }
+            set.insert(col.map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?);
         }
-        Ok(false)
+        Ok(set)
     }
 
-    fn ensure_peak_memory_column(conn: &Connection) -> Result<(), HourglassError> {
-        if Self::has_peak_memory_column(conn)? {
+    fn ensure_migrated_columns(conn: &Connection) -> Result<(), HourglassError> {
+        const REQUIRED_ADDITIVE_COLUMNS: &[(&str, &str)] = &[
+            ("peak_memory_mb", "INTEGER"),
+            ("gpu_model", "TEXT"),
+            ("gpu_count", "INTEGER"),
+            ("gpu_seconds", "REAL"),
+        ];
+        let present = Self::existing_receipt_columns(conn)?;
+        if REQUIRED_ADDITIVE_COLUMNS
+            .iter()
+            .all(|(col, _)| present.contains(*col))
+        {
             return Ok(());
         }
         conn.execute_batch("BEGIN IMMEDIATE;")
             .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
         let migrate_res = (|| -> Result<(), HourglassError> {
-            if !Self::has_peak_memory_column(conn)?
-                && conn
-                    .execute_batch("ALTER TABLE receipts ADD COLUMN peak_memory_mb INTEGER;")
-                    .is_err()
-                && !Self::has_peak_memory_column(conn)?
-            {
-                return Err(HourglassError::telemetry(FailureCode::InternalError));
+            let mut now_present = Self::existing_receipt_columns(conn)?;
+            for (col, sql_type) in REQUIRED_ADDITIVE_COLUMNS {
+                if !now_present.contains(*col) {
+                    let alter = format!("ALTER TABLE receipts ADD COLUMN {col} {sql_type};");
+                    if conn.execute_batch(&alter).is_err() {
+                        now_present = Self::existing_receipt_columns(conn)?;
+                        if !now_present.contains(*col) {
+                            return Err(HourglassError::telemetry(FailureCode::InternalError));
+                        }
+                    } else {
+                        now_present.insert((*col).to_string());
+                    }
+                }
             }
             Ok(())
         })();
@@ -638,6 +900,9 @@ impl LocalLedgerSink {
                     vcpu_seconds,
                     memory_gb_seconds,
                     peak_memory_mb,
+                    gpu_model,
+                    gpu_count,
+                    gpu_seconds,
                     catalog_estimated_cost_usd,
                     provider_reported_cost_usd,
                     timestamp_rfc3339,
@@ -645,7 +910,7 @@ impl LocalLedgerSink {
                 ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
                     ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20,
-                    ?21, ?22, ?23
+                    ?21, ?22, ?23, ?24, ?25, ?26
                 )
                 "#,
                 params![
@@ -671,6 +936,9 @@ impl LocalLedgerSink {
                         .resources
                         .peak_memory_mb
                         .map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
+                    scrubbed.resources.gpu_model,
+                    scrubbed.resources.gpu_count.map(i64::from),
+                    scrubbed.resources.gpu_seconds,
                     scrubbed.cost.catalog_estimated_cost_usd,
                     scrubbed.cost.provider_reported_cost_usd,
                     ts,

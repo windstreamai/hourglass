@@ -99,6 +99,7 @@ impl PartialSmolResources {
             vcpu: self.vcpu?,
             memory_mb: self.memory_mb?,
             disk_mb: self.disk_mb,
+            gpu: None,
         })
     }
 }
@@ -152,6 +153,8 @@ impl SmolMachinesProvider {
             snapshot_pause_supported: true,
             command_mode: true,
             worker_mode: true,
+            gpu_models: Vec::new(),
+            max_gpus: 0,
         }
     }
 
@@ -879,6 +882,32 @@ impl SandboxProvider for SmolMachinesProvider {
             WorkloadMode::Command => SandboxOperation::Create,
             WorkloadMode::Worker => SandboxOperation::SpawnWorker,
         };
+
+        if !self
+            .capabilities
+            .satisfies(&req.capabilities, req.mode, &req.egress)
+        {
+            let err = HourglassError::provider(
+                PROVIDER_ID,
+                FailureCode::CapabilityUnsatisfied,
+                DiagnosticStep::CapabilityGate,
+            );
+            return Err(self.attach_failure_receipt(
+                err,
+                None,
+                req.mode,
+                operation,
+                &req.resources,
+            ));
+        }
+        crate::adapters::common::resolve_provider_gpu_allocation(
+            &self.capabilities,
+            BillingModel::ActiveCpu,
+            self.pricing_catalog.as_ref(),
+            req,
+            operation,
+            None,
+        )?;
 
         if req.mode == WorkloadMode::Worker
             && (req.entrypoint.is_empty()
@@ -3148,6 +3177,7 @@ mod tests {
             vcpu: 2.0,
             memory_mb: 2048,
             disk_mb: Some(10_240),
+            gpu: None,
         };
 
         // 1. Running status reads `rssMb` = 240 and upstream `MachineInfo.resources`.

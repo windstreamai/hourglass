@@ -72,9 +72,9 @@ impl FailureCode {
             | Self::Aborted
             | Self::InternalError => FailureFamily::Shared,
             Self::ExecTimeout | Self::FileIoError => FailureFamily::Command,
-            Self::WorkerNeverReady
-            | Self::DrainDeadlineExceeded
-            | Self::WorkerEntrypointFailed => FailureFamily::Worker,
+            Self::WorkerNeverReady | Self::DrainDeadlineExceeded | Self::WorkerEntrypointFailed => {
+                FailureFamily::Worker
+            }
         }
     }
 
@@ -190,6 +190,11 @@ pub enum ConfigErrorKind {
     InvalidCatalogRate { provider_id: String },
     #[error("invalid routing strategy configuration: {detail}")]
     InvalidStrategyConfig { detail: &'static str },
+    #[error("invalid `{provider_id}` provider configuration: {detail}")]
+    InvalidProviderConfig {
+        provider_id: &'static str,
+        detail: &'static str,
+    },
     #[error("invalid sandbox file path")]
     InvalidSandboxPath,
     #[error("sandbox `{sandbox_id}` was not found on provider `{provider_id}`")]
@@ -298,9 +303,10 @@ impl HourglassError {
                 DiagnosticStep::CapabilityGate,
             ),
             ConfigErrorKind::UnknownProvider { .. }
-            | ConfigErrorKind::InvalidStrategyConfig { .. } => {
-                (FailureCode::CapabilityUnsatisfied, DiagnosticStep::RouteSelect)
-            }
+            | ConfigErrorKind::InvalidStrategyConfig { .. } => (
+                FailureCode::CapabilityUnsatisfied,
+                DiagnosticStep::RouteSelect,
+            ),
             ConfigErrorKind::InvalidSandboxPath => {
                 (FailureCode::FileIoError, DiagnosticStep::FileIo)
             }

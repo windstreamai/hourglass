@@ -6,10 +6,13 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ConfigErrorKind, HourglassError};
-use crate::types::{BillingModel, ReceiptCost, ReceiptResources, RoutingStrategySpec};
+use crate::types::{
+    canonicalize_gpu_model, is_safe_gpu_model_id, BillingModel, ReceiptCost, ReceiptResources,
+    RoutingStrategySpec,
+};
 
 /// Default bundled provider pricing catalog version.
-pub const DEFAULT_PRICING_CATALOG_VERSION: &str = "2026.12.2";
+pub const DEFAULT_PRICING_CATALOG_VERSION: &str = "2026.12.3";
 
 const BUILTIN_PROVIDERS_TOML: &str = include_str!("../../../providers.toml");
 
@@ -95,6 +98,65 @@ impl HourglassConfig {
             }
             _ => {}
         }
+
+        let docker_cfg = &self.providers.docker;
+        if docker_cfg.max_gpus == Some(0) {
+            return Err(HourglassError::config(
+                ConfigErrorKind::InvalidProviderConfig {
+                    provider_id: "docker",
+                    detail: "max_gpus must be >= 1 when specified",
+                },
+            ));
+        }
+        if docker_cfg.gpu_vram_gb == Some(0) {
+            return Err(HourglassError::config(
+                ConfigErrorKind::InvalidProviderConfig {
+                    provider_id: "docker",
+                    detail: "gpu_vram_gb must be >= 1 when specified",
+                },
+            ));
+        }
+        let mut distinct_docker_skus: Vec<String> = Vec::new();
+        for raw_sku in &docker_cfg.gpu_models {
+            let trimmed = raw_sku.trim();
+            if trimmed != raw_sku || !is_safe_gpu_model_id(trimmed) {
+                return Err(HourglassError::config(
+                    ConfigErrorKind::InvalidProviderConfig {
+                        provider_id: "docker",
+                        detail: "gpu_models entries must be valid canonical SKU identifiers",
+                    },
+                ));
+            }
+            let canon = canonicalize_gpu_model(trimmed);
+            if !distinct_docker_skus.contains(&canon) {
+                distinct_docker_skus.push(canon);
+            }
+        }
+        if distinct_docker_skus.len() > 1 {
+            return Err(HourglassError::config(
+                ConfigErrorKind::InvalidProviderConfig {
+                    provider_id: "docker",
+                    detail: "docker gpu_models must advertise a homogeneous single-SKU pool",
+                },
+            ));
+        }
+        if docker_cfg.enable_gpu {
+            if let (Some(sku), Some(vram_hint)) =
+                (distinct_docker_skus.first(), docker_cfg.gpu_vram_gb)
+            {
+                if let Some(known_vram) = crate::types::known_gpu_model_vram_gb(sku) {
+                    if vram_hint > known_vram {
+                        return Err(HourglassError::config(
+                            ConfigErrorKind::InvalidProviderConfig {
+                                provider_id: "docker",
+                                detail: "docker gpu_vram_gb exceeds advertised SKU VRAM",
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+
         Ok(())
     }
 
@@ -212,11 +274,30 @@ pub struct ProvidersConfig {
 pub struct DockerProviderConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Opt-in local NVIDIA GPU passthrough (`docker run --gpus ...`).
+    /// Defaults to `false` so macOS and CPU-only hosts fail over cleanly to cloud GPU providers.
+    #[serde(default)]
+    pub enable_gpu: bool,
+    /// Optional GPU model SKUs advertised by this Docker host when `enable_gpu = true`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gpu_models: Vec<String>,
+    /// Optional maximum GPU count exposed by this Docker host when `enable_gpu = true` (defaults to `1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_gpus: Option<u32>,
+    /// Optional per-GPU VRAM ceiling in GiB on this Docker host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_vram_gb: Option<u64>,
 }
 
 impl Default for DockerProviderConfig {
     fn default() -> Self {
-        Self { enabled: true }
+        Self {
+            enabled: true,
+            enable_gpu: false,
+            gpu_models: Vec::new(),
+            max_gpus: None,
+            gpu_vram_gb: None,
+        }
     }
 }
 
@@ -233,6 +314,10 @@ pub struct FlyProviderConfig {
     pub app_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_base_url: Option<String>,
+    /// Opt-in Fly GPU Machine provisioning (`guest.gpus` + `guest.gpu_kind`).
+    /// Defaults to `false` because public Fly GPU infrastructure was retired on July 31, 2026.
+    #[serde(default)]
+    pub enable_gpu: bool,
 }
 
 /// `[providers.e2b]` settings (API key resolved via `E2B_API_KEY`).
@@ -382,16 +467,41 @@ pub struct ProviderRateCard {
     #[serde(default)]
     pub disk_gb_per_second_usd: f64,
     #[serde(default)]
+    pub gpu_per_second_usd: f64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub gpu_rates: BTreeMap<String, f64>,
+    #[serde(default)]
     pub base_invocation_usd: f64,
 }
 
 impl ProviderRateCard {
+    /// Resolves the per-GPU-second USD rate for `model`, checking `gpu_rates` (canonicalized) and
+    /// falling back to `gpu_per_second_usd`.
+    pub fn gpu_rate_for_model(&self, model: Option<&str>) -> f64 {
+        if let Some(raw_model) = model {
+            let trimmed = raw_model.trim();
+            if is_safe_gpu_model_id(trimmed) {
+                let canon = canonicalize_gpu_model(trimmed);
+                if let Some(&rate) = self.gpu_rates.get(&canon) {
+                    return rate;
+                }
+                for (key, &rate) in &self.gpu_rates {
+                    if canonicalize_gpu_model(key) == canon {
+                        return rate;
+                    }
+                }
+            }
+        }
+        self.gpu_per_second_usd
+    }
+
     /// Validates that all rate coefficients are finite and non-negative.
     pub fn validate(&self, provider_id: &str) -> Result<(), HourglassError> {
         let rates = [
             self.vcpu_per_second_usd,
             self.memory_gb_per_second_usd,
             self.disk_gb_per_second_usd,
+            self.gpu_per_second_usd,
             self.base_invocation_usd,
         ];
         if rates.iter().any(|r| !r.is_finite() || *r < 0.0) {
@@ -401,7 +511,19 @@ impl ProviderRateCard {
                 },
             ));
         }
-        if self.billing_model == BillingModel::Local && rates.iter().any(|r| *r > 0.0) {
+        for (sku, &rate) in &self.gpu_rates {
+            let trimmed = sku.trim();
+            if trimmed != sku || !is_safe_gpu_model_id(trimmed) || !rate.is_finite() || rate < 0.0 {
+                return Err(HourglassError::config(
+                    ConfigErrorKind::InvalidCatalogRate {
+                        provider_id: provider_id.to_string(),
+                    },
+                ));
+            }
+        }
+        if self.billing_model == BillingModel::Local
+            && (rates.iter().any(|r| *r > 0.0) || self.gpu_rates.values().any(|r| *r > 0.0))
+        {
             return Err(HourglassError::config(
                 ConfigErrorKind::InvalidCatalogRate {
                     provider_id: provider_id.to_string(),
@@ -417,10 +539,13 @@ impl ProviderRateCard {
             return 0.0;
         }
         let disk_cost = resources.disk_gb_seconds.unwrap_or(0.0) * self.disk_gb_per_second_usd;
+        let gpu_cost = resources.gpu_seconds.unwrap_or(0.0)
+            * self.gpu_rate_for_model(resources.gpu_model.as_deref());
         self.base_invocation_usd
             + (resources.vcpu_seconds * self.vcpu_per_second_usd)
             + (resources.memory_gb_seconds * self.memory_gb_per_second_usd)
             + disk_cost
+            + gpu_cost
     }
 }
 
@@ -432,7 +557,7 @@ pub struct PricingCatalog {
 }
 
 impl PricingCatalog {
-    /// Loads the embedded workspace `providers.toml` catalog (`2026.12.2`).
+    /// Loads the embedded workspace `providers.toml` catalog (`2026.12.3`).
     pub fn builtin() -> Result<Self, HourglassError> {
         Self::from_toml_str(BUILTIN_PROVIDERS_TOML)
     }
@@ -563,7 +688,7 @@ allow_byok = true
     #[test]
     fn loads_builtin_providers_toml_catalog_and_estimates_costs() {
         let catalog = PricingCatalog::builtin().expect("valid builtin providers.toml");
-        assert_eq!(catalog.pricing_catalog_version, "2026.12.2");
+        assert_eq!(catalog.pricing_catalog_version, "2026.12.3");
         assert_eq!(
             catalog.providers["docker"].billing_model,
             BillingModel::Local
@@ -618,6 +743,9 @@ allow_byok = true
             memory_gb_seconds: 10.0,
             disk_gb_seconds: Some(10.0),
             peak_memory_mb: None,
+            gpu_model: None,
+            gpu_count: None,
+            gpu_seconds: None,
         };
         let docker_cost = catalog.build_receipt_cost("docker", &res, None).unwrap();
         assert_eq!(docker_cost.catalog_estimated_cost_usd, 0.0);
@@ -627,5 +755,78 @@ allow_byok = true
             .unwrap();
         assert!(cf_cost.catalog_estimated_cost_usd > 0.0);
         assert_eq!(cf_cost.provider_reported_cost_usd, Some(0.00025));
+
+        let gpu_res = ReceiptResources {
+            gpu_model: Some("H100".to_string()),
+            gpu_count: Some(2),
+            gpu_seconds: Some(20.0),
+            ..res
+        };
+        let modal_gpu_cost = catalog
+            .build_receipt_cost("modal", &gpu_res, None)
+            .expect("modal H100 cost");
+        assert!(
+            modal_gpu_cost.catalog_estimated_cost_usd > 20.0 * 0.00109700,
+            "expected modal H100 GPU cost + CPU/memory cost, got {}",
+            modal_gpu_cost.catalog_estimated_cost_usd
+        );
+    }
+
+    #[test]
+    fn validates_homogeneous_docker_gpu_config_and_rejects_heterogeneous_or_zero_bounds() {
+        let valid_homogeneous = r#"
+[providers.docker]
+enabled = true
+enable_gpu = true
+gpu_models = ["rtx-4090", "RTX_4090"]
+max_gpus = 2
+gpu_vram_gb = 24
+"#;
+        let cfg = HourglassConfig::from_toml_str(valid_homogeneous)
+            .expect("canonical-identical homogeneous Docker GPU SKU must validate");
+        assert!(cfg.providers.docker.enable_gpu);
+
+        for invalid_toml in [
+            r#"
+[providers.docker]
+enabled = true
+enable_gpu = true
+gpu_models = ["RTX-4090", "H100"]
+"#,
+            r#"
+[providers.docker]
+enabled = true
+enable_gpu = true
+gpu_models = ["RTX-4090"]
+max_gpus = 0
+"#,
+            r#"
+[providers.docker]
+enabled = true
+enable_gpu = true
+gpu_models = ["RTX-4090"]
+gpu_vram_gb = 0
+"#,
+            r#"
+[providers.docker]
+enabled = true
+enable_gpu = true
+gpu_models = ["RTX-4090"]
+gpu_vram_gb = 48
+"#,
+        ] {
+            let err = HourglassConfig::from_toml_str(invalid_toml)
+                .expect_err("invalid Docker GPU config must fail closed");
+            assert!(
+                matches!(
+                    err.config_error,
+                    Some(ConfigErrorKind::InvalidProviderConfig {
+                        provider_id: "docker",
+                        ..
+                    })
+                ),
+                "expected InvalidProviderConfig for docker, got {err:?}"
+            );
+        }
     }
 }

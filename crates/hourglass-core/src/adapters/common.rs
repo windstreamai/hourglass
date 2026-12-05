@@ -2,16 +2,18 @@
 //! construction utilities for cloud sandbox provider adapters.
 
 use std::collections::BTreeMap;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
 
 use crate::config::{PricingCatalog, DEFAULT_PRICING_CATALOG_VERSION};
 use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError};
+use crate::traits::GpuRuntimeStateSnapshot;
 use crate::types::{
-    BillingModel, Receipt, ReceiptCost, ReceiptOutcome, ReceiptResources, ReceiptTimings,
-    ResourceSpec, SandboxOperation, WorkloadMode,
+    resolve_requested_gpu, BillingModel, CapabilityDescriptor, CreateSandboxRequest, GpuSpec,
+    Receipt, ReceiptCost, ReceiptOutcome, ReceiptResources, ReceiptTimings, ResourceSpec,
+    SandboxOperation, SandboxState, WorkloadMode,
 };
 
 /// Returns elapsed wall-clock milliseconds (clamped to `u64`).
@@ -1219,6 +1221,463 @@ pub(crate) fn build_provider_receipt_with_peak_memory(
         cost,
         outcome,
     )
+}
+
+/// Microsecond-precision variant of [`build_provider_receipt`] for `BillingModel::Uptime`
+/// providers so concurrent sub-millisecond operations and cross-process runtime snapshots conserve
+/// exact resource-seconds without integer-millisecond truncation or stage-timing re-inflation.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_provider_receipt_us(
+    provider_id: &str,
+    fallback_billing: BillingModel,
+    catalog: Option<&PricingCatalog>,
+    sandbox_id: Option<String>,
+    mode: WorkloadMode,
+    operation: SandboxOperation,
+    cold_start: bool,
+    resources_spec: &ResourceSpec,
+    metered_duration_us: u64,
+    timings: ReceiptTimings,
+    outcome: ReceiptOutcome,
+) -> Receipt {
+    let safe_id = sandbox_id.filter(|id| is_valid_sandbox_id(id));
+    let resources =
+        ReceiptResources::from_spec_and_duration_us(resources_spec, metered_duration_us);
+    let cost = catalog
+        .and_then(|cat| cat.build_receipt_cost(provider_id, &resources, None).ok())
+        .unwrap_or_else(|| ReceiptCost {
+            billing_model: fallback_billing,
+            pricing_catalog_version: DEFAULT_PRICING_CATALOG_VERSION.to_string(),
+            catalog_estimated_cost_usd: 0.0,
+            provider_reported_cost_usd: None,
+        });
+
+    Receipt::new(
+        safe_id,
+        provider_id,
+        mode,
+        operation,
+        cold_start,
+        timings,
+        resources,
+        cost,
+        outcome,
+    )
+}
+
+/// Variant of [`build_provider_receipt`] for `BillingModel::ActiveCpu` GPU-capable providers where
+/// CPU/memory meter active operation duration (`cpu_metered_duration_ms`) while attached GPUs meter
+/// incremental allocated accelerator runtime in microseconds (`gpu_metered_duration_us`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_provider_receipt_with_gpu_duration_us(
+    provider_id: &str,
+    fallback_billing: BillingModel,
+    catalog: Option<&PricingCatalog>,
+    sandbox_id: Option<String>,
+    mode: WorkloadMode,
+    operation: SandboxOperation,
+    cold_start: bool,
+    resources_spec: &ResourceSpec,
+    cpu_metered_duration_ms: u64,
+    gpu_metered_duration_us: u64,
+    timings: ReceiptTimings,
+    outcome: ReceiptOutcome,
+) -> Receipt {
+    let safe_id = sandbox_id.filter(|id| is_valid_sandbox_id(id));
+    let mut resources =
+        ReceiptResources::from_spec_and_duration_ms(resources_spec, cpu_metered_duration_ms);
+    if let Some(ref gpu) = resources_spec.gpu {
+        if gpu.is_valid() {
+            let gpu_secs = (gpu_metered_duration_us as f64) / 1_000_000.0;
+            resources.gpu_seconds = Some((gpu.count as f64) * gpu_secs);
+        }
+    }
+    let cost = catalog
+        .and_then(|cat| cat.build_receipt_cost(provider_id, &resources, None).ok())
+        .unwrap_or_else(|| ReceiptCost {
+            billing_model: fallback_billing,
+            pricing_catalog_version: DEFAULT_PRICING_CATALOG_VERSION.to_string(),
+            catalog_estimated_cost_usd: 0.0,
+            provider_reported_cost_usd: None,
+        });
+
+    Receipt::new(
+        safe_id,
+        provider_id,
+        mode,
+        operation,
+        cold_start,
+        timings,
+        resources,
+        cost,
+        outcome,
+    )
+}
+
+pub(crate) fn unix_now_us() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// Shared atomic allocated-GPU runtime cursor for `BillingModel::ActiveCpu` providers (`modal`,
+/// `tensorlake`).
+///
+/// Every receipt-emitting operation obtains its incremental GPU duration through
+/// [`Self::settle_operation_us`], [`Self::settle_status_us`], or [`Self::settle_teardown_us`],
+/// ensuring concurrent operations (`exec` + `status`), late-completing operations after stop,
+/// background worker runtime, client-disconnected SSE streams, terminal/TTL expiry bounds, and
+/// stateless CLI invocations (`GpuRuntimeStateSnapshot`) conserve allocated GPU-seconds without
+/// overlap or loss.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GpuRuntimeCursor {
+    created_at_epoch_us: Option<u64>,
+    settled_runtime_us: u64,
+    ttl_secs: Option<u64>,
+    active: bool,
+    destroyed: bool,
+    generation: u64,
+    monotonic_anchor: Option<(Instant, u64)>,
+}
+
+impl GpuRuntimeCursor {
+    pub(crate) fn from_provisioned(state: SandboxState, ttl_secs: u64, now: Instant) -> Self {
+        let cur_us = unix_now_us();
+        let active = !matches!(state, SandboxState::Stopped | SandboxState::Failed);
+        Self {
+            created_at_epoch_us: Some(cur_us),
+            settled_runtime_us: 0,
+            ttl_secs: (ttl_secs > 0).then_some(ttl_secs),
+            active,
+            destroyed: false,
+            generation: 0,
+            monotonic_anchor: Some((now, cur_us)),
+        }
+    }
+
+    pub(crate) const fn seeded() -> Self {
+        Self {
+            created_at_epoch_us: None,
+            settled_runtime_us: 0,
+            ttl_secs: None,
+            active: true,
+            destroyed: false,
+            generation: 0,
+            monotonic_anchor: None,
+        }
+    }
+
+    pub(crate) fn from_snapshot(snap: GpuRuntimeStateSnapshot, now: Instant) -> Self {
+        let cur_us = unix_now_us();
+        Self {
+            created_at_epoch_us: snap.created_at_epoch_us,
+            settled_runtime_us: snap.settled_runtime_us,
+            ttl_secs: snap.ttl_secs.filter(|&s| s > 0),
+            active: snap.active && !snap.destroyed,
+            destroyed: snap.destroyed,
+            generation: snap.generation,
+            monotonic_anchor: Some((now, cur_us)),
+        }
+    }
+
+    pub(crate) const fn snapshot(&self) -> GpuRuntimeStateSnapshot {
+        GpuRuntimeStateSnapshot {
+            created_at_epoch_us: self.created_at_epoch_us,
+            settled_runtime_us: self.settled_runtime_us,
+            unbilled_carry_us: 0,
+            ttl_secs: self.ttl_secs,
+            active: self.active,
+            destroyed: self.destroyed,
+            generation: self.generation,
+            cpu_memory_confirmed: true,
+        }
+    }
+
+    pub(crate) const fn is_destroyed(&self) -> bool {
+        self.destroyed
+    }
+
+    pub(crate) const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub(crate) const fn is_active(&self) -> bool {
+        self.active && !self.destroyed
+    }
+
+    pub(crate) const fn ttl_ms(&self) -> Option<u64> {
+        match self.ttl_secs {
+            Some(secs) if secs > 0 => Some(secs.saturating_mul(1_000)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn elapsed_since_created_ms(&mut self, now: Instant) -> Option<u64> {
+        let created_us = self.created_at_epoch_us?;
+        let mut elapsed_us = self.now_epoch_us(now).saturating_sub(created_us);
+        if let Some(cap_us) = self.ttl_us() {
+            elapsed_us = elapsed_us.min(cap_us);
+        }
+        Some(elapsed_us / 1_000)
+    }
+
+    fn ttl_us(&self) -> Option<u64> {
+        self.ttl_secs
+            .filter(|&s| s > 0)
+            .map(|s| s.saturating_mul(1_000_000))
+    }
+
+    fn now_epoch_us(&mut self, now: Instant) -> u64 {
+        if let Some((anchor_inst, anchor_us)) = self.monotonic_anchor {
+            let elapsed_us = now
+                .checked_duration_since(anchor_inst)
+                .map(|d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
+                .unwrap_or(0);
+            anchor_us.saturating_add(elapsed_us)
+        } else {
+            let cur_us = unix_now_us();
+            self.monotonic_anchor = Some((now, cur_us));
+            cur_us
+        }
+    }
+
+    /// Atomically settles an imperative/drain operation (`exec`, `exec_stream`, `file_io`, `drain`).
+    ///
+    /// Never reopens a stopped (`!self.active`) or destroyed allocation, and rejects settlements
+    /// captured from an older allocation `generation`.
+    pub(crate) fn settle_operation_us(
+        &mut self,
+        expected_generation: Option<u64>,
+        reported_op_ms: u64,
+        is_terminal_drain: bool,
+        now: Instant,
+    ) -> u64 {
+        if self.destroyed || !self.active {
+            return 0;
+        }
+        if let Some(expected_gen) = expected_generation {
+            if expected_gen != self.generation {
+                return 0;
+            }
+        }
+        self.settle_active_delta_us(reported_op_ms, None, is_terminal_drain, now)
+    }
+
+    /// Atomically settles an authoritative `status` observation.
+    ///
+    /// Rejects stale observations captured from a prior cursor `generation`, and only allows a
+    /// fresh post-stop `SandboxState::Running` observation (with still-unexpired `ttl_secs`) to
+    /// transition an inactive non-destroyed cursor back to `active = true`, advancing `generation`
+    /// while preserving `settled_runtime_us` so cumulative stop/TTL bounds remain exact.
+    pub(crate) fn settle_status_us(
+        &mut self,
+        expected_generation: Option<u64>,
+        state: SandboxState,
+        authoritative_stop_ms: Option<u64>,
+        now: Instant,
+    ) -> u64 {
+        if self.destroyed {
+            return 0;
+        }
+        if expected_generation != Some(self.generation) {
+            return 0;
+        }
+        let is_terminal = matches!(state, SandboxState::Stopped | SandboxState::Failed);
+        if !self.active {
+            if state == SandboxState::Running
+                && self
+                    .ttl_us()
+                    .is_none_or(|ttl| self.settled_runtime_us < ttl)
+            {
+                let cur_us = self.now_epoch_us(now);
+                self.created_at_epoch_us = Some(cur_us.saturating_sub(self.settled_runtime_us));
+                self.active = true;
+                self.generation = self.generation.saturating_add(1);
+            }
+            return 0;
+        }
+        self.settle_active_delta_us(0, authoritative_stop_ms, is_terminal, now)
+    }
+
+    /// Atomically settles teardown and permanently closes the cursor (`destroyed = true`) so any
+    /// late-completing in-flight operation cannot reopen or re-bill post-deallocation GPU time.
+    pub(crate) fn settle_teardown_us(
+        &mut self,
+        teardown_ms: u64,
+        authoritative_stop_ms: Option<u64>,
+        now: Instant,
+    ) -> u64 {
+        if self.destroyed {
+            return 0;
+        }
+        let delta = if self.active {
+            self.settle_active_delta_us(teardown_ms, authoritative_stop_ms, true, now)
+        } else {
+            0
+        };
+        self.active = false;
+        self.destroyed = true;
+        self.generation = self.generation.saturating_add(1);
+        delta
+    }
+
+    fn settle_active_delta_us(
+        &mut self,
+        reported_op_ms: u64,
+        authoritative_stop_ms: Option<u64>,
+        is_terminal: bool,
+        now: Instant,
+    ) -> u64 {
+        let cur_us = self.now_epoch_us(now);
+        let reported_op_us = reported_op_ms.saturating_mul(1_000);
+
+        let Some(created_us) = self.created_at_epoch_us else {
+            let mut bounded = match self.ttl_us() {
+                Some(ttl) => reported_op_us.min(ttl),
+                None => reported_op_us,
+            };
+            if let Some(stop_ms) = authoritative_stop_ms.filter(|&m| m > 0) {
+                bounded = bounded.min(stop_ms.saturating_mul(1_000));
+            }
+            self.created_at_epoch_us = Some(cur_us.saturating_sub(bounded));
+            self.settled_runtime_us = bounded;
+            if is_terminal {
+                self.active = false;
+                self.generation = self.generation.saturating_add(1);
+            }
+            return bounded;
+        };
+
+        let raw_elapsed_us = cur_us.saturating_sub(created_us);
+        let mut target_total_us = raw_elapsed_us.max(reported_op_us);
+        if let Some(ttl_us) = self.ttl_us() {
+            target_total_us = target_total_us.min(ttl_us);
+        }
+        if let Some(stop_ms) = authoritative_stop_ms.filter(|&m| m > 0) {
+            target_total_us = target_total_us.min(stop_ms.saturating_mul(1_000));
+        }
+
+        let delta_us = target_total_us.saturating_sub(self.settled_runtime_us);
+        self.settled_runtime_us = self.settled_runtime_us.saturating_add(delta_us);
+        if is_terminal {
+            self.active = false;
+            self.generation = self.generation.saturating_add(1);
+        }
+        delta_us
+    }
+}
+
+/// Resolves and validates the GPU allocation for `req` against `capabilities` (and optional
+/// `fallback_vram_gb` ceiling for custom/local GPUs).
+///
+/// - Returns `Ok(None)` when `req` does not request a GPU (`req.resources.gpu` and
+///   `req.capabilities.min_resources.gpu` are both `None`).
+/// - Returns `Ok(Some(allocated_gpu))` with canonicalized/selected `model` when `capabilities`
+///   satisfies the request.
+/// - Returns `Err(HourglassError)` (`FailureCode::CapabilityUnsatisfied` at
+///   `DiagnosticStep::CapabilityGate` with a scrubbed failure [`Receipt`] attached) when the
+///   provider cannot satisfy the GPU requirement or the GPU spec is malformed/contradictory.
+pub(crate) fn resolve_provider_gpu_allocation(
+    capabilities: &CapabilityDescriptor,
+    fallback_billing: BillingModel,
+    catalog: Option<&PricingCatalog>,
+    req: &CreateSandboxRequest,
+    operation: SandboxOperation,
+    fallback_vram_gb: Option<u64>,
+) -> Result<Option<GpuSpec>, HourglassError> {
+    resolve_provider_gpu_allocation_with_ceiling(
+        capabilities,
+        fallback_billing,
+        catalog,
+        req,
+        operation,
+        fallback_vram_gb,
+        None,
+    )
+}
+
+/// Variant of [`resolve_provider_gpu_allocation`] that also constrains GPU SKU selection and
+/// eligibility against an optional provider `ceiling` (`max_resources`).
+pub(crate) fn resolve_provider_gpu_allocation_with_ceiling(
+    capabilities: &CapabilityDescriptor,
+    fallback_billing: BillingModel,
+    catalog: Option<&PricingCatalog>,
+    req: &CreateSandboxRequest,
+    operation: SandboxOperation,
+    fallback_vram_gb: Option<u64>,
+    ceiling: Option<&ResourceSpec>,
+) -> Result<Option<GpuSpec>, HourglassError> {
+    let provider_id = capabilities.provider_id.as_str();
+    let requested = match resolve_requested_gpu(req) {
+        Ok(None) => return Ok(None),
+        Ok(Some(gpu)) => gpu,
+        Err(_) => {
+            let err = HourglassError::provider(
+                provider_id,
+                FailureCode::CapabilityUnsatisfied,
+                DiagnosticStep::CapabilityGate,
+            );
+            let receipt = build_provider_receipt(
+                provider_id,
+                fallback_billing,
+                catalog,
+                None,
+                req.mode,
+                operation,
+                false,
+                &req.resources,
+                0,
+                ReceiptTimings::default(),
+                err.to_receipt_outcome(),
+            );
+            return Err(err.with_receipt(receipt));
+        }
+    };
+
+    let mut receipt_spec = req.resources.clone();
+    receipt_spec.gpu = Some(requested.clone());
+
+    if !capabilities.satisfies_gpu_within_ceiling(&requested, fallback_vram_gb, ceiling) {
+        let err = HourglassError::provider(
+            provider_id,
+            FailureCode::CapabilityUnsatisfied,
+            DiagnosticStep::CapabilityGate,
+        );
+        let receipt = build_provider_receipt(
+            provider_id,
+            fallback_billing,
+            catalog,
+            None,
+            req.mode,
+            operation,
+            false,
+            &receipt_spec,
+            0,
+            ReceiptTimings::default(),
+            err.to_receipt_outcome(),
+        );
+        return Err(err.with_receipt(receipt));
+    }
+
+    let selected_model =
+        capabilities.select_gpu_model_within_ceiling(&requested, fallback_vram_gb, ceiling);
+    Ok(Some(GpuSpec {
+        model: selected_model,
+        count: requested.count,
+        min_vram_gb: requested.min_vram_gb,
+    }))
+}
+
+/// Formats a canonical [`GpuSpec`] (whose `model` has been resolved) as `<MODEL>` when `count == 1`
+/// or `<MODEL>:<COUNT>` when `count > 1` (used by Modal and Tensorlake control-plane payloads).
+pub(crate) fn format_colon_gpu_spec(gpu: &GpuSpec) -> Option<String> {
+    let model = gpu.model.as_deref()?;
+    if gpu.count <= 1 {
+        Some(model.to_string())
+    } else {
+        Some(format!("{model}:{}", gpu.count))
+    }
 }
 
 /// Maps a client-side wall-clock deadline expiration to a scrubbed [`HourglassError`].
@@ -2469,5 +2928,81 @@ echo(!a1!^|!a2!^|!a3!^|!a4!\r\n";
         }
 
         let _ = std::fs::remove_dir_all(format!(r"C:\workspace\{sub}"));
+    }
+
+    #[test]
+    fn gpu_runtime_cursor_does_not_reopen_stopped_allocation_or_accept_stale_generation() {
+        use std::time::Duration;
+
+        let t0 = Instant::now();
+        let mut cursor = GpuRuntimeCursor::from_provisioned(SandboxState::Running, 0, t0);
+        let gen0 = cursor.generation();
+        assert_eq!(gen0, 0);
+
+        // Sandbox stops at t = 10s; status closes the cursor at 10s (10,000,000 us).
+        let t10 = t0 + Duration::from_secs(10);
+        let stop_delta_us =
+            cursor.settle_status_us(Some(gen0), SandboxState::Stopped, Some(10_000), t10);
+        assert_eq!(stop_delta_us, 10_000_000);
+        assert!(!cursor.snapshot().active);
+        let gen1 = cursor.generation();
+        assert_eq!(gen1, 1);
+
+        // An already-in-flight operation OR delayed `Running` status from gen0 completing late at
+        // t = 11s must NOT reopen the stopped allocation or wipe `settled_runtime_us`.
+        let t11 = t0 + Duration::from_secs(11);
+        assert_eq!(cursor.settle_operation_us(Some(gen0), 3_000, false, t11), 0);
+        assert_eq!(cursor.settle_operation_us(None, 3_000, false, t11), 0);
+        assert_eq!(
+            cursor.settle_status_us(Some(gen0), SandboxState::Running, None, t11),
+            0
+        );
+        assert_eq!(
+            cursor.settle_status_us(None, SandboxState::Running, None, t11),
+            0
+        );
+        assert!(!cursor.snapshot().active);
+        assert_eq!(cursor.generation(), gen1);
+
+        // Subsequent terminal status at t = 20s and teardown at t = 25s must emit 0 (total = 10s,
+        // never 19s).
+        let t20 = t0 + Duration::from_secs(20);
+        assert_eq!(
+            cursor.settle_status_us(Some(gen1), SandboxState::Stopped, Some(10_000), t20),
+            0
+        );
+
+        // Even if a fresh post-stop observation (`Some(gen1)`) confirms a real upstream resume at
+        // t = 20s, `settled_runtime_us` (10s) is preserved, the stopped gap [10s, 20s] bills 0,
+        // and stale gen0/gen1 settlements are rejected.
+        assert_eq!(
+            cursor.settle_status_us(Some(gen1), SandboxState::Running, None, t20),
+            0
+        );
+        let gen2 = cursor.generation();
+        assert_eq!(gen2, 2);
+        assert_eq!(
+            cursor.settle_status_us(
+                Some(gen1),
+                SandboxState::Stopped,
+                Some(10_000),
+                t20 + Duration::from_millis(500)
+            ),
+            0
+        );
+        assert!(cursor.snapshot().active);
+        assert_eq!(
+            cursor.settle_operation_us(Some(gen0), 5_000, false, t20 + Duration::from_secs(1)),
+            0
+        );
+        let t23 = t0 + Duration::from_secs(23);
+        assert_eq!(
+            cursor.settle_operation_us(Some(gen2), 1_000, false, t23),
+            3_000_000
+        );
+        assert_eq!(
+            cursor.settle_teardown_us(100, Some(13_000), t0 + Duration::from_secs(25)),
+            0
+        );
     }
 }

@@ -937,6 +937,8 @@ mod tests {
                 snapshot_pause_supported: false,
                 command_mode: true,
                 worker_mode: true,
+                gpu_models: Vec::new(),
+                max_gpus: 0,
             },
             BillingModel::Local,
             45,
@@ -962,6 +964,8 @@ mod tests {
                 snapshot_pause_supported: false,
                 command_mode: true,
                 worker_mode: true,
+                gpu_models: Vec::new(),
+                max_gpus: 0,
             },
             BillingModel::ActiveCpu,
             280,
@@ -987,6 +991,8 @@ mod tests {
                 snapshot_pause_supported: true,
                 command_mode: true,
                 worker_mode: true,
+                gpu_models: Vec::new(),
+                max_gpus: 0,
             },
             BillingModel::Uptime,
             620,
@@ -1013,6 +1019,8 @@ mod tests {
                 ledger: None,
                 format: TableOutputFormat::Markdown,
                 output: Some(md_out_path.clone()),
+                gpu: None,
+                min_vram_gb: None,
             },
             &catalog,
             Arc::clone(&ledger),
@@ -1034,6 +1042,8 @@ mod tests {
                 ledger: None,
                 format: TableOutputFormat::Json,
                 output: None,
+                gpu: None,
+                min_vram_gb: None,
             },
             &catalog,
             Arc::clone(&ledger),
@@ -1117,7 +1127,7 @@ mod tests {
 
         let parsed_report: BenchmarkReportJson =
             serde_json::from_str(&all_json).expect("parse BenchmarkReportJson");
-        assert_eq!(parsed_report.pricing_catalog_version, "2026.12.2");
+        assert_eq!(parsed_report.pricing_catalog_version, "2026.12.3");
         assert_eq!(parsed_report.summaries.len(), 5);
 
         // Verify strict `(provider, mode, measurement_vantage)` separation on `cloudflare`:
@@ -1750,6 +1760,8 @@ mod tests {
                     snapshot_pause_supported: true,
                     command_mode: true,
                     worker_mode: true,
+                    gpu_models: Vec::new(),
+                    max_gpus: 0,
                 },
                 BillingModel::Uptime,
             ),
@@ -1771,6 +1783,8 @@ mod tests {
                 ledger: None,
                 format: TableOutputFormat::Json,
                 output: None,
+                gpu: None,
+                min_vram_gb: None,
             },
             &catalog,
             Arc::clone(&ledger),
@@ -1798,6 +1812,8 @@ mod tests {
                 ledger: None,
                 format: TableOutputFormat::Json,
                 output: None,
+                gpu: None,
+                min_vram_gb: None,
             },
             &catalog,
             Arc::clone(&ledger),
@@ -2257,5 +2273,751 @@ mod tests {
             dtn_creates[2]["snapshot"], "windows-medium",
             "Explicit --image override must take precedence over default_snapshot"
         );
+    }
+
+    #[tokio::test]
+    async fn cli_gpu_flags_parse_gate_and_meter_gpu_seconds_across_sandbox_and_bench() {
+        use crate::commands::parse_cli_gpu_flags;
+        use hourglass_core::conformance::FakeSandboxProvider;
+        use hourglass_core::{GpuSpec, RoutingStrategySpec};
+
+        // 1. Validate all supported `--gpu` and `--min-vram-gb` flag forms + fail-closed rejections.
+        assert_eq!(parse_cli_gpu_flags(None, None).unwrap(), None);
+        assert_eq!(
+            parse_cli_gpu_flags(Some("h100"), None).unwrap(),
+            Some(GpuSpec::model("H100"))
+        );
+        assert_eq!(
+            parse_cli_gpu_flags(Some("a100_80gb:2"), Some(80)).unwrap(),
+            Some(GpuSpec::new("A100-80GB", 2).with_min_vram_gb(80))
+        );
+        assert_eq!(
+            parse_cli_gpu_flags(Some(":4"), Some(24)).unwrap(),
+            Some(GpuSpec::any(4).with_min_vram_gb(24))
+        );
+        assert_eq!(
+            parse_cli_gpu_flags(Some("any:2"), None).unwrap(),
+            Some(GpuSpec::any(2))
+        );
+        assert_eq!(
+            parse_cli_gpu_flags(Some("3"), None).unwrap(),
+            Some(GpuSpec::any(3))
+        );
+        assert_eq!(
+            parse_cli_gpu_flags(None, Some(80)).unwrap(),
+            Some(GpuSpec::any(1).with_min_vram_gb(80))
+        );
+
+        for bad_gpu in ["", "H100:0", "0", ":0", "H100:abc", "H100:1:2", "bad gpu!"] {
+            let err = parse_cli_gpu_flags(Some(bad_gpu), None).unwrap_err();
+            assert_eq!(err.failure_code(), FailureCode::CapabilityUnsatisfied);
+        }
+        assert_eq!(
+            parse_cli_gpu_flags(Some("H100"), Some(0))
+                .unwrap_err()
+                .failure_code(),
+            FailureCode::CapabilityUnsatisfied
+        );
+
+        // 2. End-to-end `hourglass sandbox create --gpu H100:2 --min-vram-gb 80` + cross-process
+        //    `exec` via `cli_sandboxes.json` preserving `gpu_model`, `gpu_count`, and `gpu_seconds`.
+        let tmp = TempDir::new().unwrap();
+        let ledger_path = tmp.path().join("gpu_cli.db");
+        let state_store = CliSandboxStateStore::from_ledger_path(&ledger_path).unwrap();
+        let catalog = PricingCatalog::builtin().unwrap();
+
+        let cpu_docker: Arc<dyn SandboxProvider> = Arc::new(FakeSandboxProvider::new("docker"));
+        let gpu_modal: Arc<dyn SandboxProvider> = Arc::new(FakeSandboxProvider::with_capabilities(
+            CapabilityDescriptor {
+                provider_id: "modal".to_string(),
+                os_environment: OsEnvironment::Linux,
+                isolation_tier: IsolationTier::GVisor,
+                egress_modes: vec![EgressCapability::None, EgressCapability::Full],
+                secret_proxy_supported: false,
+                zero_ambient_credentials: true,
+                warm_pool_supported: true,
+                snapshot_pause_supported: true,
+                command_mode: true,
+                worker_mode: true,
+                gpu_models: vec!["A10G".to_string(), "H100".to_string()],
+                max_gpus: 8,
+            },
+            BillingModel::ActiveCpu,
+        ));
+
+        let build_router = || {
+            let sink: Arc<dyn ReceiptSink> = Arc::new(LocalLedgerSink::open(&ledger_path).unwrap());
+            SandboxRouter::builder()
+                .providers(vec![Arc::clone(&cpu_docker), Arc::clone(&gpu_modal)])
+                .receipt_sink(sink)
+                .pricing_catalog(catalog.clone())
+                .default_strategy(RoutingStrategySpec::FallbackChain {
+                    providers: vec!["docker".to_string(), "modal".to_string()],
+                })
+                .build()
+        };
+
+        let Some(Commands::Sandbox(create_args)) = Cli::try_parse_from([
+            "hourglass",
+            "sandbox",
+            "--format",
+            "json",
+            "create",
+            "--image",
+            "nvidia/cuda:12.6.0-base-ubuntu24.04",
+            "--gpu",
+            "H100:2",
+            "--min-vram-gb",
+            "80",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected sandbox create");
+        };
+
+        let create_out = run_sandbox_with_router(&create_args, &build_router(), Some(&state_store))
+            .await
+            .expect("GPU create routes to modal skipping CPU-only docker");
+        let created_env: OutcomeEnvelope<SandboxHandle> =
+            serde_json::from_str(&create_out).unwrap();
+        assert_eq!(created_env.data.provider_id, "modal");
+        assert_eq!(
+            created_env.receipt.resources.gpu_model.as_deref(),
+            Some("H100")
+        );
+        assert_eq!(created_env.receipt.resources.gpu_count, Some(2));
+        assert!(created_env.receipt.resources.gpu_seconds.unwrap() > 0.0);
+
+        // Fresh router invocation (`cli_sandboxes.json` recovery) preserves GPU resources!
+        let sbx_id = created_env.data.sandbox_id;
+        let persisted = state_store.get(&sbx_id).expect("persisted GPU sandbox");
+        assert_eq!(
+            persisted.resources.gpu,
+            Some(GpuSpec::new("H100", 2).with_min_vram_gb(80))
+        );
+
+        // 3. `hourglass bench --providers modal --gpu H100:2` aggregates `total_gpu_seconds` & GPU cost.
+        let bench_ledger = Arc::new(LocalLedgerSink::in_memory().unwrap());
+        let bench_json = run_bench_with_providers(
+            &BenchCommandArgs {
+                providers: Some(vec!["modal".into()]),
+                iterations: 2,
+                mode: CliWorkloadMode::Command,
+                image: "nvidia/cuda:12.6.0-base-ubuntu24.04".into(),
+                ledger: None,
+                format: TableOutputFormat::Json,
+                output: None,
+                gpu: Some("H100:2".into()),
+                min_vram_gb: Some(80),
+            },
+            &catalog,
+            Arc::clone(&bench_ledger),
+            vec![gpu_modal],
+        )
+        .await
+        .expect("GPU benchmark on modal");
+
+        let parsed_bench: BenchmarkReportJson = serde_json::from_str(&bench_json).unwrap();
+        assert_eq!(parsed_bench.summaries.len(), 1);
+        let modal_summary = &parsed_bench.summaries[0];
+        assert_eq!(modal_summary.summary.provider, "modal");
+        assert_eq!(modal_summary.summary.failed_ops, 0);
+        assert!(modal_summary.summary.total_gpu_seconds.unwrap() > 0.0);
+        assert!(modal_summary.catalog_estimated_cost_usd > 0.0);
+    }
+
+    #[tokio::test]
+    async fn stateless_cli_recovers_gpu_sku_and_tier_across_fresh_modal_and_daytona_invocations() {
+        use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+        use base64::Engine as _;
+        use hourglass_core::adapters::daytona::DaytonaProvider;
+        use hourglass_core::adapters::modal::ModalProvider;
+        use hourglass_core::{CredentialSource, EnvConfigCredentialSource, RoutingStrategySpec};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let tmp = TempDir::new().unwrap();
+        let ledger_path = tmp.path().join("stateless_gpu_cli.db");
+        let state_store = CliSandboxStateStore::from_ledger_path(&ledger_path).unwrap();
+        let catalog = PricingCatalog::builtin().unwrap();
+
+        let modal_srv = MockServer::start().await;
+        let dtn_srv = MockServer::start().await;
+
+        // Modal mock: create -> first exec (2000ms ok) -> second exec (500 Provider5xx) -> destroy
+        Mock::given(method("POST"))
+            .and(path("/v1/sandbox"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": "sb_modal_cli_gpu",
+                "status": "running",
+                "cold_start": true,
+                "provision_ms": 250
+            })))
+            .mount(&modal_srv)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/sandbox/sb_modal_cli_gpu/exec"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "exit_code": 0,
+                "stdout_b64": BASE64_STANDARD.encode(b"modal-gpu-ok"),
+                "stderr_b64": "",
+                "exec_ms": 2000
+            })))
+            .up_to_n_times(1)
+            .mount(&modal_srv)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/sandbox/sb_modal_cli_gpu/exec"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("upstream boom"))
+            .mount(&modal_srv)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/v1/sandbox/sb_modal_cli_gpu"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "teardown_ms": 100
+            })))
+            .mount(&modal_srv)
+            .await;
+
+        // Daytona mock: create returns 2x H100, but subsequent stateless `GET /api/sandbox/{id}`
+        // omits `gpuType` (returning only `"gpu": 2`, `"cpu": 8.0`, `"memory": 32.0`)!
+        let toolbox_url = format!("{}/tbx", dtn_srv.uri());
+        Mock::given(method("POST"))
+            .and(path("/api/sandbox"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": "dtn_cli_gpu",
+                "state": "started",
+                "toolboxProxyUrl": toolbox_url,
+                "cpu": 8.0,
+                "memory": 32.0,
+                "gpu": 2,
+                "gpuType": ["H100"]
+            })))
+            .mount(&dtn_srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/sandbox/dtn_cli_gpu"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "dtn_cli_gpu",
+                "state": "started",
+                "toolboxProxyUrl": toolbox_url,
+                "cpu": 8.0,
+                "memory": 32.0,
+                "gpu": 2
+            })))
+            .mount(&dtn_srv)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/tbx/dtn_cli_gpu/process/execute"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "exitCode": 0,
+                "result": "daytona-gpu-ok"
+            })))
+            .mount(&dtn_srv)
+            .await;
+
+        let build_fresh_router = || {
+            let mut cfg = HourglassConfig::default();
+            cfg.providers.modal.enabled = true;
+            cfg.providers.daytona.enabled = true;
+            cfg.providers.daytona.api_base_url = Some(format!("{}/api", dtn_srv.uri()));
+            let env_map = BTreeMap::from([
+                ("MODAL_SANDBOX_URL".to_string(), modal_srv.uri()),
+                (
+                    "MODAL_SANDBOX_API_KEY".to_string(),
+                    "modal_test_key".to_string(),
+                ),
+                (
+                    "DAYTONA_API_KEY".to_string(),
+                    "daytona_test_key".to_string(),
+                ),
+            ]);
+            let creds: Arc<dyn CredentialSource> =
+                Arc::new(EnvConfigCredentialSource::with_env_map(cfg.clone(), env_map).unwrap());
+            let modal: Arc<dyn SandboxProvider> = Arc::new(
+                ModalProvider::new(Arc::clone(&creds)).with_pricing_catalog(catalog.clone()),
+            );
+            let daytona: Arc<dyn SandboxProvider> = Arc::new(DaytonaProvider::with_config(
+                creds,
+                cfg.providers.daytona,
+                Some(catalog.clone()),
+            ));
+            let sink: Arc<dyn ReceiptSink> = Arc::new(LocalLedgerSink::open(&ledger_path).unwrap());
+            SandboxRouter::builder()
+                .providers(vec![modal, daytona])
+                .receipt_sink(sink)
+                .pricing_catalog(catalog.clone())
+                .default_strategy(RoutingStrategySpec::Explicit {
+                    provider: "modal".to_string(),
+                })
+                .build()
+        };
+
+        // --- A. Modal CLI `create` (8 vCPU, 32 GiB, 2x H100) then fresh-process `exec` (ok + failure) & `destroy` ---
+        let Some(Commands::Sandbox(modal_create_args)) = Cli::try_parse_from([
+            "hourglass",
+            "sandbox",
+            "--format",
+            "json",
+            "create",
+            "--provider",
+            "modal",
+            "--image",
+            "nvidia/cuda:12.6.0-base-ubuntu24.04",
+            "--vcpu",
+            "8",
+            "--memory-mb",
+            "32768",
+            "--gpu",
+            "H100:2",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected modal create");
+        };
+        run_sandbox_with_router(
+            &modal_create_args,
+            &build_fresh_router(),
+            Some(&state_store),
+        )
+        .await
+        .expect("CLI create on Modal");
+
+        let Some(Commands::Sandbox(modal_exec_args)) = Cli::try_parse_from([
+            "hourglass",
+            "sandbox",
+            "--format",
+            "json",
+            "exec",
+            "sb_modal_cli_gpu",
+            "--",
+            "nvidia-smi",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected exec");
+        };
+        let modal_exec_out =
+            run_sandbox_with_router(&modal_exec_args, &build_fresh_router(), Some(&state_store))
+                .await
+                .expect("stateless Modal GPU exec");
+        let modal_exec_env: OutcomeEnvelope<serde_json::Value> =
+            serde_json::from_str(&modal_exec_out).unwrap();
+        assert_eq!(modal_exec_env.receipt.resources.vcpu, 8.0);
+        assert_eq!(modal_exec_env.receipt.resources.memory_mb, 32_768);
+        assert_eq!(
+            modal_exec_env.receipt.resources.gpu_model.as_deref(),
+            Some("H100")
+        );
+        assert_eq!(modal_exec_env.receipt.resources.gpu_count, Some(2));
+        assert_eq!(modal_exec_env.receipt.resources.gpu_seconds, Some(4.0));
+        let expected_modal_cost =
+            catalog.providers["modal"].estimate_cost_usd(&modal_exec_env.receipt.resources);
+        assert!(
+            (modal_exec_env.receipt.cost.catalog_estimated_cost_usd - expected_modal_cost).abs()
+                < 1e-12
+        );
+        assert!(expected_modal_cost > 4.0 * 0.00109700);
+
+        // Second stateless Modal exec fails (HTTP 500) -> failure receipt STILL preserves 8 vCPU, 32 GiB, 2x H100!
+        let modal_fail_err =
+            run_sandbox_with_router(&modal_exec_args, &build_fresh_router(), Some(&state_store))
+                .await
+                .expect_err("second Modal exec returns 500");
+        let fail_rcpt = modal_fail_err.receipt().expect("attached failure receipt");
+        assert_eq!(fail_rcpt.resources.vcpu, 8.0);
+        assert_eq!(fail_rcpt.resources.memory_mb, 32_768);
+        assert_eq!(fail_rcpt.resources.gpu_model.as_deref(), Some("H100"));
+        assert_eq!(fail_rcpt.resources.gpu_count, Some(2));
+
+        // --- A2. Stateless Modal CLI `create -> wait -> status -> wait -> destroy` settles inter-command GPU runtime! ---
+        let modal_rt_srv = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/sandbox"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": "sb_modal_cli_inter_01",
+                "status": "running",
+                "cold_start": true,
+                "provision_ms": 1
+            })))
+            .mount(&modal_rt_srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/sandbox/sb_modal_cli_inter_01"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "sb_modal_cli_inter_01",
+                "mode": "command",
+                "status": "running",
+                "exit_code": null,
+                "active_duration_ms": 40
+            })))
+            .mount(&modal_rt_srv)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/v1/sandbox/sb_modal_cli_inter_01"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "destroyed": true,
+                "teardown_ms": 1
+            })))
+            .mount(&modal_rt_srv)
+            .await;
+        let build_modal_rt_router = || {
+            let mut cfg = HourglassConfig::default();
+            cfg.providers.modal.enabled = true;
+            let env_map = BTreeMap::from([
+                ("MODAL_SANDBOX_URL".to_string(), modal_rt_srv.uri()),
+                (
+                    "MODAL_SANDBOX_API_KEY".to_string(),
+                    "modal_test_key".to_string(),
+                ),
+            ]);
+            let creds: Arc<dyn CredentialSource> =
+                Arc::new(EnvConfigCredentialSource::with_env_map(cfg, env_map).unwrap());
+            let modal: Arc<dyn SandboxProvider> =
+                Arc::new(ModalProvider::new(creds).with_pricing_catalog(catalog.clone()));
+            let sink: Arc<dyn ReceiptSink> = Arc::new(LocalLedgerSink::open(&ledger_path).unwrap());
+            SandboxRouter::builder()
+                .providers(vec![modal])
+                .receipt_sink(sink)
+                .pricing_catalog(catalog.clone())
+                .default_strategy(RoutingStrategySpec::Explicit {
+                    provider: "modal".to_string(),
+                })
+                .build()
+        };
+        run_sandbox_with_router(
+            &modal_create_args,
+            &build_modal_rt_router(),
+            Some(&state_store),
+        )
+        .await
+        .expect("stateless Modal inter-command create");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let Some(Commands::Sandbox(modal_inter_status_args)) = Cli::try_parse_from([
+            "hourglass",
+            "sandbox",
+            "--format",
+            "json",
+            "status",
+            "sb_modal_cli_inter_01",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected status");
+        };
+        let inter_st_out = run_sandbox_with_router(
+            &modal_inter_status_args,
+            &build_modal_rt_router(),
+            Some(&state_store),
+        )
+        .await
+        .expect("stateless Modal inter-command status");
+        let inter_st_env: OutcomeEnvelope<hourglass_core::SandboxStatus> =
+            serde_json::from_str(&inter_st_out).unwrap();
+        assert_eq!(inter_st_env.receipt.resources.vcpu_seconds, 0.0);
+        assert!(
+            inter_st_env.receipt.resources.gpu_seconds.unwrap() >= 0.07,
+            "fresh CLI status must settle >=40ms of inter-command 2x H100 runtime, got {:?}",
+            inter_st_env.receipt.resources.gpu_seconds
+        );
+
+        let par_window_started = std::time::Instant::now();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        // Concurrent stateless CLI `status` invocations serialize via per-sandbox lock and never
+        // double-count the elapsed window!
+        let r1 = build_modal_rt_router();
+        let r2 = build_modal_rt_router();
+        let (par_st_1, par_st_2) = tokio::join!(
+            run_sandbox_with_router(&modal_inter_status_args, &r1, Some(&state_store)),
+            run_sandbox_with_router(&modal_inter_status_args, &r2, Some(&state_store)),
+        );
+        let par_wall_s = par_window_started.elapsed().as_secs_f64();
+        let par_env_1: OutcomeEnvelope<hourglass_core::SandboxStatus> =
+            serde_json::from_str(&par_st_1.unwrap()).unwrap();
+        let par_env_2: OutcomeEnvelope<hourglass_core::SandboxStatus> =
+            serde_json::from_str(&par_st_2.unwrap()).unwrap();
+        let par_sum = par_env_1.receipt.resources.gpu_seconds.unwrap()
+            + par_env_2.receipt.resources.gpu_seconds.unwrap();
+        assert!(
+            par_sum >= 0.05 && par_sum <= (2.0 * par_wall_s) + 0.02,
+            "parallel stateless CLI status polls must partition 2x H100 runtime (~2 * {par_wall_s:.3}s) without double-counting, got {par_sum}"
+        );
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let Some(Commands::Sandbox(modal_inter_destroy_args)) = Cli::try_parse_from([
+            "hourglass",
+            "sandbox",
+            "--format",
+            "json",
+            "destroy",
+            "sb_modal_cli_inter_01",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected destroy");
+        };
+        let inter_del_out = run_sandbox_with_router(
+            &modal_inter_destroy_args,
+            &build_modal_rt_router(),
+            Some(&state_store),
+        )
+        .await
+        .expect("stateless Modal inter-command destroy");
+        let inter_del_env: OutcomeEnvelope<serde_json::Value> =
+            serde_json::from_str(&inter_del_out).unwrap();
+        assert!(
+            inter_del_env.receipt.resources.gpu_seconds.unwrap() >= 0.04,
+            "fresh CLI destroy must settle >=25ms of remaining inter-command 2x H100 runtime, got {:?}",
+            inter_del_env.receipt.resources.gpu_seconds
+        );
+
+        // --- B. Daytona CLI `create` (2x H100) then fresh-process `exec` where GET omits `gpuType` ---
+        let Some(Commands::Sandbox(dtn_create_args)) = Cli::try_parse_from([
+            "hourglass",
+            "sandbox",
+            "--format",
+            "json",
+            "create",
+            "--provider",
+            "daytona",
+            "--image",
+            "nvidia/cuda:12.6.0-base-ubuntu24.04",
+            "--vcpu",
+            "8",
+            "--memory-mb",
+            "32768",
+            "--gpu",
+            "H100:2",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected daytona create");
+        };
+        run_sandbox_with_router(&dtn_create_args, &build_fresh_router(), Some(&state_store))
+            .await
+            .expect("CLI create on Daytona");
+
+        let Some(Commands::Sandbox(dtn_exec_args)) = Cli::try_parse_from([
+            "hourglass",
+            "sandbox",
+            "--format",
+            "json",
+            "exec",
+            "dtn_cli_gpu",
+            "--",
+            "nvidia-smi",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected daytona exec");
+        };
+        let dtn_exec_out =
+            run_sandbox_with_router(&dtn_exec_args, &build_fresh_router(), Some(&state_store))
+                .await
+                .expect("stateless Daytona GPU exec");
+        let dtn_exec_env: OutcomeEnvelope<serde_json::Value> =
+            serde_json::from_str(&dtn_exec_out).unwrap();
+        assert_eq!(
+            dtn_exec_env.receipt.resources.gpu_model.as_deref(),
+            Some("H100"),
+            "Daytona stateless exec must preserve seeded H100 SKU even when GET omits gpuType"
+        );
+        assert_eq!(dtn_exec_env.receipt.resources.gpu_count, Some(2));
+        let expected_dtn_cost =
+            catalog.providers["daytona"].estimate_cost_usd(&dtn_exec_env.receipt.resources);
+        assert!(
+            (dtn_exec_env.receipt.cost.catalog_estimated_cost_usd - expected_dtn_cost).abs()
+                < 1e-12
+        );
+
+        // --- C. Partial zero-GPU `status` (`gpu: 0` without CPU/RAM) clears GPU in status receipt,
+        //        persists `gpu: None` to `cli_sandboxes.json`, and prevents GPU charges on next `exec`;
+        //        subsequent full `1 vCPU / 512 MiB` observation updates tier without default-equality confusion! ---
+        let dtn_dyn_srv = MockServer::start().await;
+        let dyn_tbx = format!("{}/tbx", dtn_dyn_srv.uri());
+        let dyn_get_body = Arc::new(Mutex::new(serde_json::json!({
+            "id": "dtn_cli_resize",
+            "state": "started",
+            "toolboxProxyUrl": dyn_tbx,
+            "gpu": 0
+        })));
+        struct DynDtnGet(Arc<Mutex<serde_json::Value>>);
+        impl wiremock::Respond for DynDtnGet {
+            fn respond(&self, _req: &wiremock::Request) -> ResponseTemplate {
+                ResponseTemplate::new(200).set_body_json(self.0.lock().unwrap().clone())
+            }
+        }
+        Mock::given(method("POST"))
+            .and(path("/api/sandbox"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": "dtn_cli_resize",
+                "state": "started",
+                "toolboxProxyUrl": dyn_tbx,
+                "gpu": 2,
+                "gpuType": ["H100"]
+            })))
+            .mount(&dtn_dyn_srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/sandbox/dtn_cli_resize"))
+            .respond_with(DynDtnGet(Arc::clone(&dyn_get_body)))
+            .mount(&dtn_dyn_srv)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/tbx/dtn_cli_resize/process/execute"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "exitCode": 0,
+                "result": "resized-ok"
+            })))
+            .mount(&dtn_dyn_srv)
+            .await;
+
+        let build_dyn_router = || {
+            let mut cfg = HourglassConfig::default();
+            cfg.providers.daytona.enabled = true;
+            cfg.providers.daytona.api_base_url = Some(format!("{}/api", dtn_dyn_srv.uri()));
+            let env_map = BTreeMap::from([(
+                "DAYTONA_API_KEY".to_string(),
+                "daytona_test_key".to_string(),
+            )]);
+            let creds: Arc<dyn CredentialSource> =
+                Arc::new(EnvConfigCredentialSource::with_env_map(cfg.clone(), env_map).unwrap());
+            let daytona: Arc<dyn SandboxProvider> = Arc::new(DaytonaProvider::with_config(
+                creds,
+                cfg.providers.daytona,
+                Some(catalog.clone()),
+            ));
+            let sink: Arc<dyn ReceiptSink> = Arc::new(LocalLedgerSink::open(&ledger_path).unwrap());
+            SandboxRouter::builder()
+                .providers(vec![daytona])
+                .receipt_sink(sink)
+                .pricing_catalog(catalog.clone())
+                .default_strategy(RoutingStrategySpec::Explicit {
+                    provider: "daytona".to_string(),
+                })
+                .build()
+        };
+
+        run_sandbox_with_router(&dtn_create_args, &build_dyn_router(), Some(&state_store))
+            .await
+            .expect("CLI create dtn_cli_resize");
+
+        // 1) Partial `status` (`gpu: 0`, omitted CPU/RAM): settles the preceding `[create, status]`
+        //    2x H100 interval once, clears `data.resources` and `cli_sandboxes.json` `gpu: None`,
+        //    and subsequent `status` + `exec` emit `gpu_model: None`.
+        let Some(Commands::Sandbox(dtn_status_args)) = Cli::try_parse_from([
+            "hourglass",
+            "sandbox",
+            "--format",
+            "json",
+            "status",
+            "dtn_cli_resize",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected status");
+        };
+        let st_partial_out =
+            run_sandbox_with_router(&dtn_status_args, &build_dyn_router(), Some(&state_store))
+                .await
+                .expect("partial zero-GPU status");
+        let st_partial_env: OutcomeEnvelope<hourglass_core::SandboxStatus> =
+            serde_json::from_str(&st_partial_out).unwrap();
+        assert_eq!(st_partial_env.data.resources, None);
+        assert_eq!(
+            st_partial_env.receipt.resources.gpu_model.as_deref(),
+            Some("H100")
+        );
+        assert!(st_partial_env.receipt.resources.gpu_seconds.unwrap() > 0.0);
+        assert_eq!(
+            state_store.get("dtn_cli_resize").unwrap().resources.gpu,
+            None,
+            "cli_sandboxes.json must persist authoritative zero-GPU observation"
+        );
+
+        let st_after_zero_out =
+            run_sandbox_with_router(&dtn_status_args, &build_dyn_router(), Some(&state_store))
+                .await
+                .expect("second zero-GPU status");
+        let st_after_zero_env: OutcomeEnvelope<hourglass_core::SandboxStatus> =
+            serde_json::from_str(&st_after_zero_out).unwrap();
+        assert_eq!(st_after_zero_env.receipt.resources.gpu_model, None);
+        assert_eq!(st_after_zero_env.receipt.resources.gpu_count, None);
+        assert_eq!(st_after_zero_env.receipt.resources.gpu_seconds, None);
+
+        // 2) Next stateless `exec` does NOT resurrect H100 GPU charges!
+        let Some(Commands::Sandbox(dtn_resize_exec_args)) = Cli::try_parse_from([
+            "hourglass",
+            "sandbox",
+            "--format",
+            "json",
+            "exec",
+            "dtn_cli_resize",
+            "--",
+            "echo",
+            "ok",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected exec");
+        };
+        let after_zero_exec_out = run_sandbox_with_router(
+            &dtn_resize_exec_args,
+            &build_dyn_router(),
+            Some(&state_store),
+        )
+        .await
+        .expect("exec after zero-GPU status");
+        let after_zero_exec_env: OutcomeEnvelope<serde_json::Value> =
+            serde_json::from_str(&after_zero_exec_out).unwrap();
+        assert_eq!(after_zero_exec_env.receipt.resources.gpu_model, None);
+        assert_eq!(after_zero_exec_env.receipt.resources.gpu_count, None);
+        assert_eq!(after_zero_exec_env.receipt.resources.gpu_seconds, None);
+
+        // 3) Upstream authoritatively observes `1 vCPU / 512 MiB` (`cpu: 1.0, memory: 0.5`):
+        //    status data, status receipt, and subsequent exec receipt must all report `1.0 / 512`!
+        *dyn_get_body.lock().unwrap() = serde_json::json!({
+            "id": "dtn_cli_resize",
+            "state": "started",
+            "toolboxProxyUrl": dyn_tbx,
+            "cpu": 1.0,
+            "memory": 0.5,
+            "gpu": 0
+        });
+        let st_1_512_out =
+            run_sandbox_with_router(&dtn_status_args, &build_dyn_router(), Some(&state_store))
+                .await
+                .expect("status observing 1 vCPU / 512 MiB");
+        let st_1_512_env: OutcomeEnvelope<hourglass_core::SandboxStatus> =
+            serde_json::from_str(&st_1_512_out).unwrap();
+        assert_eq!(
+            st_1_512_env.data.resources,
+            Some(hourglass_core::ResourceSpec::new(1.0, 512))
+        );
+        assert_eq!(st_1_512_env.receipt.resources.vcpu, 1.0);
+        assert_eq!(st_1_512_env.receipt.resources.memory_mb, 512);
+
+        let exec_1_512_out = run_sandbox_with_router(
+            &dtn_resize_exec_args,
+            &build_dyn_router(),
+            Some(&state_store),
+        )
+        .await
+        .expect("exec after 1 vCPU / 512 MiB observation");
+        let exec_1_512_env: OutcomeEnvelope<serde_json::Value> =
+            serde_json::from_str(&exec_1_512_out).unwrap();
+        assert_eq!(exec_1_512_env.receipt.resources.vcpu, 1.0);
+        assert_eq!(exec_1_512_env.receipt.resources.memory_mb, 512);
+        assert_eq!(exec_1_512_env.receipt.resources.gpu_count, None);
     }
 }

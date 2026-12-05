@@ -296,12 +296,14 @@ pub fn format_providers_report(
                 "Isolation",
                 "Cmd",
                 "Worker",
+                "GPUs",
                 "Egress",
                 "Secret Proxy",
                 "Billing",
                 "vCPU/s (USD)",
                 "Mem GiB/s (USD)",
                 "Disk GiB/s (USD)",
+                "GPU/s (USD)",
                 "Base/Inv (USD)",
             ];
             let alignments = [
@@ -315,6 +317,8 @@ pub fn format_providers_report(
                 ColumnAlign::Left,
                 ColumnAlign::Left,
                 ColumnAlign::Left,
+                ColumnAlign::Left,
+                ColumnAlign::Right,
                 ColumnAlign::Right,
                 ColumnAlign::Right,
                 ColumnAlign::Right,
@@ -337,6 +341,17 @@ pub fn format_providers_report(
                             .collect::<Vec<_>>()
                             .join(", ")
                     };
+                    let gpus = if entry.capabilities.max_gpus == 0 {
+                        "none".to_string()
+                    } else if entry.capabilities.gpu_models.is_empty() {
+                        format!("up to {} (any)", entry.capabilities.max_gpus)
+                    } else {
+                        format!(
+                            "up to {} ({})",
+                            entry.capabilities.max_gpus,
+                            entry.capabilities.gpu_models.join(", ")
+                        )
+                    };
 
                     vec![
                         format!("{} ({})", entry.provider_id, entry.display_name),
@@ -346,12 +361,14 @@ pub fn format_providers_report(
                         format_isolation_tier(entry.capabilities.isolation_tier).to_string(),
                         format_bool_yes_no(entry.capabilities.command_mode).to_string(),
                         format_bool_yes_no(entry.capabilities.worker_mode).to_string(),
+                        gpus,
                         egress,
                         format_bool_yes_no(entry.capabilities.secret_proxy_supported).to_string(),
                         format_billing_model(entry.billing_model).to_string(),
                         format_rate_usd(entry.rate_card.vcpu_per_second_usd),
                         format_rate_usd(entry.rate_card.memory_gb_per_second_usd),
                         format_rate_usd(entry.rate_card.disk_gb_per_second_usd),
+                        format_rate_usd(entry.rate_card.gpu_per_second_usd),
                         format_rate_usd(entry.rate_card.base_invocation_usd),
                     ]
                 })
@@ -394,6 +411,7 @@ pub fn format_benchmark_summaries(
                 "File I/O p50/p95",
                 "Drain p50/p95",
                 "Teardown p50/p95",
+                "GPU-s",
                 "Catalog Est. (USD)",
                 "Provider Rep. (USD)",
             ];
@@ -402,6 +420,7 @@ pub fn format_benchmark_summaries(
                 ColumnAlign::Left,
                 ColumnAlign::Left,
                 ColumnAlign::Left,
+                ColumnAlign::Right,
                 ColumnAlign::Right,
                 ColumnAlign::Right,
                 ColumnAlign::Right,
@@ -429,6 +448,10 @@ pub fn format_benchmark_summaries(
                         s.succeeded_ops,
                         s.total_ops
                     );
+                    let gpu_secs = s
+                        .total_gpu_seconds
+                        .map(|g| format!("{g:.2}"))
+                        .unwrap_or_else(|| "n/a".to_string());
                     let reported = row
                         .provider_reported_cost_usd
                         .map(format_usd)
@@ -446,6 +469,7 @@ pub fn format_benchmark_summaries(
                         format_p50_p95(&s.file_io_ms),
                         format_p50_p95(&s.drain_ms),
                         format_p50_p95(&s.teardown_ms),
+                        gpu_secs,
                         format_usd(row.catalog_estimated_cost_usd),
                         reported,
                     ]
