@@ -28,8 +28,8 @@ use crate::adapters::common::{
 use crate::config::{DaytonaProviderConfig, PricingCatalog};
 use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError};
 use crate::traits::{
-    CredentialSource, GpuRuntimeStateSnapshot, ProviderCredentials, RequestAuthContext,
-    SandboxProvider,
+    CredentialSource, GpuRuntimeStateSnapshot, ProviderCredentials, ReceiptSink,
+    RequestAuthContext, SandboxProvider,
 };
 use crate::types::{
     canonicalize_gpu_model, known_gpu_model_vram_gb, BillingModel, CapabilityDescriptor,
@@ -157,8 +157,10 @@ impl SeededDaytonaRuntime {
             }
         } else {
             Self {
-                accumulated_active_us: snap.settled_runtime_us,
-                unbilled_carry_us: 0,
+                accumulated_active_us: snap
+                    .settled_runtime_us
+                    .saturating_add(snap.unbilled_carry_us),
+                unbilled_carry_us: snap.unbilled_carry_us,
                 active_since: None,
                 last_billed_at: None,
                 paused_at: Some(now),
@@ -175,6 +177,7 @@ impl SeededDaytonaRuntime {
             return GpuRuntimeStateSnapshot {
                 created_at_epoch_us: None,
                 settled_runtime_us: self.accumulated_active_us,
+                unbilled_carry_us: 0,
                 ttl_secs: None,
                 active: false,
                 destroyed: true,
@@ -195,6 +198,7 @@ impl SeededDaytonaRuntime {
             GpuRuntimeStateSnapshot {
                 created_at_epoch_us: Some(cur_us.saturating_sub(total_active_us)),
                 settled_runtime_us: settled_us,
+                unbilled_carry_us: 0,
                 ttl_secs: None,
                 active: true,
                 destroyed: false,
@@ -207,6 +211,7 @@ impl SeededDaytonaRuntime {
                 settled_runtime_us: self
                     .accumulated_active_us
                     .saturating_sub(self.unbilled_carry_us),
+                unbilled_carry_us: self.unbilled_carry_us,
                 ttl_secs: None,
                 active: false,
                 destroyed: false,
@@ -351,12 +356,22 @@ impl DaytonaSession {
                 }
             }
         } else if !is_inactive {
+            let carry = std::mem::take(&mut self.unbilled_carry_us);
+            if carry > 0 {
+                self.pending_prior_settlements
+                    .push((effective_prior, carry));
+            }
             self.paused_at = None;
-            self.unbilled_carry_us = 0;
             self.active_since = Some(now);
             self.last_billed_at = Some(now);
             self.generation = self.generation.saturating_add(1);
         }
+    }
+
+    fn has_unsettled_runtime(&self) -> bool {
+        self.active_since.is_some()
+            || self.unbilled_carry_us > 0
+            || !self.pending_prior_settlements.is_empty()
     }
 
     fn runtime_snapshot(&self, now: Instant) -> GpuRuntimeStateSnapshot {
@@ -386,6 +401,14 @@ fn duration_us_between(start: Instant, end: Instant) -> u64 {
         .unwrap_or(0)
 }
 
+type CleanupSettleCandidate = (
+    String,
+    WorkloadMode,
+    ResourceSpec,
+    u64,
+    Vec<(ResourceSpec, u64)>,
+);
+
 /// Daytona [`SandboxProvider`] implementation (`Linux`, `Container`, `Uptime`).
 pub struct DaytonaProvider {
     capabilities: CapabilityDescriptor,
@@ -396,6 +419,8 @@ pub struct DaytonaProvider {
     teardown_poll_attempts: usize,
     teardown_poll_interval: Duration,
     max_cleanup_sessions: usize,
+    background_sink: Arc<RwLock<Option<Arc<dyn ReceiptSink>>>>,
+    settlement_gate: Arc<tokio::sync::Mutex<()>>,
     sessions: Arc<RwLock<HashMap<String, DaytonaSession>>>,
     seeded_fallbacks: RwLock<HashMap<String, (WorkloadMode, ResourceSpec)>>,
     seeded_runtime_states: RwLock<HashMap<String, SeededDaytonaRuntime>>,
@@ -479,6 +504,8 @@ impl DaytonaProvider {
             teardown_poll_attempts: DEFAULT_TEARDOWN_POLL_ATTEMPTS,
             teardown_poll_interval: DEFAULT_TEARDOWN_POLL_INTERVAL,
             max_cleanup_sessions: MAX_CLEANUP_ONLY_SESSIONS,
+            background_sink: Arc::new(RwLock::new(None)),
+            settlement_gate: Arc::new(tokio::sync::Mutex::new(())),
             sessions: Arc::new(RwLock::new(HashMap::new())),
             seeded_fallbacks: RwLock::new(HashMap::new()),
             seeded_runtime_states: RwLock::new(HashMap::new()),
@@ -506,36 +533,109 @@ impl DaytonaProvider {
         self
     }
 
-    fn ensure_cleanup_capacity_before_create(
+    async fn flush_and_ensure_cleanup_capacity_before_create(
         &self,
         mode: WorkloadMode,
         operation: SandboxOperation,
         resources_spec: &ResourceSpec,
     ) -> Result<(), HourglassError> {
-        let mut sessions = self.sessions.write().unwrap_or_else(|e| e.into_inner());
-        let mut pruned_ids = Vec::new();
-        sessions.retain(|k, s| {
-            if s.cleanup_only && s.reaper_confirmed {
-                pruned_ids.push(k.clone());
-                false
-            } else {
+        let _gate = self.settlement_gate.lock().await;
+        let bg_sink = self
+            .background_sink
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let candidates: Vec<CleanupSettleCandidate> = {
+            let mut sessions = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+            let mut zero_carry_pruned = Vec::new();
+            let mut to_settle = Vec::new();
+            sessions.retain(|k, s| {
+                if s.cleanup_only && s.reaper_confirmed {
+                    if !s.has_unsettled_runtime() {
+                        zero_carry_pruned.push(k.clone());
+                        return false;
+                    }
+                    if bg_sink.is_some() {
+                        to_settle.push((
+                            k.clone(),
+                            s.mode,
+                            s.resources.clone(),
+                            s.unbilled_carry_us,
+                            s.pending_prior_settlements.clone(),
+                        ));
+                    }
+                }
                 true
+            });
+            if !zero_carry_pruned.is_empty() {
+                let mut set = daytona_cleanup_ids()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                for id in zero_carry_pruned {
+                    set.remove(&id);
+                }
             }
-        });
-        if !pruned_ids.is_empty() {
-            let mut set = daytona_cleanup_ids()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            for id in pruned_ids {
-                set.remove(&id);
+            to_settle
+        };
+
+        if let Some(ref sink) = bg_sink {
+            for (sid, s_mode, s_res, carry_us, prior_segs) in candidates {
+                let rcpt = self.make_combined_receipt_us(
+                    Some(sid.clone()),
+                    s_mode,
+                    SandboxOperation::Destroy,
+                    false,
+                    &s_res,
+                    carry_us,
+                    prior_segs,
+                    ReceiptTimings::default(),
+                    ReceiptOutcome::success(),
+                );
+                if sink.emit(&rcpt).await.is_ok() {
+                    let mut sessions = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+                    if let Some(removed) = sessions.remove(&sid) {
+                        let mut tombstones = self
+                            .destroyed_sessions
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if tombstones.len() >= MAX_DESTROYED_TOMBSTONES
+                            && !tombstones.contains_key(&sid)
+                        {
+                            if let Some(evict) = tombstones.keys().next().cloned() {
+                                tombstones.remove(&evict);
+                            }
+                        }
+                        tombstones.insert(
+                            sid.clone(),
+                            GpuRuntimeStateSnapshot {
+                                created_at_epoch_us: None,
+                                settled_runtime_us: removed.accumulated_active_us,
+                                unbilled_carry_us: 0,
+                                ttl_secs: None,
+                                active: false,
+                                destroyed: true,
+                                generation: removed.generation.saturating_add(1),
+                                cpu_memory_confirmed: true,
+                            },
+                        );
+                    }
+                    daytona_cleanup_ids()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&sid);
+                }
             }
         }
-        let unconfirmed_count = sessions
+        drop(_gate);
+
+        let remaining_cleanup = self
+            .sessions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
             .values()
-            .filter(|s| s.cleanup_only && !s.reaper_confirmed)
+            .filter(|s| s.cleanup_only)
             .count();
-        if unconfirmed_count >= self.max_cleanup_sessions {
-            drop(sessions);
+        if remaining_cleanup >= self.max_cleanup_sessions {
             let step = match mode {
                 WorkloadMode::Command => DiagnosticStep::Provision,
                 WorkloadMode::Worker => DiagnosticStep::WorkerBoot,
@@ -957,6 +1057,7 @@ impl DaytonaProvider {
                 GpuRuntimeStateSnapshot {
                     created_at_epoch_us: None,
                     settled_runtime_us: final_settled_us,
+                    unbilled_carry_us: 0,
                     ttl_secs: None,
                     active: false,
                     destroyed: true,
@@ -1204,57 +1305,18 @@ impl DaytonaProvider {
         timings: ReceiptTimings,
         outcome: ReceiptOutcome,
     ) -> Receipt {
-        let mut rcpt = self.make_receipt_us(
+        build_daytona_combined_receipt_us(
+            self.pricing_catalog.as_ref(),
             sandbox_id,
             mode,
             operation,
             cold_start,
             current_spec,
             current_us,
+            prior_segments,
             timings,
             outcome,
-        );
-        if prior_segments.is_empty() {
-            return rcpt;
-        }
-        let base_inv = self
-            .pricing_catalog
-            .as_ref()
-            .and_then(|c| c.providers.get(PROVIDER_ID))
-            .map(|card| card.base_invocation_usd)
-            .unwrap_or(0.0);
-        for (seg_spec, seg_us) in prior_segments {
-            if seg_us == 0 {
-                continue;
-            }
-            let seg = self.make_receipt_us(
-                None,
-                mode,
-                operation,
-                false,
-                &seg_spec,
-                seg_us,
-                ReceiptTimings::default(),
-                ReceiptOutcome::success(),
-            );
-            rcpt.resources.vcpu_seconds += seg.resources.vcpu_seconds;
-            rcpt.resources.memory_gb_seconds += seg.resources.memory_gb_seconds;
-            if let Some(d) = seg.resources.disk_gb_seconds {
-                *rcpt.resources.disk_gb_seconds.get_or_insert(0.0) += d;
-            }
-            if let Some(gs) = seg.resources.gpu_seconds {
-                *rcpt.resources.gpu_seconds.get_or_insert(0.0) += gs;
-                if rcpt.resources.gpu_count.is_none() {
-                    rcpt.resources.gpu_count = seg.resources.gpu_count;
-                }
-                if rcpt.resources.gpu_model.is_none() {
-                    rcpt.resources.gpu_model = seg.resources.gpu_model;
-                }
-            }
-            rcpt.cost.catalog_estimated_cost_usd +=
-                (seg.cost.catalog_estimated_cost_usd - base_inv).max(0.0);
-        }
-        rcpt
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1494,6 +1556,9 @@ impl DaytonaProvider {
         };
         let http = self.http.clone();
         let sessions = Arc::clone(&self.sessions);
+        let bg_sink_lock = Arc::clone(&self.background_sink);
+        let settlement_gate = Arc::clone(&self.settlement_gate);
+        let catalog = self.pricing_catalog.clone();
         let poll_attempts = self.teardown_poll_attempts.clamp(1, 10);
         let poll_interval = self.teardown_poll_interval;
         let handle = rt.spawn(async move {
@@ -1526,22 +1591,75 @@ impl DaytonaProvider {
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .remove(&sandbox_id);
-                        let mut guard = sessions.write().unwrap_or_else(|e| e.into_inner());
-                        if let Some(s) = guard.get_mut(&sandbox_id) {
-                            if s.cleanup_only && s.cleanup_nonce == Some(nonce) {
-                                s.reaper_confirmed = true;
-                                if let Some(since) = s.active_since.take() {
-                                    let elapsed = duration_us_between(since, stop_ts);
-                                    s.accumulated_active_us =
-                                        s.accumulated_active_us.saturating_add(elapsed);
-                                    let delta = s
-                                        .last_billed_at
-                                        .take()
-                                        .map(|t| duration_us_between(t, stop_ts))
-                                        .unwrap_or(0);
-                                    s.unbilled_carry_us = s.unbilled_carry_us.saturating_add(delta);
-                                    s.paused_at = Some(stop_ts);
-                                    s.generation = s.generation.saturating_add(1);
+                        {
+                            let mut guard = sessions.write().unwrap_or_else(|e| e.into_inner());
+                            if let Some(s) = guard.get_mut(&sandbox_id) {
+                                if s.cleanup_only && s.cleanup_nonce == Some(nonce) {
+                                    s.reaper_confirmed = true;
+                                    if let Some(since) = s.active_since.take() {
+                                        let elapsed = duration_us_between(since, stop_ts);
+                                        s.accumulated_active_us =
+                                            s.accumulated_active_us.saturating_add(elapsed);
+                                        let delta = s
+                                            .last_billed_at
+                                            .take()
+                                            .map(|t| duration_us_between(t, stop_ts))
+                                            .unwrap_or(0);
+                                        s.unbilled_carry_us =
+                                            s.unbilled_carry_us.saturating_add(delta);
+                                        s.paused_at = Some(stop_ts);
+                                        s.generation = s.generation.saturating_add(1);
+                                    }
+                                }
+                            }
+                        }
+                        let _gate = settlement_gate.lock().await;
+                        let bg_sink = bg_sink_lock
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        if let Some(sink) = bg_sink {
+                            let pending_settlement = {
+                                let guard = sessions.read().unwrap_or_else(|e| e.into_inner());
+                                guard
+                                    .get(&sandbox_id)
+                                    .filter(|s| {
+                                        s.cleanup_only
+                                            && s.cleanup_nonce == Some(nonce)
+                                            && s.has_unsettled_runtime()
+                                    })
+                                    .map(|s| {
+                                        (
+                                            s.mode,
+                                            s.resources.clone(),
+                                            s.unbilled_carry_us,
+                                            s.pending_prior_settlements.clone(),
+                                        )
+                                    })
+                            };
+                            if let Some((s_mode, s_res, carry_us, prior_segs)) = pending_settlement
+                            {
+                                let rcpt = build_daytona_combined_receipt_us(
+                                    catalog.as_ref(),
+                                    Some(sandbox_id.clone()),
+                                    s_mode,
+                                    SandboxOperation::Destroy,
+                                    false,
+                                    &s_res,
+                                    carry_us,
+                                    prior_segs,
+                                    ReceiptTimings::default(),
+                                    ReceiptOutcome::success(),
+                                );
+                                if sink.emit(&rcpt).await.is_ok() {
+                                    let mut guard =
+                                        sessions.write().unwrap_or_else(|e| e.into_inner());
+                                    if let Some(s) = guard.get_mut(&sandbox_id) {
+                                        if s.cleanup_only && s.cleanup_nonce == Some(nonce) {
+                                            s.unbilled_carry_us = 0;
+                                            s.pending_prior_settlements.clear();
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1883,6 +2001,76 @@ fn parse_partial_daytona_resources(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_daytona_combined_receipt_us(
+    catalog: Option<&PricingCatalog>,
+    sandbox_id: Option<String>,
+    mode: WorkloadMode,
+    operation: SandboxOperation,
+    cold_start: bool,
+    current_spec: &ResourceSpec,
+    current_us: u64,
+    prior_segments: Vec<(ResourceSpec, u64)>,
+    timings: ReceiptTimings,
+    outcome: ReceiptOutcome,
+) -> Receipt {
+    let mut rcpt = build_provider_receipt_us(
+        PROVIDER_ID,
+        BillingModel::Uptime,
+        catalog,
+        sandbox_id,
+        mode,
+        operation,
+        cold_start,
+        current_spec,
+        current_us,
+        timings,
+        outcome,
+    );
+    if prior_segments.is_empty() {
+        return rcpt;
+    }
+    let base_inv = catalog
+        .and_then(|c| c.providers.get(PROVIDER_ID))
+        .map(|card| card.base_invocation_usd)
+        .unwrap_or(0.0);
+    for (seg_spec, seg_us) in prior_segments {
+        if seg_us == 0 {
+            continue;
+        }
+        let seg = build_provider_receipt_us(
+            PROVIDER_ID,
+            BillingModel::Uptime,
+            catalog,
+            None,
+            mode,
+            operation,
+            false,
+            &seg_spec,
+            seg_us,
+            ReceiptTimings::default(),
+            ReceiptOutcome::success(),
+        );
+        rcpt.resources.vcpu_seconds += seg.resources.vcpu_seconds;
+        rcpt.resources.memory_gb_seconds += seg.resources.memory_gb_seconds;
+        if let Some(d) = seg.resources.disk_gb_seconds {
+            *rcpt.resources.disk_gb_seconds.get_or_insert(0.0) += d;
+        }
+        if let Some(gs) = seg.resources.gpu_seconds {
+            *rcpt.resources.gpu_seconds.get_or_insert(0.0) += gs;
+            if rcpt.resources.gpu_count.is_none() {
+                rcpt.resources.gpu_count = seg.resources.gpu_count;
+            }
+            if rcpt.resources.gpu_model.is_none() {
+                rcpt.resources.gpu_model = seg.resources.gpu_model;
+            }
+        }
+        rcpt.cost.catalog_estimated_cost_usd +=
+            (seg.cost.catalog_estimated_cost_usd - base_inv).max(0.0);
+    }
+    rcpt
+}
+
 fn map_daytona_state(raw: Option<&str>) -> SandboxState {
     match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("started") | Some("running") | None => SandboxState::Running,
@@ -1990,6 +2178,13 @@ impl SandboxProvider for DaytonaProvider {
         })
     }
 
+    fn attach_background_receipt_sink(&self, sink: Arc<dyn ReceiptSink>) {
+        *self
+            .background_sink
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(sink);
+    }
+
     async fn create(
         &self,
         req: &CreateSandboxRequest,
@@ -2050,7 +2245,12 @@ impl SandboxProvider for DaytonaProvider {
         let (api_key, api_base, _toolbox_base, target) =
             self.resolve_creds(None, req.mode, operation, &requested_resources)?;
 
-        self.ensure_cleanup_capacity_before_create(req.mode, operation, &requested_resources)?;
+        self.flush_and_ensure_cleanup_capacity_before_create(
+            req.mode,
+            operation,
+            &requested_resources,
+        )
+        .await?;
 
         let resolved_image = {
             let trimmed = req.image.trim();
@@ -2188,7 +2388,7 @@ impl SandboxProvider for DaytonaProvider {
                         // cleanup entry whose remote Daytona sandbox still requires reaping/teardown!
                         let mut pruned_ids = Vec::new();
                         sessions.retain(|k, s| {
-                            if s.cleanup_only && s.reaper_confirmed {
+                            if s.cleanup_only && s.reaper_confirmed && !s.has_unsettled_runtime() {
                                 pruned_ids.push(k.clone());
                                 false
                             } else {
@@ -3270,28 +3470,26 @@ impl SandboxProvider for DaytonaProvider {
                             ((closed_active_us / 1_000).max(1), billed)
                         }
                         (None, false) => {
-                            if existing.reaper_confirmed {
-                                let billed = std::mem::take(&mut existing.unbilled_carry_us);
-                                ((existing.accumulated_active_us / 1_000).max(1), billed)
-                            } else {
+                            let billed = std::mem::take(&mut existing.unbilled_carry_us);
+                            if !existing.reaper_confirmed {
                                 existing.paused_at = None;
-                                existing.unbilled_carry_us = 0;
                                 existing.active_since = Some(now);
                                 existing.last_billed_at = Some(now);
                                 existing.generation = existing.generation.saturating_add(1);
-                                ((existing.accumulated_active_us / 1_000).max(1), 0)
                             }
+                            ((existing.accumulated_active_us / 1_000).max(1), billed)
                         }
                         (None, true) => {
                             let billed = std::mem::take(&mut existing.unbilled_carry_us);
                             ((existing.accumulated_active_us / 1_000).max(1), billed)
                         }
                     };
-                    // Settle the elapsed active interval `[last_billed_at, now]` against the prior
+                    // Settle any elapsed active or frozen pre-stop interval against the prior
                     // confirmed allocation before newly observed resizes take effect for subsequent
                     // intervals; if CPU/memory were previously unobserved, adopt the first-observed
                     // CPU/memory tier immediately while still settling any prior GPU allocation.
-                    let settled_resources = if had_active_interval && delta_us > 0 {
+                    let settled_resources = if (had_active_interval || delta_us > 0) && delta_us > 0
+                    {
                         if had_prior_cpu_mem {
                             prior_resources
                         } else {
@@ -3547,8 +3745,10 @@ impl SandboxProvider for DaytonaProvider {
         {
             let _ = response.bytes().await;
             let teardown_ms = elapsed_ms(started).max(1);
+            let _gate = self.settlement_gate.lock().await;
             let (settled_spec, metered_us, prior_segments) =
                 self.finish_session_teardown_us(sandbox_id, 0, &resources_spec);
+            drop(_gate);
             let timings = ReceiptTimings {
                 teardown_ms: Some(teardown_ms),
                 ..ReceiptTimings::default()
@@ -3673,8 +3873,10 @@ impl SandboxProvider for DaytonaProvider {
         }
 
         let teardown_ms = elapsed_ms(started).max(1);
+        let _gate = self.settlement_gate.lock().await;
         let (settled_spec, metered_us, prior_segments) =
             self.finish_session_teardown_us(sandbox_id, teardown_ms, &resources_spec);
+        drop(_gate);
         let timings = ReceiptTimings {
             teardown_ms: Some(teardown_ms),
             ..ReceiptTimings::default()
@@ -5013,6 +5215,7 @@ mod tests {
             GpuRuntimeStateSnapshot {
                 created_at_epoch_us: Some(origin_a),
                 settled_runtime_us: 0,
+                unbilled_carry_us: 0,
                 ttl_secs: None,
                 active: true,
                 destroyed: false,
@@ -5084,6 +5287,7 @@ mod tests {
             GpuRuntimeStateSnapshot {
                 created_at_epoch_us: Some(origin_b),
                 settled_runtime_us: 0,
+                unbilled_carry_us: 0,
                 ttl_secs: None,
                 active: true,
                 destroyed: false,
@@ -5269,6 +5473,7 @@ mod tests {
             GpuRuntimeStateSnapshot {
                 created_at_epoch_us: Some(unix_now_us().saturating_sub(500_000)),
                 settled_runtime_us: 0,
+                unbilled_carry_us: 0,
                 ttl_secs: None,
                 active: true,
                 destroyed: false,
@@ -5589,6 +5794,7 @@ mod tests {
             GpuRuntimeStateSnapshot {
                 created_at_epoch_us: Some(unix_now_us().saturating_sub(300_000)),
                 settled_runtime_us: 0,
+                unbilled_carry_us: 0,
                 ttl_secs: None,
                 active: true,
                 destroyed: false,
@@ -6088,6 +6294,36 @@ mod tests {
             create_seq.load(Ordering::SeqCst),
             3,
             "capacity reopens once an unconfirmed cleanup entry is confirmed deleted"
+        );
+
+        // Verify inactive snapshot preserves frozen `unbilled_carry_us` across stateless CLI
+        // rehydration AND background sink durably receives completed-cleanup settlement before pruning!
+        let inactive_snap = GpuRuntimeStateSnapshot {
+            created_at_epoch_us: None,
+            settled_runtime_us: 150_000,
+            unbilled_carry_us: 500_000,
+            ttl_secs: None,
+            active: false,
+            destroyed: false,
+            generation: 1,
+            cpu_memory_confirmed: true,
+        };
+        let fresh_provider =
+            daytona_for(&srv.uri()).with_teardown_poll_policy(1, Duration::from_millis(2));
+        fresh_provider.seed_known_sandbox(
+            "dtn_cap_orphan_99",
+            WorkloadMode::Command,
+            &ResourceSpec::new(4.0, 16_384).with_gpu(GpuSpec::new("H100", 1)),
+        );
+        fresh_provider.seed_gpu_runtime_state("dtn_cap_orphan_99", inactive_snap);
+        let rehydrated_del = fresh_provider
+            .destroy("dtn_cap_orphan_99")
+            .await
+            .expect("destroy rehydrated inactive carry");
+        assert!(
+            (rehydrated_del.receipt.resources.gpu_seconds.unwrap() - 0.5).abs() < 0.01,
+            "rehydrated inactive carry (500,000 us on 1x H100) must settle ~0.5 GPU-s, got {:?}",
+            rehydrated_del.receipt.resources.gpu_seconds
         );
     }
 }

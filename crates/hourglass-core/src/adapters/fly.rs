@@ -19,13 +19,14 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::adapters::common::{
-    is_valid_sandbox_id, resolve_provider_gpu_allocation_with_ceiling, unix_now_us,
+    build_provider_receipt, is_valid_sandbox_id, resolve_provider_gpu_allocation_with_ceiling,
+    unix_now_us,
 };
 use crate::config::{FlyProviderConfig, PricingCatalog, DEFAULT_PRICING_CATALOG_VERSION};
 use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError};
 use crate::traits::{
-    CredentialSource, GpuRuntimeStateSnapshot, ProviderCredentials, RequestAuthContext,
-    SandboxProvider,
+    CredentialSource, GpuRuntimeStateSnapshot, ProviderCredentials, ReceiptSink,
+    RequestAuthContext, SandboxProvider,
 };
 use crate::types::{
     canonicalize_gpu_model, known_gpu_model_vram_gb, resolve_requested_gpu, BillingModel,
@@ -345,6 +346,20 @@ struct FlySandboxSession {
 }
 
 impl FlySandboxSession {
+    fn unsettled_stopped_ms(&self) -> u64 {
+        let post_bill = match self.runtime_stopped_at {
+            Some(stopped_at) if stopped_at > self.last_billed_at => {
+                elapsed_ms_at_least_one(self.last_billed_at, stopped_at)
+            }
+            _ => 0,
+        };
+        self.unbilled_carry_ms.saturating_add(post_bill)
+    }
+
+    fn has_unsettled_runtime(&self) -> bool {
+        self.runtime_stopped_at.is_none() || self.unsettled_stopped_ms() > 0
+    }
+
     fn settle_without_reopen(&mut self, now: Instant) -> u64 {
         let carry = std::mem::take(&mut self.unbilled_carry_ms);
         let since_last = match self.runtime_stopped_at {
@@ -639,6 +654,8 @@ pub struct FlyProvider {
     cleanup_bg_attempts: usize,
     cleanup_bg_backoff_ms: u64,
     max_cleanup_sessions: usize,
+    background_sink: Arc<RwLock<Option<Arc<dyn ReceiptSink>>>>,
+    settlement_gate: Arc<tokio::sync::Mutex<()>>,
     sessions: Arc<RwLock<HashMap<String, FlySandboxSession>>>,
     destroyed_sessions: RwLock<HashMap<String, GpuRuntimeStateSnapshot>>,
     cleanup_tasks: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -699,6 +716,8 @@ impl FlyProvider {
             cleanup_bg_attempts: CREATE_CLEANUP_BG_ATTEMPTS,
             cleanup_bg_backoff_ms: CREATE_CLEANUP_BG_BACKOFF_MS,
             max_cleanup_sessions: MAX_CLEANUP_ONLY_SESSIONS,
+            background_sink: Arc::new(RwLock::new(None)),
+            settlement_gate: Arc::new(tokio::sync::Mutex::new(())),
             sessions: Arc::new(RwLock::new(HashMap::new())),
             destroyed_sessions: RwLock::new(HashMap::new()),
             cleanup_tasks: std::sync::Mutex::new(Vec::new()),
@@ -795,20 +814,85 @@ impl FlyProvider {
         self
     }
 
-    fn ensure_cleanup_capacity_before_create(
+    async fn flush_and_ensure_cleanup_capacity_before_create(
         &self,
         mode: WorkloadMode,
         operation: SandboxOperation,
         step: DiagnosticStep,
         resources_spec: &ResourceSpec,
     ) -> Result<(), HourglassError> {
-        if let Ok(mut guard) = self.sessions.write() {
-            guard.retain(|_, s| !(s.cleanup_only && s.reaper_done.load(Ordering::Acquire)));
-            let unresolved = guard
-                .values()
-                .filter(|s| s.cleanup_only && !s.reaper_done.load(Ordering::Acquire))
-                .count();
-            if unresolved >= self.max_cleanup_sessions {
+        let _gate = self.settlement_gate.lock().await;
+        let bg_sink = self.background_sink.read().ok().and_then(|g| g.clone());
+        let candidates: Vec<(String, WorkloadMode, ResourceSpec, u64)> = {
+            let mut to_settle = Vec::new();
+            if let Ok(mut guard) = self.sessions.write() {
+                guard.retain(|sid, s| {
+                    if s.cleanup_only && s.reaper_done.load(Ordering::Acquire) {
+                        let unsettled_ms = s.unsettled_stopped_ms();
+                        if unsettled_ms == 0 {
+                            return false;
+                        }
+                        if bg_sink.is_some() {
+                            to_settle.push((
+                                sid.clone(),
+                                s.mode,
+                                s.resources.clone(),
+                                unsettled_ms,
+                            ));
+                        }
+                    }
+                    true
+                });
+            }
+            to_settle
+        };
+
+        if let Some(ref sink) = bg_sink {
+            for (sid, s_mode, s_res, unsettled_ms) in candidates {
+                let rcpt = self.make_receipt(
+                    Some(sid.clone()),
+                    s_mode,
+                    SandboxOperation::Destroy,
+                    &s_res,
+                    unsettled_ms,
+                    ReceiptTimings::default(),
+                    ReceiptOutcome::success(),
+                );
+                if sink.emit(&rcpt).await.is_ok() {
+                    if let Ok(mut guard) = self.sessions.write() {
+                        if let Some(mut removed) = guard.remove(&sid) {
+                            let _ = removed.settle_without_reopen(Instant::now());
+                            let final_settled_us = removed.settled_runtime_us;
+                            if let Ok(mut d) = self.destroyed_sessions.write() {
+                                if d.len() >= MAX_CLEANUP_ONLY_SESSIONS && !d.contains_key(&sid) {
+                                    if let Some(evict) = d.keys().next().cloned() {
+                                        d.remove(&evict);
+                                    }
+                                }
+                                d.insert(
+                                    sid,
+                                    GpuRuntimeStateSnapshot {
+                                        created_at_epoch_us: None,
+                                        settled_runtime_us: final_settled_us,
+                                        unbilled_carry_us: 0,
+                                        ttl_secs: None,
+                                        active: false,
+                                        destroyed: true,
+                                        generation: removed.generation.saturating_add(1),
+                                        cpu_memory_confirmed: true,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        drop(_gate);
+
+        if let Ok(guard) = self.sessions.read() {
+            let remaining_cleanup = guard.values().filter(|s| s.cleanup_only).count();
+            if remaining_cleanup >= self.max_cleanup_sessions {
                 drop(guard);
                 let err = HourglassError::provider(PROVIDER_ID, FailureCode::QuotaExceeded, step);
                 return Err(self.attach_failure_receipt(
@@ -1565,9 +1649,13 @@ impl FlyProvider {
         let reaper_done = Arc::new(AtomicBool::new(machine_already_deleted && !ephemeral_app));
         let settled_us = provision_billed_ms.saturating_mul(1_000);
         if let Ok(mut guard) = self.sessions.write() {
-            // Evict ONLY fully resolved cleanup entries (`reaper_done == true`); never evict an
-            // unresolved cleanup session whose machine or ephemeral app still requires teardown!
-            guard.retain(|_, s| !(s.cleanup_only && s.reaper_done.load(Ordering::Acquire)));
+            // Evict ONLY fully resolved AND fully settled cleanup entries (`reaper_done == true`
+            // and `!has_unsettled_runtime()`); never discard unpaid runtime or unconfirmed resources!
+            guard.retain(|_, s| {
+                !(s.cleanup_only
+                    && s.reaper_done.load(Ordering::Acquire)
+                    && !s.has_unsettled_runtime())
+            });
             if let Ok(mut d) = self.destroyed_sessions.write() {
                 d.remove(sandbox_id);
             }
@@ -1610,6 +1698,9 @@ impl FlyProvider {
         };
         let client = self.client.clone();
         let sessions = Arc::clone(&self.sessions);
+        let bg_sink_lock = Arc::clone(&self.background_sink);
+        let settlement_gate = Arc::clone(&self.settlement_gate);
+        let catalog = self.pricing_catalog.clone();
         let sid = sandbox_id.to_string();
         let app = app_name.to_string();
         let mut mid = machine_id.to_string();
@@ -1640,23 +1731,33 @@ impl FlyProvider {
                     }
                 }
                 if machine_done && app_done {
+                    settle_fly_reaper_completion(
+                        &sessions,
+                        &bg_sink_lock,
+                        &settlement_gate,
+                        catalog.as_ref(),
+                        &sid,
+                        nonce,
+                        Instant::now(),
+                    )
+                    .await;
                     reaper_done.store(true, Ordering::Release);
                     return;
                 }
                 if !app_done && mid.is_empty() && is_safe_url_segment(&app) {
                     let del_app = format!("{base}/apps/{app}");
                     if confirm_fly_delete_once(&client, &del_app, &auth_header).await {
+                        settle_fly_reaper_completion(
+                            &sessions,
+                            &bg_sink_lock,
+                            &settlement_gate,
+                            catalog.as_ref(),
+                            &sid,
+                            nonce,
+                            Instant::now(),
+                        )
+                        .await;
                         reaper_done.store(true, Ordering::Release);
-                        let stopped_now = Instant::now();
-                        if let Ok(mut g) = sessions.write() {
-                            if let Some(s) = g.get_mut(&sid) {
-                                if s.cleanup_only && s.cleanup_nonce == Some(nonce) {
-                                    s.runtime_stopped_at.get_or_insert(stopped_now);
-                                    s.reaper_confirmed = true;
-                                    s.generation = s.generation.saturating_add(1);
-                                }
-                            }
-                        }
                         return;
                     }
                 }
@@ -1692,17 +1793,17 @@ impl FlyProvider {
                             }
                         }
                         FlyDiscoveryOutcome::AppNotFound => {
+                            settle_fly_reaper_completion(
+                                &sessions,
+                                &bg_sink_lock,
+                                &settlement_gate,
+                                catalog.as_ref(),
+                                &sid,
+                                nonce,
+                                Instant::now(),
+                            )
+                            .await;
                             reaper_done.store(true, Ordering::Release);
-                            let stopped_now = Instant::now();
-                            if let Ok(mut g) = sessions.write() {
-                                if let Some(s) = g.get_mut(&sid) {
-                                    if s.cleanup_only && s.cleanup_nonce == Some(nonce) {
-                                        s.runtime_stopped_at.get_or_insert(stopped_now);
-                                        s.reaper_confirmed = true;
-                                        s.generation = s.generation.saturating_add(1);
-                                    }
-                                }
-                            }
                             return;
                         }
                         FlyDiscoveryOutcome::NotVisibleYet => {
@@ -1751,6 +1852,16 @@ impl FlyProvider {
                     }
                 }
                 if machine_done && app_done {
+                    settle_fly_reaper_completion(
+                        &sessions,
+                        &bg_sink_lock,
+                        &settlement_gate,
+                        catalog.as_ref(),
+                        &sid,
+                        nonce,
+                        Instant::now(),
+                    )
+                    .await;
                     reaper_done.store(true, Ordering::Release);
                     return;
                 }
@@ -2127,7 +2238,7 @@ impl SandboxProvider for FlyProvider {
                     session.last_billed_at = now;
                     session.runtime_stopped_at = None;
                 } else {
-                    session.unbilled_carry_ms = 0;
+                    session.unbilled_carry_ms = state.unbilled_carry_us.div_ceil(1_000);
                     session.last_billed_at = now;
                     session.runtime_stopped_at = Some(now);
                 }
@@ -2149,6 +2260,7 @@ impl SandboxProvider for FlyProvider {
             Some(_) => Some(GpuRuntimeStateSnapshot {
                 created_at_epoch_us: None,
                 settled_runtime_us: session.settled_runtime_us,
+                unbilled_carry_us: session.unsettled_stopped_ms().saturating_mul(1_000),
                 ttl_secs: None,
                 active: false,
                 destroyed: false,
@@ -2169,6 +2281,7 @@ impl SandboxProvider for FlyProvider {
                 Some(GpuRuntimeStateSnapshot {
                     created_at_epoch_us: Some(cur_us.saturating_sub(total_active_us)),
                     settled_runtime_us: session.settled_runtime_us,
+                    unbilled_carry_us: 0,
                     ttl_secs: None,
                     active: true,
                     destroyed: false,
@@ -2185,6 +2298,12 @@ impl SandboxProvider for FlyProvider {
             .ok()?
             .get(sandbox_id)
             .map(|s| s.resources.clone())
+    }
+
+    fn attach_background_receipt_sink(&self, sink: Arc<dyn ReceiptSink>) {
+        if let Ok(mut g) = self.background_sink.write() {
+            *g = Some(sink);
+        }
     }
 
     async fn create(
@@ -2292,12 +2411,13 @@ impl SandboxProvider for FlyProvider {
         };
 
         let target = self.resolve_target(None, req.mode, op, &provisioned_resources)?;
-        self.ensure_cleanup_capacity_before_create(
+        self.flush_and_ensure_cleanup_capacity_before_create(
             req.mode,
             op,
             provision_step,
             &provisioned_resources,
-        )?;
+        )
+        .await?;
         let sandbox_id = CreateSandboxRequest::new_sandbox_id();
         let short_suffix = sandbox_id
             .strip_prefix("sbx_")
@@ -4019,6 +4139,7 @@ impl SandboxProvider for FlyProvider {
             delete_confirmed = true;
         }
 
+        let _gate = self.settlement_gate.lock().await;
         let now = Instant::now();
         let teardown_ms = elapsed_ms_at_least_one(started_at, now);
         let (metered_ms, active_duration_ms, destroy_resources) = {
@@ -4048,6 +4169,7 @@ impl SandboxProvider for FlyProvider {
                         GpuRuntimeStateSnapshot {
                             created_at_epoch_us: None,
                             settled_runtime_us: final_settled_us,
+                            unbilled_carry_us: 0,
                             ttl_secs: None,
                             active: false,
                             destroyed: true,
@@ -4070,6 +4192,7 @@ impl SandboxProvider for FlyProvider {
                 )
             }
         };
+        drop(_gate);
         fly_persisted_targets()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -4094,6 +4217,64 @@ impl SandboxProvider for FlyProvider {
         );
 
         Ok(OutcomeEnvelope::new((), receipt))
+    }
+}
+
+async fn settle_fly_reaper_completion(
+    sessions: &RwLock<HashMap<String, FlySandboxSession>>,
+    bg_sink_lock: &RwLock<Option<Arc<dyn ReceiptSink>>>,
+    settlement_gate: &tokio::sync::Mutex<()>,
+    catalog: Option<&PricingCatalog>,
+    sid: &str,
+    nonce: u128,
+    stopped_now: Instant,
+) {
+    if let Ok(mut g) = sessions.write() {
+        if let Some(s) = g.get_mut(sid) {
+            if s.cleanup_only && s.cleanup_nonce == Some(nonce) {
+                let was_running = s.runtime_stopped_at.is_none();
+                s.runtime_stopped_at.get_or_insert(stopped_now);
+                s.reaper_confirmed = true;
+                if was_running {
+                    s.generation = s.generation.saturating_add(1);
+                }
+            }
+        }
+    }
+    let _gate = settlement_gate.lock().await;
+    let bg_sink = bg_sink_lock.read().ok().and_then(|g| g.clone());
+    if let Some(sink) = bg_sink {
+        let pending = sessions.read().ok().and_then(|g| {
+            g.get(sid)
+                .filter(|s| {
+                    s.cleanup_only && s.cleanup_nonce == Some(nonce) && s.unsettled_stopped_ms() > 0
+                })
+                .map(|s| (s.mode, s.resources.clone(), s.unsettled_stopped_ms()))
+        });
+        if let Some((s_mode, s_res, unsettled_ms)) = pending {
+            let rcpt = build_provider_receipt(
+                PROVIDER_ID,
+                BillingModel::Uptime,
+                catalog,
+                Some(sid.to_string()),
+                s_mode,
+                SandboxOperation::Destroy,
+                false,
+                &s_res,
+                unsettled_ms,
+                ReceiptTimings::default(),
+                ReceiptOutcome::success(),
+            );
+            if sink.emit(&rcpt).await.is_ok() {
+                if let Ok(mut g) = sessions.write() {
+                    if let Some(s) = g.get_mut(sid) {
+                        if s.cleanup_only && s.cleanup_nonce == Some(nonce) {
+                            let _ = s.settle_without_reopen(stopped_now);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -7891,5 +8072,137 @@ mod tests {
         );
         assert_eq!(del_ok.receipt.resources.vcpu_seconds, 0.0);
         assert!(fly.current_sandbox_resources(&sid).is_none());
+
+        // Part 2: Rehydrating an inactive `GpuRuntimeStateSnapshot` carrying frozen post-create
+        // reaper usage (`unbilled_carry_us: 500_000` on `2x A10G`) into a fresh `FlyProvider`
+        // preserves the carry in `current_gpu_runtime_state` and settles `~1.0` GPU-s on `destroy`!
+        let srv_carry = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .and(path("/v1/apps/hg-sbx-carry01"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&srv_carry)
+            .await;
+        let fly_rehydrated =
+            make_fly_provider(&srv_carry.uri(), TEST_FLY_CTRL_TOKEN, None).with_gpu_enabled(true);
+        stage_fly_hydration_target(
+            "sbx_carry_rehydrate_01",
+            FlyPersistedTarget {
+                app_name: "hg-sbx-carry01".to_string(),
+                ephemeral_app: true,
+                machine_id: None,
+            },
+            None,
+            true,
+        );
+        assert!(fly_rehydrated.seed_known_sandbox(
+            "sbx_carry_rehydrate_01",
+            WorkloadMode::Command,
+            &gpu_req.resources,
+        ));
+        fly_rehydrated.seed_gpu_runtime_state(
+            "sbx_carry_rehydrate_01",
+            GpuRuntimeStateSnapshot {
+                created_at_epoch_us: None,
+                settled_runtime_us: 200_000,
+                unbilled_carry_us: 500_000,
+                ttl_secs: None,
+                active: false,
+                destroyed: false,
+                generation: 1,
+                cpu_memory_confirmed: true,
+            },
+        );
+        let snap_rehydrated = fly_rehydrated
+            .current_gpu_runtime_state("sbx_carry_rehydrate_01")
+            .expect("rehydrated snapshot");
+        assert!(!snap_rehydrated.active);
+        assert_eq!(snap_rehydrated.unbilled_carry_us, 500_000);
+        let carry_del = fly_rehydrated
+            .destroy("sbx_carry_rehydrate_01")
+            .await
+            .expect("destroy settles rehydrated inactive carry");
+        assert!(
+            (carry_del.receipt.resources.gpu_seconds.unwrap_or(0.0) - 1.0).abs() < 0.05,
+            "2x A10G * 0.5s frozen carry must settle ~1.0 GPU-seconds, got {:?}",
+            carry_del.receipt.resources.gpu_seconds
+        );
+
+        // Part 3: Completed background reaper with attached `ReceiptSink` emits the final
+        // `Destroy` receipt and clears unsettled carry so subsequent creates at capacity succeed!
+        let srv_bg = MockServer::start().await;
+        let bg_del_attempt = Arc::new(AtomicUsize::new(0));
+        Mock::given(method("POST"))
+            .and(path("/v1/apps/hg-bg-settle/machines"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "fly_bg_m1",
+                "state": "started",
+                "config": {
+                    "guest": {
+                        "cpus": 4,
+                        "memory_mb": 16384,
+                        "gpus": 1,
+                        "gpu_kind": "a10"
+                    }
+                },
+                "events": []
+            })))
+            .mount(&srv_bg)
+            .await;
+        let bg_del_hook = Arc::clone(&bg_del_attempt);
+        Mock::given(method("DELETE"))
+            .and(path("/v1/apps/hg-bg-settle/machines/fly_bg_m1"))
+            .respond_with(move |_req: &WireRequest| {
+                let idx = bg_del_hook.fetch_add(1, Ordering::SeqCst);
+                // Inline attempts 0..2 fail (`503`); background reaper attempt (`idx >= 2`) succeeds!
+                if idx < 2 {
+                    ResponseTemplate::new(503)
+                } else {
+                    ResponseTemplate::new(200).set_body_json(json!({ "ok": true }))
+                }
+            })
+            .mount(&srv_bg)
+            .await;
+
+        #[derive(Default)]
+        struct RecordingSink(Mutex<Vec<Receipt>>);
+        #[async_trait]
+        impl ReceiptSink for RecordingSink {
+            async fn emit(&self, receipt: &Receipt) -> Result<(), HourglassError> {
+                self.0.lock().unwrap().push(receipt.clone());
+                Ok(())
+            }
+        }
+        let mem_sink = Arc::new(RecordingSink::default());
+        let fly_bg = make_fly_provider(&srv_bg.uri(), TEST_FLY_CTRL_TOKEN, Some("hg-bg-settle"))
+            .with_gpu_enabled(true)
+            .with_cleanup_policy(2, 5, 3, 15)
+            .with_max_cleanup_sessions(1);
+        fly_bg.attach_background_receipt_sink(Arc::clone(&mem_sink) as Arc<dyn ReceiptSink>);
+
+        // Underprovisioned (`gpus: 1` vs requested `A10G:2`) triggers inline cleanup (503) -> reaper!
+        let mismatch_err = fly_bg.create(&gpu_req).await.unwrap_err();
+        assert_eq!(
+            mismatch_err.failure_code(),
+            FailureCode::CapabilityUnsatisfied
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let bg_rcpts = mem_sink.0.lock().unwrap().clone();
+        assert_eq!(
+            bg_rcpts.len(),
+            1,
+            "completed reaper must emit 1 Destroy settlement receipt to background sink"
+        );
+        assert_eq!(bg_rcpts[0].operation, SandboxOperation::Destroy);
+        assert!(bg_rcpts[0].outcome.ok);
+        assert!(bg_rcpts[0].resources.gpu_seconds.unwrap_or(0.0) > 0.0);
+
+        // Because the completed reaper settled carry to 0, a subsequent create is NOT blocked by
+        // `QuotaExceeded` (`max_cleanup_sessions == 1`), proving pruning succeeded after settlement!
+        let next_err = fly_bg.create(&gpu_req).await.unwrap_err();
+        assert_eq!(
+            next_err.failure_code(),
+            FailureCode::CapabilityUnsatisfied,
+            "settled cleanup entry must prune cleanly rather than tripping QuotaExceeded"
+        );
     }
 }

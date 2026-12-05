@@ -2448,12 +2448,19 @@ fn build_cli_sink_and_state_store_for_action(
 
 #[derive(Default)]
 struct DeferredCliReceiptSink {
-    buffered: std::sync::Mutex<Vec<Receipt>>,
+    inner: std::sync::Mutex<(Vec<Receipt>, bool)>,
 }
 
 impl DeferredCliReceiptSink {
-    fn take_all(&self) -> Vec<Receipt> {
-        std::mem::take(&mut *self.buffered.lock().unwrap_or_else(|e| e.into_inner()))
+    fn seal_and_take_all(&self) -> Vec<Receipt> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.1 = true;
+        std::mem::take(&mut guard.0)
+    }
+
+    fn reopen_for_rollback(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.1 = false;
     }
 }
 
@@ -2469,10 +2476,11 @@ impl ReceiptSink for DeferredCliReceiptSink {
     {
         let cloned = receipt.clone();
         Box::pin(async move {
-            self.buffered
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(cloned);
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.1 {
+                return Err(HourglassError::telemetry(FailureCode::InternalError));
+            }
+            guard.0.push(cloned);
             Ok(())
         })
     }
@@ -3110,7 +3118,7 @@ async fn reconcile_and_persist_cli_op(
 ) -> Result<(), HourglassError> {
     let mut deferred_receipts = deferred_sink
         .as_ref()
-        .map(|(d, _)| d.take_all())
+        .map(|(d, _)| d.seal_and_take_all())
         .unwrap_or_default();
     let direct_telemetry_failed = matches!(
         &outcome_receipt,
@@ -3183,10 +3191,22 @@ async fn reconcile_and_persist_cli_op(
                 match (base_rt, live_rec.gpu_runtime, local_rt) {
                     (Some(b_rt), Some(lv_rt), Some(loc_rt)) => {
                         if !lv_rt.active || lv_rt.destroyed || lv_rt.generation != b_rt.generation {
+                            let settled_carry = if !lv_rt.active
+                                && !lv_rt.destroyed
+                                && lv_rt.generation == b_rt.generation
+                                && lv_rt.unbilled_carry_us > 0
+                            {
+                                loc_rt
+                                    .settled_runtime_us
+                                    .saturating_sub(lv_rt.settled_runtime_us)
+                                    .min(lv_rt.unbilled_carry_us)
+                            } else {
+                                0
+                            };
                             outcome_receipt.apply(
                                 router.pricing_catalog(),
                                 Some(&live_rec.resources),
-                                0,
+                                settled_carry,
                             );
                             for rcpt in &mut deferred_receipts {
                                 if rcpt.sandbox_id.as_deref() == Some(sandbox_id) {
@@ -3194,7 +3214,7 @@ async fn reconcile_and_persist_cli_op(
                                         rcpt,
                                         router.pricing_catalog(),
                                         Some(&live_rec.resources),
-                                        0,
+                                        settled_carry,
                                     );
                                 }
                             }
@@ -3207,7 +3227,10 @@ async fn reconcile_and_persist_cli_op(
                             {
                                 live_rec.gpu_runtime = Some(GpuRuntimeStateSnapshot {
                                     created_at_epoch_us: loc_rt.created_at_epoch_us,
-                                    settled_runtime_us: lv_rt.settled_runtime_us,
+                                    settled_runtime_us: lv_rt
+                                        .settled_runtime_us
+                                        .saturating_add(settled_carry),
+                                    unbilled_carry_us: 0,
                                     ttl_secs: lv_rt.ttl_secs.or(loc_rt.ttl_secs),
                                     active: true,
                                     destroyed: false,
@@ -3218,6 +3241,17 @@ async fn reconcile_and_persist_cli_op(
                                 if let Some(obs) = local_res {
                                     live_rec.resources = obs;
                                 }
+                                mutation = StoreMutation::Upsert(Box::new(live_rec));
+                            } else if settled_carry > 0 {
+                                live_rec.gpu_runtime = Some(GpuRuntimeStateSnapshot {
+                                    settled_runtime_us: lv_rt
+                                        .settled_runtime_us
+                                        .saturating_add(settled_carry),
+                                    unbilled_carry_us: lv_rt
+                                        .unbilled_carry_us
+                                        .saturating_sub(settled_carry),
+                                    ..lv_rt
+                                });
                                 mutation = StoreMutation::Upsert(Box::new(live_rec));
                             }
                         } else {
@@ -3290,6 +3324,14 @@ async fn reconcile_and_persist_cli_op(
                                         .created_at_epoch_us
                                         .or(loc_rt.created_at_epoch_us),
                                     settled_runtime_us: merged_settled,
+                                    unbilled_carry_us: if merged_active
+                                        || loc_rt.destroyed
+                                        || lv_rt.destroyed
+                                    {
+                                        0
+                                    } else {
+                                        loc_rt.unbilled_carry_us
+                                    },
                                     ttl_secs: lv_rt.ttl_secs.or(loc_rt.ttl_secs),
                                     active: merged_active,
                                     destroyed: loc_rt.destroyed || lv_rt.destroyed,
@@ -3718,6 +3760,9 @@ async fn rollback_create_targets_on_persist_failure(
         }
     }
 
+    if let Some((deferred, _)) = deferred_sink {
+        deferred.reopen_for_rollback();
+    }
     let mut destroyed_ids: Vec<String> = Vec::new();
     let mut unconfirmed: Vec<PersistedSandboxRecord> = Vec::new();
     for mut target in ordered_targets {
@@ -3756,7 +3801,7 @@ async fn rollback_create_targets_on_persist_failure(
     }
 
     let rollback_rcpts = deferred_sink
-        .map(|(deferred, _)| deferred.take_all())
+        .map(|(deferred, _)| deferred.seal_and_take_all())
         .unwrap_or_default();
 
     if state_committed {
@@ -3817,13 +3862,24 @@ async fn persist_create_records_and_flush(
     deferred_sink: Option<(&DeferredCliReceiptSink, &Arc<dyn ReceiptSink>)>,
 ) -> Result<(), HourglassError> {
     let staged = deferred_sink
-        .map(|(deferred, _)| deferred.take_all())
+        .map(|(deferred, _)| deferred.seal_and_take_all())
         .unwrap_or_default();
+
+    let already_settled_in_staged = |sid: &str| {
+        staged.iter().any(|r| {
+            r.outcome.ok
+                && r.operation == SandboxOperation::Destroy
+                && r.sandbox_id.as_deref() == Some(sid)
+        })
+    };
 
     let mut records_by_id: BTreeMap<String, PersistedSandboxRecord> = BTreeMap::new();
 
     for rcpt in staged.iter().filter(|r| !r.outcome.ok) {
         if let Some(ref sid) = rcpt.sandbox_id {
+            if already_settled_in_staged(sid) {
+                continue;
+            }
             if let Some(rec) =
                 build_retained_cleanup_record(router, req, &rcpt.provider, sid, Some(rcpt))
             {
@@ -3833,7 +3889,7 @@ async fn persist_create_records_and_flush(
     }
     if let Some(rcpt) = final_err.and_then(|e| e.receipt()) {
         if let Some(ref sid) = rcpt.sandbox_id {
-            if !records_by_id.contains_key(sid) {
+            if !records_by_id.contains_key(sid) && !already_settled_in_staged(sid) {
                 if let Some(rec) =
                     build_retained_cleanup_record(router, req, &rcpt.provider, sid, Some(rcpt))
                 {

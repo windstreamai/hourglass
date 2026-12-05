@@ -24,6 +24,10 @@ pub struct GpuRuntimeStateSnapshot {
     pub created_at_epoch_us: Option<u64>,
     #[serde(default)]
     pub settled_runtime_us: u64,
+    /// Frozen unpaid runtime in microseconds accrued prior to a background reaper or terminal
+    /// pause before a settlement receipt was emitted (`0` once settled).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub unbilled_carry_us: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl_secs: Option<u64>,
     #[serde(default = "default_gpu_runtime_active")]
@@ -36,6 +40,10 @@ pub struct GpuRuntimeStateSnapshot {
     /// confirmed by the provider (`true` by default; `false` only prior to Daytona's first CPU/RAM observation).
     #[serde(default = "default_gpu_runtime_active")]
     pub cpu_memory_confirmed: bool,
+}
+
+const fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }
 
 const fn default_gpu_runtime_active() -> bool {
@@ -136,6 +144,10 @@ pub trait SandboxProvider: Send + Sync {
     fn current_gpu_runtime_state(&self, _sandbox_id: &str) -> Option<GpuRuntimeStateSnapshot> {
         None
     }
+
+    /// Attaches a [`ReceiptSink`] used by background cleanup reapers and completed-cleanup session
+    /// pruning to durably emit final [`Receipt`]s for post-create orphan intervals.
+    fn attach_background_receipt_sink(&self, _sink: std::sync::Arc<dyn ReceiptSink>) {}
 
     /// Provisions a sandbox in `Command` or `Worker` mode according to `req.mode`.
     async fn create(

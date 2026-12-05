@@ -1385,6 +1385,7 @@ impl GpuRuntimeCursor {
         GpuRuntimeStateSnapshot {
             created_at_epoch_us: self.created_at_epoch_us,
             settled_runtime_us: self.settled_runtime_us,
+            unbilled_carry_us: 0,
             ttl_secs: self.ttl_secs,
             active: self.active,
             destroyed: self.destroyed,

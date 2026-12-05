@@ -168,6 +168,7 @@ impl SandboxRouter {
         let mut deduped = Vec::with_capacity(providers.len());
         let mut by_id = HashMap::with_capacity(providers.len());
         for provider in providers {
+            provider.attach_background_receipt_sink(Arc::clone(&sink));
             let id = provider.provider_id().to_string();
             if let Some(existing_idx) = deduped
                 .iter()

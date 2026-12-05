@@ -2585,6 +2585,7 @@ mod tests {
             GpuRuntimeStateSnapshot {
                 created_at_epoch_us: Some(crate::adapters::common::unix_now_us()),
                 settled_runtime_us: 0,
+                unbilled_carry_us: 0,
                 ttl_secs: Some(300),
                 active: true,
                 destroyed: false,
@@ -2647,6 +2648,7 @@ mod tests {
                     crate::adapters::common::unix_now_us().saturating_sub(2_000_000),
                 ),
                 settled_runtime_us: 0,
+                unbilled_carry_us: 0,
                 ttl_secs: Some(300),
                 active: true,
                 destroyed: false,
@@ -2702,6 +2704,7 @@ mod tests {
                     crate::adapters::common::unix_now_us().saturating_sub(25_000),
                 ),
                 settled_runtime_us: 0,
+                unbilled_carry_us: 0,
                 ttl_secs: Some(300),
                 active: true,
                 destroyed: false,
