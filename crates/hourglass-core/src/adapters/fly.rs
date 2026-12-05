@@ -1003,7 +1003,7 @@ impl FlyProvider {
             .or(timings.file_io_ms)
             .or(timings.drain_ms)
             .or(timings.teardown_ms);
-        let metered_ms = match (raw_ms, sandbox_id.as_deref(), operation) {
+        let (metered_ms, effective_resources) = match (raw_ms, sandbox_id.as_deref(), operation) {
             (
                 Some(ms),
                 Some(sid),
@@ -1012,15 +1012,28 @@ impl FlyProvider {
                 | SandboxOperation::ReadFile
                 | SandboxOperation::Drain
                 | SandboxOperation::Destroy,
-            ) => self.take_incremental_uptime_ms(sid, ms),
-            (Some(ms), _, _) => ms,
-            (None, _, _) => 0,
+            ) => self.take_incremental_uptime_ms(sid, ms, resources_spec),
+            (
+                None,
+                Some(sid),
+                SandboxOperation::Exec
+                | SandboxOperation::WriteFile
+                | SandboxOperation::ReadFile
+                | SandboxOperation::Drain
+                | SandboxOperation::Destroy,
+            ) => (
+                0,
+                self.current_sandbox_resources(sid)
+                    .unwrap_or_else(|| resources_spec.clone()),
+            ),
+            (Some(ms), _, _) => (ms, resources_spec.clone()),
+            (None, _, _) => (0, resources_spec.clone()),
         };
         let receipt = self.make_receipt(
             sandbox_id,
             mode,
             operation,
-            resources_spec,
+            &effective_resources,
             metered_ms,
             timings,
             err.to_receipt_outcome(),
@@ -1043,7 +1056,12 @@ impl FlyProvider {
         self.attach_failure_receipt(err, sandbox_id, mode, operation, resources_spec, timings)
     }
 
-    fn take_incremental_uptime_ms(&self, sandbox_id: &str, fallback_ms: u64) -> u64 {
+    fn take_incremental_uptime_ms(
+        &self,
+        sandbox_id: &str,
+        fallback_ms: u64,
+        fallback_resources: &ResourceSpec,
+    ) -> (u64, ResourceSpec) {
         let now = Instant::now();
         if self
             .destroyed_sessions
@@ -1051,7 +1069,7 @@ impl FlyProvider {
             .ok()
             .is_some_and(|d| d.contains_key(sandbox_id))
         {
-            return 0;
+            return (0, fallback_resources.clone());
         }
         if let Ok(mut guard) = self.sessions.write() {
             if self
@@ -1060,13 +1078,14 @@ impl FlyProvider {
                 .ok()
                 .is_some_and(|d| d.contains_key(sandbox_id))
             {
-                return 0;
+                return (0, fallback_resources.clone());
             }
             if let Some(session) = guard.get_mut(sandbox_id) {
-                return session.settle_without_reopen(now);
+                let delta = session.settle_without_reopen(now);
+                return (delta, session.resources.clone());
             }
         }
-        fallback_ms.max(1)
+        (fallback_ms.max(1), fallback_resources.clone())
     }
 
     fn settle_active_op_uptime_ms(
@@ -1075,7 +1094,8 @@ impl FlyProvider {
         op_started_at: Instant,
         op_generation: u64,
         fallback_ms: u64,
-    ) -> u64 {
+        fallback_resources: &ResourceSpec,
+    ) -> (u64, ResourceSpec) {
         let now = Instant::now();
         if self
             .destroyed_sessions
@@ -1083,7 +1103,7 @@ impl FlyProvider {
             .ok()
             .is_some_and(|d| d.contains_key(sandbox_id))
         {
-            return 0;
+            return (0, fallback_resources.clone());
         }
         if let Ok(mut guard) = self.sessions.write() {
             if self
@@ -1092,13 +1112,14 @@ impl FlyProvider {
                 .ok()
                 .is_some_and(|d| d.contains_key(sandbox_id))
             {
-                return 0;
+                return (0, fallback_resources.clone());
             }
             if let Some(session) = guard.get_mut(sandbox_id) {
-                return session.settle_active_exec_success(op_started_at, op_generation, now);
+                let delta = session.settle_active_exec_success(op_started_at, op_generation, now);
+                return (delta, session.resources.clone());
             }
         }
-        fallback_ms.max(1)
+        (fallback_ms.max(1), fallback_resources.clone())
     }
 
     async fn resolve_session_machine_id(
@@ -2617,8 +2638,13 @@ impl SandboxProvider for FlyProvider {
         };
 
         let exec_ms = elapsed_ms_at_least_one(started_at, Instant::now());
-        let metered_ms =
-            self.settle_active_op_uptime_ms(sandbox_id, started_at, session.generation, exec_ms);
+        let (metered_ms, settled_resources) = self.settle_active_op_uptime_ms(
+            sandbox_id,
+            started_at,
+            session.generation,
+            exec_ms,
+            &session.resources,
+        );
 
         let stdout = decode_exec_stream_field(wire.stdout_b64, wire.stdout);
         let stderr = decode_exec_stream_field(wire.stderr_b64, wire.stderr);
@@ -2633,7 +2659,7 @@ impl SandboxProvider for FlyProvider {
             Some(sandbox_id.to_string()),
             WorkloadMode::Command,
             SandboxOperation::Exec,
-            &session.resources,
+            &settled_resources,
             metered_ms,
             ReceiptTimings {
                 exec_ms: Some(exec_ms),
@@ -2748,13 +2774,18 @@ impl SandboxProvider for FlyProvider {
             ));
         }
 
-        let metered_ms =
-            self.settle_active_op_uptime_ms(sandbox_id, started_at, session.generation, file_io_ms);
+        let (metered_ms, settled_resources) = self.settle_active_op_uptime_ms(
+            sandbox_id,
+            started_at,
+            session.generation,
+            file_io_ms,
+            &session.resources,
+        );
         let receipt = self.make_receipt(
             Some(sandbox_id.to_string()),
             WorkloadMode::Command,
             SandboxOperation::WriteFile,
-            &session.resources,
+            &settled_resources,
             metered_ms,
             ReceiptTimings {
                 file_io_ms: Some(file_io_ms),
@@ -2891,8 +2922,13 @@ impl SandboxProvider for FlyProvider {
             )
         })?;
 
-        let metered_ms =
-            self.settle_active_op_uptime_ms(sandbox_id, started_at, session.generation, file_io_ms);
+        let (metered_ms, settled_resources) = self.settle_active_op_uptime_ms(
+            sandbox_id,
+            started_at,
+            session.generation,
+            file_io_ms,
+            &session.resources,
+        );
         let response = FileReadResponse {
             path: path.to_string(),
             contents,
@@ -2901,7 +2937,7 @@ impl SandboxProvider for FlyProvider {
             Some(sandbox_id.to_string()),
             WorkloadMode::Command,
             SandboxOperation::ReadFile,
-            &session.resources,
+            &settled_resources,
             metered_ms,
             ReceiptTimings {
                 file_io_ms: Some(file_io_ms),
@@ -6827,21 +6863,25 @@ mod tests {
             .mount(&server)
             .await;
 
+        let get_guest = Arc::new(Mutex::new(json!({
+            "cpus": 4,
+            "memory_mb": 16384,
+            "gpus": 2,
+            "gpu_kind": "a10"
+        })));
+        let get_guest_hook = Arc::clone(&get_guest);
         Mock::given(method("GET"))
             .and(path("/v1/apps/hg-overlap-app/machines/fly_overlap_m1"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "id": "fly_overlap_m1",
-                "state": "started",
-                "config": {
-                    "guest": {
-                        "cpus": 4,
-                        "memory_mb": 16384,
-                        "gpus": 2,
-                        "gpu_kind": "a10"
-                    }
-                },
-                "events": []
-            })))
+            .respond_with(move |_req: &WireRequest| {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "id": "fly_overlap_m1",
+                    "state": "started",
+                    "config": {
+                        "guest": get_guest_hook.lock().unwrap().clone()
+                    },
+                    "events": []
+                }))
+            })
             .mount(&server)
             .await;
 
@@ -6910,6 +6950,47 @@ mod tests {
             "overlapping status + exec must not double-count GPU-seconds: st={st_gpu} + ex={ex_gpu} vs 2*wall={}",
             2.0 * wall_secs
         );
+
+        // 1b. Start a 120ms `exec` while `status` midway observes `gpus: 0`: `status` settles the
+        //     pre-resize 2x A10G interval, and the completing `exec` MUST bill its post-status
+        //     remainder under the updated CPU-only allocation (`gpu_model: None`, `gpu_seconds: None`)!
+        *get_guest.lock().unwrap() = json!({
+            "cpus": 4,
+            "memory_mb": 16384,
+            "gpus": 0
+        });
+        let wait_resize = exec_entered.notified();
+        let fly_exec_resize = Arc::clone(&fly);
+        let sid_resize = sbx_id.clone();
+        let exec_resize_fut = tokio::spawn(async move {
+            fly_exec_resize
+                .exec(&sid_resize, &ExecRequest::new(["echo", "resized"]))
+                .await
+        });
+        wait_resize.await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let st_resize = fly.status(&sbx_id).await.expect("mid-exec resize status");
+        assert_eq!(
+            st_resize.receipt.resources.gpu_model.as_deref(),
+            Some("A10G"),
+            "status settles pre-resize A10G interval"
+        );
+        let exec_resized = exec_resize_fut.await.unwrap().expect("exec across resize");
+        assert_eq!(
+            exec_resized.receipt.resources.gpu_model, None,
+            "post-status exec remainder must use updated CPU-only resources rather than stale A10G"
+        );
+        assert_eq!(exec_resized.receipt.resources.gpu_count, None);
+        assert_eq!(exec_resized.receipt.resources.gpu_seconds, None);
+
+        // Restore 2x A10G via `status` before testing concurrent `destroy`.
+        *get_guest.lock().unwrap() = json!({
+            "cpus": 4,
+            "memory_mb": 16384,
+            "gpus": 2,
+            "gpu_kind": "a10"
+        });
+        fly.status(&sbx_id).await.expect("restore 2x A10G");
 
         // 2. Start a second 120ms `exec`, complete `destroy` while `exec` is in flight: when `exec`
         //    completes after `destroy`, its settlement against the destroyed tombstone MUST be 0!
