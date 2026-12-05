@@ -1109,11 +1109,7 @@ fn enrich_gateway_stream_error_receipt(
         );
     };
 
-    let timing_exec_ms = ex
-        .timings
-        .exec_ms
-        .map(|ms| ms.max(elapsed_exec_ms))
-        .unwrap_or(elapsed_exec_ms);
+    let timing_exec_ms = ex.timings.exec_ms.unwrap_or(elapsed_exec_ms);
 
     // When the adapter already attached `timings.exec_ms` (e.g. Modal pre-header 502 on an
     // already-stopped sandbox where `vcpu_seconds == 0.0` while `exec_ms > 0`), preserve the

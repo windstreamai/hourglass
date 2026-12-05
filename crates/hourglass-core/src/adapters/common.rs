@@ -1401,6 +1401,26 @@ impl GpuRuntimeCursor {
         self.generation
     }
 
+    pub(crate) const fn is_active(&self) -> bool {
+        self.active && !self.destroyed
+    }
+
+    pub(crate) const fn ttl_ms(&self) -> Option<u64> {
+        match self.ttl_secs {
+            Some(secs) if secs > 0 => Some(secs.saturating_mul(1_000)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn elapsed_since_created_ms(&mut self, now: Instant) -> Option<u64> {
+        let created_us = self.created_at_epoch_us?;
+        let mut elapsed_us = self.now_epoch_us(now).saturating_sub(created_us);
+        if let Some(cap_us) = self.ttl_us() {
+            elapsed_us = elapsed_us.min(cap_us);
+        }
+        Some(elapsed_us / 1_000)
+    }
+
     fn ttl_us(&self) -> Option<u64> {
         self.ttl_secs
             .filter(|&s| s > 0)

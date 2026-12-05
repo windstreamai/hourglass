@@ -1428,7 +1428,12 @@ impl FlyProvider {
             {
                 let evict_key = guard
                     .iter()
-                    .find(|(_, s)| s.cleanup_only && s.runtime_stopped_at.is_some())
+                    .find(|(_, s)| s.cleanup_only && s.reaper_confirmed)
+                    .or_else(|| {
+                        guard
+                            .iter()
+                            .find(|(_, s)| s.cleanup_only && s.runtime_stopped_at.is_some())
+                    })
                     .or_else(|| guard.iter().find(|(_, s)| s.cleanup_only))
                     .map(|(k, _)| k.clone());
                 if let Some(evict) = evict_key {
@@ -1488,7 +1493,7 @@ impl FlyProvider {
                 let state = sessions.read().ok().and_then(|g| {
                     g.get(&sid)
                         .filter(|s| s.cleanup_only && s.cleanup_nonce == Some(nonce))
-                        .map(|s| (s.runtime_stopped_at.is_some(), s.machine_id.clone()))
+                        .map(|s| (s.reaper_confirmed, s.machine_id.clone()))
                 });
                 let Some((mut machine_done, cached_mid)) = state else {
                     return;
@@ -7151,5 +7156,81 @@ mod tests {
         let del_after_stop = fly.destroy(&sbx_id).await.expect("destroy stopped VM");
         assert_eq!(del_after_stop.receipt.resources.gpu_seconds, Some(0.0));
         assert_eq!(del_after_stop.receipt.resources.vcpu_seconds, 0.0);
+
+        // Part 3: Shared-app `cleanup_only` reaper MUST keep retrying machine deletion even after
+        // `status()` observes `"stopped"` (setting `runtime_stopped_at` without `reaper_confirmed`)!
+        let shared_reap_srv = MockServer::start().await;
+        let shared_del_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        Mock::given(method("POST"))
+            .and(wiremock::matchers::path("/v1/apps/hg-shared-reap/machines"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "fly_reap_stopped_01",
+                "state": "created"
+            })))
+            .mount(&shared_reap_srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(wiremock::matchers::path(
+                "/v1/apps/hg-shared-reap/machines/fly_reap_stopped_01/wait",
+            ))
+            .respond_with(ResponseTemplate::new(504).set_body_string("wait timed out"))
+            .mount(&shared_reap_srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(wiremock::matchers::path(
+                "/v1/apps/hg-shared-reap/machines/fly_reap_stopped_01",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "fly_reap_stopped_01",
+                "state": "stopped",
+                "events": []
+            })))
+            .mount(&shared_reap_srv)
+            .await;
+        let del_cnt_hook = Arc::clone(&shared_del_calls);
+        Mock::given(method("DELETE"))
+            .and(wiremock::matchers::path(
+                "/v1/apps/hg-shared-reap/machines/fly_reap_stopped_01",
+            ))
+            .respond_with(move |_req: &Request| {
+                let n = del_cnt_hook.fetch_add(1, Ordering::SeqCst) + 1;
+                if n <= 3 {
+                    ResponseTemplate::new(503)
+                } else {
+                    ResponseTemplate::new(200).set_body_json(json!({ "ok": true }))
+                }
+            })
+            .mount(&shared_reap_srv)
+            .await;
+
+        let shared_fly = make_fly_provider(
+            &shared_reap_srv.uri(),
+            TEST_FLY_CTRL_TOKEN,
+            Some("hg-shared-reap"),
+        )
+        .with_gpu_enabled(true);
+        let shared_err = shared_fly.create(&gpu_req).await.unwrap_err();
+        let shared_orphan_id = shared_err
+            .receipt()
+            .and_then(|r| r.sandbox_id.clone())
+            .unwrap();
+        assert_eq!(shared_del_calls.load(Ordering::SeqCst), 3);
+
+        // Poll `status()` BEFORE the 500ms reaper fires: `status()` sees `"stopped"` and closes
+        // `runtime_stopped_at`, yet `reaper_confirmed` remains `false` so the reaper still deletes!
+        let st_orphan = shared_fly.status(&shared_orphan_id).await.unwrap();
+        assert_eq!(st_orphan.data.state, SandboxState::Stopped);
+        assert!(
+            !shared_fly
+                .current_gpu_runtime_state(&shared_orphan_id)
+                .unwrap()
+                .active
+        );
+
+        tokio::time::sleep(Duration::from_millis(620)).await;
+        assert!(
+            shared_del_calls.load(Ordering::SeqCst) >= 4,
+            "background reaper must still delete shared-app machine after status() observed stopped"
+        );
     }
 }

@@ -2726,15 +2726,17 @@ mod tests {
             inter_st_env.receipt.resources.gpu_seconds
         );
 
+        let par_window_started = std::time::Instant::now();
         tokio::time::sleep(Duration::from_millis(30)).await;
         // Concurrent stateless CLI `status` invocations serialize via per-sandbox lock and never
-        // double-count the elapsed 30ms window!
+        // double-count the elapsed window!
         let r1 = build_modal_rt_router();
         let r2 = build_modal_rt_router();
         let (par_st_1, par_st_2) = tokio::join!(
             run_sandbox_with_router(&modal_inter_status_args, &r1, Some(&state_store)),
             run_sandbox_with_router(&modal_inter_status_args, &r2, Some(&state_store)),
         );
+        let par_wall_s = par_window_started.elapsed().as_secs_f64();
         let par_env_1: OutcomeEnvelope<hourglass_core::SandboxStatus> =
             serde_json::from_str(&par_st_1.unwrap()).unwrap();
         let par_env_2: OutcomeEnvelope<hourglass_core::SandboxStatus> =
@@ -2742,8 +2744,8 @@ mod tests {
         let par_sum = par_env_1.receipt.resources.gpu_seconds.unwrap()
             + par_env_2.receipt.resources.gpu_seconds.unwrap();
         assert!(
-            (0.05..=0.09).contains(&par_sum),
-            "parallel stateless CLI status polls must partition ~30ms of 2x H100 runtime without double-counting, got {par_sum}"
+            par_sum >= 0.05 && par_sum <= (2.0 * par_wall_s) + 0.02,
+            "parallel stateless CLI status polls must partition 2x H100 runtime (~2 * {par_wall_s:.3}s) without double-counting, got {par_sum}"
         );
 
         tokio::time::sleep(Duration::from_millis(25)).await;

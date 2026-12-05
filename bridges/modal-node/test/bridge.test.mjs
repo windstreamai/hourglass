@@ -558,3 +558,89 @@ test("Modal bridge getStatus never regresses stopped->running when an older in-f
   assert.equal(staleStatus.status, "stopped");
   assert.equal(staleStatus.exit_code, 0);
 });
+
+test("modal-node bridge distinguishes mid-exec sandbox termination from already-stopped exec", async () => {
+  let resolveSandboxWait;
+  let sandboxExitCode = null;
+  const modalClient = {
+    apps: { async fromName() { return { appId: "ap_exec_stop" }; } },
+    images: { fromRegistry(t) { return { t }; } },
+    sandboxes: {
+      async create() {
+        return {
+          sandboxId: "sb-modal-mid-exec-stop",
+          async exec() {
+            if (sandboxExitCode !== null) {
+              throw new Error("sandbox already terminated");
+            }
+            return {
+              stdout: { async readText() { return ""; } },
+              stderr: { async readText() { return ""; } },
+              async wait() {
+                await new Promise((r) => setTimeout(r, 75));
+                sandboxExitCode = 137;
+                resolveSandboxWait?.(137);
+                throw new Error("sandbox terminated during exec");
+              },
+            };
+          },
+          async terminate() {},
+          async poll() { return sandboxExitCode; },
+          async wait() {
+            return new Promise((r) => {
+              resolveSandboxWait = r;
+            });
+          },
+          detach() {},
+        };
+      },
+    },
+  };
+  const driver = createModalBridgeDriver({ modalClient });
+  const server = createModalBridgeHttpServer({ driver, apiKey: TEST_BRIDGE_KEY });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    const createRes = await fetch(`${base}/v1/sandbox`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${TEST_BRIDGE_KEY}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ mode: "command", gpu: "H100" }),
+    });
+    const created = await createRes.json();
+
+    // 1. Mid-exec termination (~75ms): reports `sandbox_stopped: true` AND `exec_ms >= 60`!
+    const midStopRes = await fetch(`${base}/v1/sandbox/${created.id}/exec`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${TEST_BRIDGE_KEY}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ argv: ["sleep", "10"] }),
+    });
+    assert.equal(midStopRes.status, 502);
+    const midStopBody = await midStopRes.json();
+    assert.equal(midStopBody.sandbox_stopped, true);
+    assert.ok(midStopBody.exec_ms >= 60, `expected exec_ms >= 60, got ${midStopBody.exec_ms}`);
+    assert.ok(midStopBody.active_duration_ms >= midStopBody.exec_ms);
+
+    // 2. Subsequent exec on the already-stopped sandbox reports `exec_ms: 0`!
+    const postStopRes = await fetch(`${base}/v1/sandbox/${created.id}/exec`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${TEST_BRIDGE_KEY}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ argv: ["echo", "dead"] }),
+    });
+    assert.equal(postStopRes.status, 502);
+    const postStopBody = await postStopRes.json();
+    assert.equal(postStopBody.sandbox_stopped, true);
+    assert.equal(postStopBody.exec_ms, 0);
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
+});

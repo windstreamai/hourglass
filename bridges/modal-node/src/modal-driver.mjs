@@ -232,23 +232,49 @@ export function createModalBridgeDriver({
     if (!Array.isArray(body.argv) || body.argv.length === 0 || !body.argv[0]) {
       throw new BridgeHttpError(400, "invalid_request", "exec");
     }
+    const preExecStopped = Number.isInteger(entry.exitCode) || entry.stoppedAt !== null;
     const started = performance.now();
-    const proc = await entry.sb.exec(body.argv.map(String), {
-      workdir: typeof body.cwd === "string" && body.cwd.length > 0 ? body.cwd : undefined,
-      env: body.env && typeof body.env === "object" ? body.env : undefined,
-      timeoutMs: Number(body.timeout_ms) > 0 ? Number(body.timeout_ms) : undefined,
-    });
-    const [stdoutText, stderrText, exitCode] = await Promise.all([
-      proc.stdout.readText(),
-      proc.stderr.readText(),
-      proc.wait(),
-    ]);
-    return {
-      exit_code: exitCode,
-      stdout_b64: Buffer.from(stdoutText, "utf8").toString("base64"),
-      stderr_b64: Buffer.from(stderrText, "utf8").toString("base64"),
-      exec_ms: Math.max(1, Math.round(performance.now() - started)),
-    };
+    let procSpawned = false;
+    try {
+      const proc = await entry.sb.exec(body.argv.map(String), {
+        workdir: typeof body.cwd === "string" && body.cwd.length > 0 ? body.cwd : undefined,
+        env: body.env && typeof body.env === "object" ? body.env : undefined,
+        timeoutMs: Number(body.timeout_ms) > 0 ? Number(body.timeout_ms) : undefined,
+      });
+      procSpawned = true;
+      const [stdoutText, stderrText, exitCode] = await Promise.all([
+        proc.stdout.readText(),
+        proc.stderr.readText(),
+        proc.wait(),
+      ]);
+      return {
+        exit_code: exitCode,
+        stdout_b64: Buffer.from(stdoutText, "utf8").toString("base64"),
+        stderr_b64: Buffer.from(stderrText, "utf8").toString("base64"),
+        exec_ms: Math.max(1, Math.round(performance.now() - started)),
+      };
+    } catch (err) {
+      let executedMs = 0;
+      if (!preExecStopped && (procSpawned || (entry.stoppedAt !== null && entry.stoppedAt > started))) {
+        try {
+          await observeStoppedDurationMs(id);
+        } catch {
+          // Best-effort stop probe only.
+        }
+        const lifetimeEnd = entry.createdAt + entry.ttlMs;
+        const stopBound =
+          entry.stoppedAt !== null
+            ? Math.min(entry.stoppedAt, lifetimeEnd)
+            : Math.min(performance.now(), lifetimeEnd);
+        if (stopBound > started) {
+          executedMs = Math.max(1, Math.round(stopBound - started));
+        }
+      }
+      if (err && typeof err === "object") {
+        err.hgExecDurationMs = executedMs;
+      }
+      throw err;
+    }
   }
 
   async function writeFile(id, workspacePath, rawBuffer) {
@@ -568,12 +594,16 @@ export function createModalBridgeRequestListener({ driver, apiKey }) {
           // Best-effort stop probe only.
         }
       }
+      const execMeta = Number.isInteger(err?.hgExecDurationMs)
+        ? { exec_ms: err.hgExecDurationMs }
+        : {};
       if (err instanceof BridgeHttpError) {
         sendJson(res, err.status, {
           error: err.code,
           failure_code: err.code,
           diagnostic_step: err.step,
           ...stoppedMeta,
+          ...execMeta,
         });
         return;
       }
@@ -590,6 +620,7 @@ export function createModalBridgeRequestListener({ driver, apiKey }) {
         failure_code: "provider_5xx",
         diagnostic_step: step,
         ...stoppedMeta,
+        ...execMeta,
       });
     }
   };

@@ -422,6 +422,7 @@ pub struct PersistedSandboxRecord {
 #[derive(Debug)]
 pub struct SandboxFileLockGuard {
     _file: fs::File,
+    _secondary: Option<fs::File>,
 }
 
 /// Canonical destination identity for durable outbox entries so multiple ledgers sharing a parent
@@ -671,6 +672,16 @@ impl CliSandboxStateStore {
         if all_pending.is_empty() {
             return Ok(());
         }
+        let mut seen_jsonl_ids = match self
+            .destination
+            .as_ref()
+            .and_then(|d| d.jsonl.as_deref())
+            .filter(|_| ledger.jsonl_sink().is_some())
+        {
+            Some(jp) => Some(normalize_jsonl_file_and_collect_ids(Path::new(jp))?),
+            None => None,
+        };
+        let mut needs_post_dedup = false;
         let mut flushed_ids = Vec::new();
         let mut first_err: Option<HourglassError> = None;
         for entry in &all_pending {
@@ -686,8 +697,27 @@ impl CliSandboxStateStore {
             if !exact_match && !sqlite_only_view_of_dual_sink {
                 continue;
             }
+            let already_in_sqlite = self.destination_sqlite_contains(&entry.receipt);
+            let already_in_jsonl = match (&seen_jsonl_ids, exact_match) {
+                (Some(ids), true) => ids.contains(&entry.receipt.receipt_id),
+                (None, true) => self
+                    .destination
+                    .as_ref()
+                    .and_then(|d| d.jsonl.as_ref())
+                    .is_none(),
+                _ => false,
+            };
+            if exact_match && already_in_sqlite && already_in_jsonl {
+                flushed_ids.push(entry.receipt.receipt_id.clone());
+                continue;
+            }
             match ledger.record_receipt(&entry.receipt) {
                 Ok(()) => {
+                    if let Some(ref mut ids) = seen_jsonl_ids {
+                        if !ids.insert(entry.receipt.receipt_id.clone()) {
+                            needs_post_dedup = true;
+                        }
+                    }
                     if exact_match {
                         flushed_ids.push(entry.receipt.receipt_id.clone());
                     }
@@ -698,13 +728,43 @@ impl CliSandboxStateStore {
                 }
             }
         }
+        if needs_post_dedup {
+            if let Some(jp) = self.destination.as_ref().and_then(|d| d.jsonl.as_deref()) {
+                normalize_jsonl_file_and_collect_ids(Path::new(jp))?;
+            }
+        }
         if !flushed_ids.is_empty() {
-            let _ = self.ack_flushed_receipts(&flushed_ids);
+            self.ack_flushed_receipts(&flushed_ids)?;
         }
         match first_err {
             Some(err) => Err(err),
             None => Ok(()),
         }
+    }
+
+    fn destination_sqlite_contains(&self, rcpt: &Receipt) -> bool {
+        let Some(dest) = &self.destination else {
+            return false;
+        };
+        let ledger_path = Path::new(&dest.ledger);
+        if !ledger_path.exists() {
+            return false;
+        }
+        let Ok(ledger) = LocalLedgerSink::open(ledger_path) else {
+            return false;
+        };
+        let mut filter = hourglass_core::telemetry::ReceiptFilter::new()
+            .with_provider(rcpt.provider.clone())
+            .with_mode(rcpt.mode)
+            .with_measurement_vantage(rcpt.measurement_vantage)
+            .with_operation(rcpt.operation);
+        if let Some(ref sid) = rcpt.sandbox_id {
+            filter = filter.with_sandbox_id(sid.clone());
+        }
+        ledger
+            .list_receipts(&filter)
+            .map(|rows| rows.into_iter().any(|r| r.receipt_id == rcpt.receipt_id))
+            .unwrap_or(false)
     }
 
     /// Acquires an exclusive cross-process OS advisory lock for `sandbox_id` so overlapping CLI
@@ -721,23 +781,52 @@ impl CliSandboxStateStore {
         self.acquire_lock_file(&lock_path).await.map(Some)
     }
 
-    fn outbox_lock_path(&self) -> PathBuf {
+    fn outbox_lock_paths(&self) -> (PathBuf, Option<PathBuf>) {
         let key = self
             .destination
             .as_ref()
             .map(|d| d.ledger.as_bytes())
             .unwrap_or(b"__default__");
         let digest = sha256_hex(key);
-        self.locks_dir().join(format!("outbox_{digest}.lock"))
+        let ledger_lock = self.locks_dir().join(format!("outbox_{digest}.lock"));
+        let jsonl_lock = self
+            .destination
+            .as_ref()
+            .and_then(|d| d.jsonl.as_deref())
+            .map(|jp| {
+                let j_digest = sha256_hex(jp.as_bytes());
+                self.locks_dir().join(format!("jsonl_{j_digest}.lock"))
+            });
+        (ledger_lock, jsonl_lock)
     }
 
     async fn lock_outbox_delivery(&self) -> Result<SandboxFileLockGuard, HourglassError> {
-        let lock_path = self.outbox_lock_path();
-        self.acquire_lock_file(&lock_path).await
+        let (ledger_lock, jsonl_lock) = self.outbox_lock_paths();
+        let primary = self.acquire_lock_file(&ledger_lock).await?;
+        let secondary = match jsonl_lock {
+            Some(jp_lock) => Some(self.acquire_lock_file(&jp_lock).await?._file),
+            None => None,
+        };
+        Ok(SandboxFileLockGuard {
+            _file: primary._file,
+            _secondary: secondary,
+        })
     }
 
     fn acquire_outbox_lock_blocking(&self) -> Result<SandboxFileLockGuard, HourglassError> {
-        let lock_path = self.outbox_lock_path();
+        let (ledger_lock, jsonl_lock) = self.outbox_lock_paths();
+        let primary = Self::open_and_lock_blocking(&ledger_lock)?;
+        let secondary = match jsonl_lock {
+            Some(jp_lock) => Some(Self::open_and_lock_blocking(&jp_lock)?),
+            None => None,
+        };
+        Ok(SandboxFileLockGuard {
+            _file: primary,
+            _secondary: secondary,
+        })
+    }
+
+    fn open_and_lock_blocking(lock_path: &Path) -> Result<fs::File, HourglassError> {
         if let Some(parent) = lock_path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)
@@ -749,11 +838,11 @@ impl CliSandboxStateStore {
             .read(true)
             .write(true)
             .truncate(false)
-            .open(&lock_path)
+            .open(lock_path)
             .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
         file.lock()
             .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
-        Ok(SandboxFileLockGuard { _file: file })
+        Ok(file)
     }
 
     fn locks_dir(&self) -> PathBuf {
@@ -783,7 +872,12 @@ impl CliSandboxStateStore {
             .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
         loop {
             match file.try_lock() {
-                Ok(()) => return Ok(SandboxFileLockGuard { _file: file }),
+                Ok(()) => {
+                    return Ok(SandboxFileLockGuard {
+                        _file: file,
+                        _secondary: None,
+                    })
+                }
                 Err(fs::TryLockError::WouldBlock) => {
                     tokio::time::sleep(Duration::from_millis(2)).await;
                 }
@@ -796,22 +890,11 @@ impl CliSandboxStateStore {
 
     fn acquire_store_lock_blocking(&self) -> Result<SandboxFileLockGuard, HourglassError> {
         let lock_path = self.locks_dir().join("_store.lock");
-        if let Some(parent) = lock_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
-                    .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
-            }
-        }
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)
-            .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
-        file.lock()
-            .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
-        Ok(SandboxFileLockGuard { _file: file })
+        let file = Self::open_and_lock_blocking(&lock_path)?;
+        Ok(SandboxFileLockGuard {
+            _file: file,
+            _secondary: None,
+        })
     }
 
     fn validate_record(record: &PersistedSandboxRecord) -> Result<(), HourglassError> {
@@ -3005,6 +3088,93 @@ fn reconcile_target<T>(
     }
 }
 
+fn normalize_jsonl_file_and_collect_ids(
+    path: &Path,
+) -> Result<std::collections::HashSet<String>, HourglassError> {
+    use std::io::Write as _;
+
+    if !path.exists() {
+        return Ok(std::collections::HashSet::new());
+    }
+    let raw_bytes =
+        fs::read(path).map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+    if raw_bytes.is_empty() {
+        return Ok(std::collections::HashSet::new());
+    }
+    let ends_with_newline = raw_bytes.last() == Some(&b'\n');
+    let raw_segments: Vec<&[u8]> = raw_bytes.split(|&b| b == b'\n').collect();
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut kept_lines: Vec<&[u8]> = Vec::with_capacity(raw_segments.len());
+    let mut needs_rewrite = !ends_with_newline;
+
+    for (idx, seg) in raw_segments.iter().enumerate() {
+        let is_last = idx + 1 == raw_segments.len();
+        let trimmed = seg.strip_suffix(b"\r").unwrap_or(seg);
+        if trimmed.iter().all(u8::is_ascii_whitespace) {
+            if !is_last || !trimmed.is_empty() {
+                needs_rewrite = true;
+            }
+            continue;
+        }
+        let parsed: Result<serde_json::Value, _> = serde_json::from_slice(trimmed);
+        let val = match parsed {
+            Ok(v) => v,
+            Err(_) if is_last && !ends_with_newline => {
+                // Drop an incomplete trailing fragment left by a crash mid-append.
+                needs_rewrite = true;
+                continue;
+            }
+            Err(_) => {
+                return Err(HourglassError::telemetry(FailureCode::InternalError));
+            }
+        };
+        let Some(rid) = val
+            .get("receipt_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(HourglassError::telemetry(FailureCode::InternalError));
+        };
+        if seen_ids.insert(rid.to_string()) {
+            kept_lines.push(trimmed);
+        } else {
+            needs_rewrite = true;
+        }
+    }
+
+    if needs_rewrite {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let stem = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("receipts.jsonl");
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp_path = parent.join(format!(".{stem}.dedup.{}.{nonce}.tmp", std::process::id()));
+        let write_res = (|| -> std::io::Result<()> {
+            let mut tmp_file = fs::File::create(&tmp_path)?;
+            for line in &kept_lines {
+                tmp_file.write_all(line)?;
+                tmp_file.write_all(b"\n")?;
+            }
+            tmp_file.sync_all()?;
+            fs::rename(&tmp_path, path)?;
+            Ok(())
+        })();
+        if write_res.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(HourglassError::telemetry(FailureCode::InternalError));
+        }
+    }
+
+    Ok(seen_ids)
+}
+
 async fn flush_outbox_slice(
     store: Option<&CliSandboxStateStore>,
     real_sink: &Arc<dyn ReceiptSink>,
@@ -3013,15 +3183,49 @@ async fn flush_outbox_slice(
     if receipts.is_empty() {
         return Ok(());
     }
+    let mut seen_jsonl_ids = match store
+        .and_then(|st| st.destination.as_ref())
+        .and_then(|d| d.jsonl.as_deref())
+    {
+        Some(jp) => Some(normalize_jsonl_file_and_collect_ids(Path::new(jp))?),
+        None => None,
+    };
+    let mut needs_post_dedup = false;
     let mut flushed_ids = Vec::with_capacity(receipts.len());
     let mut first_err: Option<HourglassError> = None;
     for rcpt in receipts {
+        if let Some(st) = store {
+            let already_in_sqlite = st.destination_sqlite_contains(rcpt);
+            let already_in_jsonl = match &seen_jsonl_ids {
+                Some(ids) => ids.contains(&rcpt.receipt_id),
+                None => true,
+            };
+            if already_in_sqlite && already_in_jsonl {
+                flushed_ids.push(rcpt.receipt_id.clone());
+                continue;
+            }
+        }
         match real_sink.emit(rcpt).await {
-            Ok(()) => flushed_ids.push(rcpt.receipt_id.clone()),
+            Ok(()) => {
+                if let Some(ref mut ids) = seen_jsonl_ids {
+                    if !ids.insert(rcpt.receipt_id.clone()) {
+                        needs_post_dedup = true;
+                    }
+                }
+                flushed_ids.push(rcpt.receipt_id.clone());
+            }
             Err(err) => {
                 first_err = Some(err);
                 break;
             }
+        }
+    }
+    if needs_post_dedup {
+        if let Some(jp) = store
+            .and_then(|st| st.destination.as_ref())
+            .and_then(|d| d.jsonl.as_deref())
+        {
+            normalize_jsonl_file_and_collect_ids(Path::new(jp))?;
         }
     }
     if let Some(st) = store {
@@ -5678,6 +5882,48 @@ mod tests {
             2,
             "concurrent outbox flushes must never duplicate JSONL receipts, got {} lines",
             jsonl_lines.len()
+        );
+
+        // 6. Crash / unacknowledged-delivery recovery: if a process delivered `rcpts_a[..2]` to
+        //    SQLite + `mirror.jsonl` (and even left a partial unterminated JSON tail fragment)
+        //    before `ack_flushed_receipts` persisted, re-running `flush_store_outbox` AND
+        //    `replay_pending_receipts_into_ledger` MUST remain strictly idempotent (2 lines, not 4)!
+        {
+            use std::io::Write as _;
+            let mut f = fs::OpenOptions::new()
+                .append(true)
+                .open(&jsonl_path)
+                .unwrap();
+            f.write_all(b"{\"receipt_id\":\"partial_crash_tail")
+                .unwrap();
+        }
+        store_dual_1
+            .commit_mutation_and_stage_receipts(StoreMutation::None, &rcpts_a[..2])
+            .expect("re-stage already-delivered receipts simulating pre-ack crash");
+        flush_store_outbox(&store_dual_1, &dual_sink)
+            .await
+            .expect("idempotent outbox replay after pre-ack crash");
+        assert!(store_dual_1.pending_receipts_checked().unwrap().is_empty());
+
+        store_dual_1
+            .commit_mutation_and_stage_receipts(StoreMutation::None, &rcpts_a[..2])
+            .expect("re-stage for stats replay idempotency");
+        store_dual_1
+            .replay_pending_receipts_into_ledger(&dual_ledger)
+            .expect("idempotent stats replay into dual ledger");
+        assert!(store_dual_1.pending_receipts_checked().unwrap().is_empty());
+
+        let post_crash_lines: Vec<_> = fs::read_to_string(&jsonl_path)
+            .expect("read mirror.jsonl after crash replay")
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            post_crash_lines.len(),
+            2,
+            "outbox replay after pre-ack crash must keep strictly 1 JSONL copy per receipt_id, got {} lines",
+            post_crash_lines.len()
         );
     }
 

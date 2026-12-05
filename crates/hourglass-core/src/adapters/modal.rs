@@ -304,6 +304,7 @@ impl ModalProvider {
             ));
         }
 
+        let pre_exec_origin = self.capture_pre_exec_origin(sandbox_id);
         let started = std::time::Instant::now();
         let response = match builder.send().await {
             Ok(resp) => resp,
@@ -329,6 +330,8 @@ impl ModalProvider {
                     op_generation,
                     elapsed_ms,
                     stopped_ms,
+                    None,
+                    pre_exec_origin,
                 ));
             }
         };
@@ -359,6 +362,8 @@ impl ModalProvider {
                     op_generation,
                     elapsed_ms,
                     stopped_ms,
+                    parsed_meta.exec_ms,
+                    pre_exec_origin,
                 ));
             }
             return Err(self.attach_failure_receipt(
@@ -397,6 +402,35 @@ impl ModalProvider {
             .then_some(parsed.active_duration_ms)
     }
 
+    fn capture_pre_exec_origin(&self, sandbox_id: &str) -> (bool, Option<u64>, Option<u64>) {
+        let now = Instant::now();
+        if let Some(entry) = self
+            .sandboxes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(sandbox_id)
+        {
+            if !entry.gpu_cursor.is_active() {
+                return (false, None, entry.gpu_cursor.ttl_ms());
+            }
+            return (
+                true,
+                entry.gpu_cursor.elapsed_since_created_ms(now),
+                entry.gpu_cursor.ttl_ms(),
+            );
+        }
+        if self
+            .closed_gpu_cursors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(sandbox_id)
+        {
+            return (false, None, None);
+        }
+        (true, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn attach_metered_exec_failure_receipt(
         &self,
         err: HourglassError,
@@ -405,6 +439,8 @@ impl ModalProvider {
         op_generation: Option<u64>,
         elapsed_ms: u64,
         stopped_active_ms: Option<u64>,
+        bridge_reported_exec_ms: Option<u64>,
+        pre_exec_origin: (bool, Option<u64>, Option<u64>),
     ) -> HourglassError {
         let gpu_us = match stopped_active_ms {
             Some(stop_ms) => {
@@ -412,9 +448,29 @@ impl ModalProvider {
             }
             None => self.settle_gpu_operation_us(sandbox_id, op_generation, elapsed_ms),
         };
-        let active_cpu_ms = match stopped_active_ms {
-            Some(_) => 0,
-            None => elapsed_ms,
+        let (was_active_before, pre_exec_elapsed_ms, tracked_ttl_ms) = pre_exec_origin;
+        let (active_cpu_ms, timing_exec_ms) = match stopped_active_ms {
+            Some(stop_ms) => {
+                let effective_stop_ms = match tracked_ttl_ms {
+                    Some(ttl_ms) => stop_ms.min(ttl_ms),
+                    None => stop_ms,
+                };
+                let overlap_ms = if !was_active_before {
+                    0
+                } else if let Some(bridge_ms) = bridge_reported_exec_ms {
+                    bridge_ms.min(effective_stop_ms)
+                } else {
+                    match pre_exec_elapsed_ms {
+                        Some(pre_ms) => effective_stop_ms.saturating_sub(pre_ms).min(elapsed_ms),
+                        None => 0,
+                    }
+                };
+                (overlap_ms, overlap_ms)
+            }
+            None => {
+                let metered = bridge_reported_exec_ms.unwrap_or(elapsed_ms);
+                (metered, elapsed_ms.max(metered))
+            }
         };
         let rcpt = self.make_receipt_with_gpu_us(
             Some(sandbox_id.to_string()),
@@ -422,7 +478,7 @@ impl ModalProvider {
             SandboxOperation::Exec,
             false,
             ReceiptTimings {
-                exec_ms: Some(elapsed_ms),
+                exec_ms: Some(timing_exec_ms),
                 ..ReceiptTimings::default()
             },
             resources_spec,
@@ -1046,6 +1102,8 @@ impl SandboxProvider for ModalProvider {
                     op_generation,
                     elapsed_ms,
                     None,
+                    None,
+                    (true, None, None),
                 ));
             }
         };
@@ -1066,6 +1124,8 @@ impl SandboxProvider for ModalProvider {
                     op_generation,
                     elapsed_ms,
                     None,
+                    None,
+                    (true, None, None),
                 )
             })?;
         let stderr = BASE64_STANDARD
@@ -1084,6 +1144,8 @@ impl SandboxProvider for ModalProvider {
                     op_generation,
                     elapsed_ms,
                     None,
+                    None,
+                    (true, None, None),
                 )
             })?;
 
@@ -1750,6 +1812,8 @@ struct ModalBridgeErrorMeta {
     sandbox_stopped: bool,
     #[serde(default)]
     active_duration_ms: Option<u64>,
+    #[serde(default)]
+    exec_ms: Option<u64>,
 }
 
 struct ModalSseState<S> {
@@ -2606,5 +2670,72 @@ mod tests {
             .await
             .expect("follow-up status on closed cursor");
         assert_eq!(follow_st.receipt.resources.gpu_seconds, Some(0.0));
+
+        // 6. Mid-execution sandbox termination (`sandbox_stopped: true` + `exec_ms: 85`) meters
+        //    the 85ms executed CPU/memory overlap instead of zeroing it, while a subsequent exec
+        //    against the now-closed cursor meters 0.0 CPU/memory/GPU!
+        Mock::given(method("POST"))
+            .and(path("/v1/sandbox/sb_modal_mid_exec_stop/exec"))
+            .respond_with(
+                ResponseTemplate::new(502)
+                    .set_delay(Duration::from_millis(85))
+                    .set_body_json(json!({
+                        "error": "provider_5xx",
+                        "failure_code": "provider_5xx",
+                        "diagnostic_step": "exec",
+                        "sandbox_stopped": true,
+                        "active_duration_ms": 110,
+                        "exec_ms": 85
+                    })),
+            )
+            .mount(&stop_server)
+            .await;
+        assert!(stop_provider.seed_known_sandbox(
+            "sb_modal_mid_exec_stop",
+            WorkloadMode::Command,
+            &cmd_req.resources
+        ));
+        stop_provider.seed_gpu_runtime_state(
+            "sb_modal_mid_exec_stop",
+            GpuRuntimeStateSnapshot {
+                created_at_epoch_us: Some(
+                    crate::adapters::common::unix_now_us().saturating_sub(25_000),
+                ),
+                settled_runtime_us: 0,
+                ttl_secs: Some(300),
+                active: true,
+                destroyed: false,
+                generation: 0,
+                cpu_memory_confirmed: true,
+            },
+        );
+        let mid_stop_err = stop_provider
+            .exec("sb_modal_mid_exec_stop", &ExecRequest::new(["sleep", "5"]))
+            .await
+            .expect_err("mid-exec stop returns Err");
+        let mid_stop_rcpt = mid_stop_err.receipt().unwrap();
+        assert!(
+            (mid_stop_rcpt.resources.vcpu_seconds - (4.0 * 0.085)).abs() < 1e-9,
+            "expected 4 vCPU * 0.085s = 0.34 vcpu_seconds on mid-exec stop, got {}",
+            mid_stop_rcpt.resources.vcpu_seconds
+        );
+        assert!(
+            mid_stop_rcpt.resources.memory_gb_seconds > 0.0,
+            "mid-exec stop must meter memory residency overlap"
+        );
+        assert_eq!(mid_stop_rcpt.timings.exec_ms, Some(85));
+        assert!(mid_stop_rcpt.resources.gpu_seconds.unwrap() >= 0.20);
+
+        let after_mid_stop_err = stop_provider
+            .exec(
+                "sb_modal_mid_exec_stop",
+                &ExecRequest::new(["echo", "dead"]),
+            )
+            .await
+            .expect_err("second exec on closed cursor fails");
+        let after_mid_stop_rcpt = after_mid_stop_err.receipt().unwrap();
+        assert_eq!(after_mid_stop_rcpt.resources.vcpu_seconds, 0.0);
+        assert_eq!(after_mid_stop_rcpt.resources.memory_gb_seconds, 0.0);
+        assert_eq!(after_mid_stop_rcpt.resources.gpu_seconds, Some(0.0));
     }
 }
