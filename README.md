@@ -93,11 +93,19 @@ A separate reuse experiment found that keeping a Docker sandbox across a five-se
 
 </details>
 
+### GPU lifecycle and teardown baseline
+
+Live Modal `T4:1` GPU sandbox trials (`n=5`, `nvidia/cuda:12.6.0-base-ubuntu24.04`) measured **737 ms** median cold start (`p95` 962 ms), **1,035 ms** median `nvidia-smi` execution, **852 ms** median confirmed teardown (`terminate()` + `poll() = 137`), **2,671 ms** median lifecycle core, and **0 ms** post-ACK / post-destroy zombie egress across all five runs (`$0.000635` median estimated cost per run under the `2026.12.3` rate card). [GPU benchmark report and raw JSON](./benchmarks/gpu/README.md)
+
 ### A successful delete response can precede shutdown
 
 In separate teardown traces, an external collector received traffic from Namespace macOS for **13.87 seconds** after its destroy API returned `200 OK`. Blaxel’s measured post-response window was **1.14 seconds**. Hourglass waits for the provider to confirm a terminal state before recording a successful teardown.
 
 The teardown report includes each provider’s API response, state transitions, packet arrival times, and network-policy constraints. Packet arrival times include network transit. [Teardown experiment and methodology](./benchmarks/teardown-beacon/README.md)
+
+### Portable Ed25519-signed receipts and tenant attribution (`v0.5.0`)
+
+Set `HOURGLASS_RECEIPT_SIGNING_KEY` (PKCS#8 PEM, 64-char hex seed, or 32-byte base64/base64url seed) and optional `HOURGLASS_RECEIPT_KEY_ID` to attach canonical `receipt_sha256` digests and detached `Ed25519` signatures to every emitted and returned receipt. Verify any standalone receipt or `OutcomeEnvelope` JSON file offline with `hourglass verify-receipt <file> --public-key <pem-or-key-or-path>`. Multi-tenant gateways can pass optional `X-Hourglass-Subject` and `X-Hourglass-Correlation-Id` headers to enforce fail-closed per-subject sandbox isolation (`404`) and thread scrubbed attribution onto every receipt, or target any remote Hourglass gateway via `--gateway-url` / `HOURGLASS_GATEWAY_URL`.
 
 ## Get started
 
@@ -141,6 +149,11 @@ GPU_SBX=$(./target/release/hourglass sandbox --format json create \
 # Start the HTTP/SSE gateway or stdio JSON-RPC MCP server
 ./target/release/hourglass --config hourglass.toml serve --bind 127.0.0.1:8080
 ./target/release/hourglass --config hourglass.toml mcp
+
+# Target a remote HTTP gateway and verify an Ed25519-signed receipt offline
+HOURGLASS_GATEWAY_URL=https://sandbox.example.com HOURGLASS_API_KEY=... \
+  ./target/release/hourglass providers --format json
+./target/release/hourglass verify-receipt receipt.json --public-key receipt-pub.pem
 ```
 
 ## Help shape the next benchmark

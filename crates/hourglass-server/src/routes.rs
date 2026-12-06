@@ -108,7 +108,10 @@ async fn get_sandbox_status_handler(
         .service
         .ensure_no_byok(&ctx, Some(&id), SandboxOperation::Status)
         .await?;
-    let envelope = state.service.get_sandbox_status(&id).await?;
+    let envelope = state
+        .service
+        .get_sandbox_status_with_auth(&id, &ctx)
+        .await?;
     Ok(Json(envelope))
 }
 
@@ -181,7 +184,10 @@ async fn exec_sandbox_handler(
     let req = wire_req.into_core_request()?;
 
     if accepts_event_stream(&headers) {
-        let frame_stream = state.service.exec_sandbox_stream(&id, req).await?;
+        let frame_stream = state
+            .service
+            .exec_sandbox_stream_with_auth(&id, req, &ctx)
+            .await?;
         let sse_stream = frame_stream.map(|frame| -> Result<Event, Infallible> {
             let event = match frame {
                 ExecSseFrame::Stdout(chunk) => Event::default()
@@ -207,7 +213,7 @@ async fn exec_sandbox_handler(
         return Ok(sse.into_response());
     }
 
-    let envelope = state.service.exec_sandbox(&id, req).await?;
+    let envelope = state.service.exec_sandbox_with_auth(&id, req, &ctx).await?;
     Ok(Json(envelope).into_response())
 }
 
@@ -260,7 +266,10 @@ async fn write_sandbox_file_handler(
         .ensure_no_byok(&ctx, Some(&id), SandboxOperation::WriteFile)
         .await?;
     let req = wire_req.into_core_request()?;
-    let envelope = state.service.write_sandbox_file(&id, req).await?;
+    let envelope = state
+        .service
+        .write_sandbox_file_with_auth(&id, req, &ctx)
+        .await?;
     Ok(Json(envelope))
 }
 
@@ -279,7 +288,10 @@ async fn read_sandbox_file_handler(
         .service
         .ensure_no_byok(&ctx, Some(&id), SandboxOperation::ReadFile)
         .await?;
-    let envelope = state.service.read_sandbox_file(&id, &query.path).await?;
+    let envelope = state
+        .service
+        .read_sandbox_file_with_auth(&id, &query.path, &ctx)
+        .await?;
     Ok(Json(envelope))
 }
 
@@ -292,7 +304,7 @@ async fn drain_sandbox_handler(
         .service
         .ensure_no_byok(&ctx, Some(&id), SandboxOperation::Drain)
         .await?;
-    let envelope = state.service.drain_sandbox(&id).await?;
+    let envelope = state.service.drain_sandbox_with_auth(&id, &ctx).await?;
     Ok(Json(envelope))
 }
 
@@ -305,7 +317,7 @@ async fn destroy_sandbox_handler(
         .service
         .ensure_no_byok(&ctx, Some(&id), SandboxOperation::Destroy)
         .await?;
-    let envelope = state.service.destroy_sandbox(&id).await?;
+    let envelope = state.service.destroy_sandbox_with_auth(&id, &ctx).await?;
     Ok(Json(envelope))
 }
 
@@ -318,7 +330,7 @@ async fn query_stats_handler(
         .service
         .ensure_no_byok(&ctx, None, SandboxOperation::Status)
         .await?;
-    let stats = state.service.query_stats(&filter)?;
+    let stats = state.service.query_stats_with_auth(&filter, &ctx)?;
     Ok(Json(stats))
 }
 

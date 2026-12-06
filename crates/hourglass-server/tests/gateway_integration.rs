@@ -344,23 +344,30 @@ async fn openapi_parity_and_live_schema_validation() {
         "POST /v1/sandboxes",
     );
 
-    // Verify exact 1:1 field parity between `hourglass_core::Receipt` and `components.schemas.Receipt`.
+    // Verify exact 1:1 required field parity between `hourglass_core::Receipt` and `components.schemas.Receipt`.
     let receipt_obj = create_val["receipt"]
         .as_object()
         .expect("receipt JSON object");
     let schema_receipt_props = parsed_doc["components"]["schemas"]["Receipt"]["properties"]
         .as_object()
         .expect("OpenAPI Receipt.properties");
+    let schema_receipt_required: std::collections::BTreeSet<&str> = parsed_doc["components"]
+        ["schemas"]["Receipt"]["required"]
+        .as_array()
+        .expect("OpenAPI Receipt.required")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
     for key in receipt_obj.keys() {
         assert!(
             schema_receipt_props.contains_key(key),
             "Receipt field `{key}` missing from OpenAPI Receipt schema"
         );
     }
-    for key in schema_receipt_props.keys() {
+    for key in schema_receipt_required {
         assert!(
             receipt_obj.contains_key(key),
-            "OpenAPI Receipt schema property `{key}` missing from serialized hourglass_core::Receipt"
+            "OpenAPI required Receipt property `{key}` missing from serialized hourglass_core::Receipt"
         );
     }
 
@@ -774,7 +781,7 @@ async fn bearer_auth_byok_rejection_and_canary_scrubbing_across_all_error_paths(
     assert_eq!(health_resp.status(), 200);
     let health: HealthResponse = health_resp.json().await.unwrap();
     assert!(health.ok);
-    assert_eq!(health.version, "0.4.0");
+    assert_eq!(health.version, "0.5.0");
 
     let spec_resp = client
         .get(format!("{base_url}/openapi.json"))
@@ -1771,6 +1778,338 @@ async fn daytona_gateway_recovers_and_tears_down_unconfirmed_gpu_mismatch_orphan
         .await
         .unwrap();
     assert_eq!(del_again.status(), 404);
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn v050_attribution_headers_tenant_isolation_and_ed25519_signed_receipts_http_and_sse() {
+    let canary = DEFAULT_CANARY_SECRET;
+    let gateway_secret = "hg_v050_gateway_bearer_secret";
+    let signer = Arc::new(
+        hourglass_core::ReceiptSigner::generate_ephemeral("hg-gw-test-v1")
+            .expect("ephemeral signer"),
+    );
+    let pub_pem = signer.public_key_pem().unwrap();
+
+    let cf_provider = Arc::new(FakeSandboxProvider::new("cloudflare"));
+    let ledger = Arc::new(LocalLedgerSink::in_memory().expect("in-memory ledger"));
+    let cfg = HourglassConfig {
+        default_strategy: hourglass_core::RoutingStrategySpec::Explicit {
+            provider: "cloudflare".to_string(),
+        },
+        ..HourglassConfig::default()
+    };
+    let catalog = PricingCatalog::builtin().unwrap();
+
+    // Register a deterministic streaming backend so we verify SSE tenant isolation + signed SSE receipts.
+    struct SimpleStreamingBackend;
+    impl StreamingExecBackend for SimpleStreamingBackend {
+        fn exec_stream<'a>(
+            &'a self,
+            _sandbox_id: &'a str,
+            _req: &'a ExecRequest,
+        ) -> futures::future::BoxFuture<'a, Result<ExecEventStream, HourglassError>> {
+            Box::pin(async move {
+                let events = vec![
+                    Ok(ExecStreamEvent::Stdout {
+                        data: b"stream-ok\n".to_vec(),
+                    }),
+                    Ok(ExecStreamEvent::Exit { exit_code: 0 }),
+                ];
+                let s: ExecEventStream = Box::pin(futures::stream::iter(events));
+                Ok(s)
+            })
+        }
+    }
+
+    let service = Arc::new(
+        GatewayService::with_ledger_providers_and_signer(
+            cfg,
+            catalog,
+            vec![cf_provider],
+            Arc::clone(&ledger),
+            Arc::clone(&signer),
+        )
+        .unwrap()
+        .with_streaming_backend("cloudflare", Arc::new(SimpleStreamingBackend)),
+    );
+
+    let (base_url, server_task) = spawn_test_gateway(
+        service,
+        GatewayAuthConfig::with_bearer_token(gateway_secret),
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let bearer = format!("Bearer {gateway_secret}");
+
+    // 1. Malformed `X-Hourglass-Subject` and `X-Hourglass-Correlation-Id` -> scrubbed 400 Bad Request!
+    for bad_val in [
+        format!("https://evil.example/{canary}"),
+        format!("token:{canary}"),
+        "bad subject with spaces".to_string(),
+        "a".repeat(129),
+    ] {
+        let resp = client
+            .get(format!("{base_url}/v1/providers"))
+            .header(reqwest::header::AUTHORIZATION, &bearer)
+            .header("X-Hourglass-Subject", &bad_val)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+        let raw = resp.text().await.unwrap();
+        assert!(!raw.contains(canary));
+        assert!(!raw.contains(&bad_val));
+
+        let resp_corr = client
+            .get(format!("{base_url}/v1/providers"))
+            .header(reqwest::header::AUTHORIZATION, &bearer)
+            .header("X-Hourglass-Correlation-Id", &bad_val)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_corr.status(), 400);
+        let raw_corr = resp_corr.text().await.unwrap();
+        assert!(!raw_corr.contains(canary));
+    }
+
+    // 2. Create sandbox as Tenant A with attribution headers.
+    let create_resp = client
+        .post(format!("{base_url}/v1/sandboxes"))
+        .header(reqwest::header::AUTHORIZATION, &bearer)
+        .header("X-Hourglass-Subject", "org:acme:user:1")
+        .header("X-Hourglass-Correlation-Id", "corr-run-01")
+        .json(&CreateSandboxApiRequest::command("alpine:3.20"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), 201);
+    let create_raw = create_resp.text().await.unwrap();
+    let create_val: serde_json::Value = serde_json::from_str(&create_raw).unwrap();
+    let receipt_raw = serde_json::to_string(&create_val["receipt"]).unwrap();
+    let verified_create_rcpt = hourglass_core::verify_receipt_json(&receipt_raw, &pub_pem)
+        .expect("HTTP create receipt must verify on raw JSON");
+    assert_eq!(
+        verified_create_rcpt.subject_id.as_deref(),
+        Some("org:acme:user:1")
+    );
+    assert_eq!(
+        verified_create_rcpt.correlation_id.as_deref(),
+        Some("corr-run-01")
+    );
+    let sbx_id = create_val["data"]["sandbox_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 3. Cross-tenant Tenant B AND unattributed requests MUST fail closed with 404 across ALL endpoints (including SSE!).
+    for attacker_subject in [Some("org:other:user:2"), None] {
+        let with_headers = |req: reqwest::RequestBuilder| {
+            let req = req.header(reqwest::header::AUTHORIZATION, &bearer);
+            if let Some(sub) = attacker_subject {
+                req.header("X-Hourglass-Subject", sub)
+            } else {
+                req
+            }
+        };
+
+        assert_eq!(
+            with_headers(client.post(format!("{base_url}/v1/sandboxes/{sbx_id}/exec")))
+                .json(&json!({ "argv": ["echo", "nope"] }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+        assert_eq!(
+            with_headers(client.post(format!("{base_url}/v1/sandboxes/{sbx_id}/exec")))
+                .header(reqwest::header::ACCEPT, "text/event-stream")
+                .json(&json!({ "argv": ["echo", "nope"] }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+        assert_eq!(
+            with_headers(client.put(format!("{base_url}/v1/sandboxes/{sbx_id}/files")))
+                .json(&json!({ "path": "/workspace/x.txt", "contents": [1, 2, 3] }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+        assert_eq!(
+            with_headers(client.get(format!(
+                "{base_url}/v1/sandboxes/{sbx_id}/files?path=/workspace/x.txt"
+            )))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+            404
+        );
+        assert_eq!(
+            with_headers(client.get(format!("{base_url}/v1/sandboxes/{sbx_id}")))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+        assert_eq!(
+            with_headers(client.post(format!("{base_url}/v1/sandboxes/{sbx_id}/drain")))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+        assert_eq!(
+            with_headers(client.delete(format!("{base_url}/v1/sandboxes/{sbx_id}")))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+    }
+
+    // 4. Owner Tenant A executes SSE streaming exec -> receives signed & attributed SSE `receipt` frame!
+    let sse_resp = client
+        .post(format!("{base_url}/v1/sandboxes/{sbx_id}/exec"))
+        .header(reqwest::header::AUTHORIZATION, &bearer)
+        .header(reqwest::header::ACCEPT, "text/event-stream")
+        .header("X-Hourglass-Subject", "org:acme:user:1")
+        .json(&json!({ "argv": ["echo", "stream-ok"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), 200);
+    let sse_body = sse_resp.text().await.unwrap();
+    let mut found_sse_receipt = false;
+    let mut current_event = String::new();
+    for line in sse_body.lines() {
+        if let Some(ev) = line.strip_prefix("event:") {
+            current_event = ev.trim().to_string();
+        } else if let Some(data) = line.strip_prefix("data:") {
+            if current_event == "receipt" {
+                let verified = hourglass_core::verify_receipt_json(data.trim(), &pub_pem)
+                    .expect("SSE receipt must verify with Ed25519");
+                assert_eq!(verified.subject_id.as_deref(), Some("org:acme:user:1"));
+                assert_eq!(verified.correlation_id.as_deref(), Some("corr-run-01"));
+                found_sse_receipt = true;
+            }
+        }
+    }
+    assert!(found_sse_receipt, "expected signed SSE receipt event");
+
+    // 5. Owner Tenant A destroys sandbox -> 200 with valid Ed25519 receipt.
+    let destroy_resp = client
+        .delete(format!("{base_url}/v1/sandboxes/{sbx_id}"))
+        .header(reqwest::header::AUTHORIZATION, &bearer)
+        .header("X-Hourglass-Subject", "org:acme:user:1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(destroy_resp.status(), 200);
+    let destroy_env: OutcomeEnvelope<DestroyAck> = destroy_resp.json().await.unwrap();
+    assert!(destroy_env.data.destroyed);
+    hourglass_core::verify_receipt_signature(&destroy_env.receipt, &pub_pem).unwrap();
+
+    // 5b. Multi-tenant `/v1/stats` isolation: Tenant B CANNOT probe Tenant A's `sandbox_id`
+    //     or override scope via query string, while Tenant A sees its own summaries.
+    let tenant_b_probe = client
+        .get(format!(
+            "{base_url}/v1/stats?sandbox_id={sbx_id}&subject_id=org:acme:user:1"
+        ))
+        .header(reqwest::header::AUTHORIZATION, &bearer)
+        .header("X-Hourglass-Subject", "org:other:user:2")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tenant_b_probe.status(), 200);
+    let tenant_b_stats: StatsResponse = tenant_b_probe.json().await.unwrap();
+    // Tenant B only sees its own failed probe receipts (if any) under `org:other:user:2`,
+    // NEVER Tenant A's succeeded `docker` receipts.
+    assert!(
+        tenant_b_stats
+            .summaries
+            .iter()
+            .all(|s| s.provider != "cloudflare" && s.succeeded_ops == 0),
+        "tenant B must never observe tenant A's stats: {:?}",
+        tenant_b_stats.summaries
+    );
+
+    let tenant_c_probe = client
+        .get(format!("{base_url}/v1/stats?sandbox_id={sbx_id}"))
+        .header(reqwest::header::AUTHORIZATION, &bearer)
+        .header("X-Hourglass-Subject", "org:fresh:user:3")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tenant_c_probe.status(), 200);
+    let tenant_c_stats: StatsResponse = tenant_c_probe.json().await.unwrap();
+    assert!(
+        tenant_c_stats.summaries.is_empty(),
+        "fresh tenant C must observe zero stats when probing tenant A's sandbox_id: {:?}",
+        tenant_c_stats.summaries
+    );
+
+    // Unscoped HTTP callers (omitting X-Hourglass-Subject) must ONLY see unscoped (`subject_id IS NULL`)
+    // receipts and NEVER cross-tenant aggregates for Tenant A's `cloudflare` sandboxes.
+    let unscoped_probe = client
+        .get(format!("{base_url}/v1/stats"))
+        .header(reqwest::header::AUTHORIZATION, &bearer)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unscoped_probe.status(), 200);
+    let unscoped_stats: StatsResponse = unscoped_probe.json().await.unwrap();
+    assert!(
+        unscoped_stats
+            .summaries
+            .iter()
+            .all(|s| s.provider != "cloudflare" && s.succeeded_ops == 0),
+        "unscoped caller must never observe tenant-scoped stats: {:?}",
+        unscoped_stats.summaries
+    );
+
+    // Post-restart ledger attribution hydration: verify SQLite resolves Tenant A's persisted subject_id.
+    let hydrated = ledger
+        .latest_sandbox_attribution(&sbx_id)
+        .unwrap()
+        .expect("ledger must persist tenant attribution for restart hydration");
+    assert_eq!(hydrated.0.as_str(), "org:acme:user:1");
+
+    let tenant_a_stats_resp = client
+        .get(format!("{base_url}/v1/stats?sandbox_id={sbx_id}"))
+        .header(reqwest::header::AUTHORIZATION, &bearer)
+        .header("X-Hourglass-Subject", "org:acme:user:1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tenant_a_stats_resp.status(), 200);
+    let tenant_a_stats: StatsResponse = tenant_a_stats_resp.json().await.unwrap();
+    assert!(
+        tenant_a_stats
+            .summaries
+            .iter()
+            .any(|s| s.provider == "cloudflare" && s.succeeded_ops >= 3),
+        "tenant A must see its own succeeded receipts: {:?}",
+        tenant_a_stats.summaries
+    );
+
+    // 6. Every persisted ledger receipt must pass Ed25519 verification!
+    let stored = ledger.list_receipts(&ReceiptFilter::default()).unwrap();
+    assert!(stored.len() >= 3);
+    for rcpt in stored {
+        hourglass_core::verify_receipt_signature(&rcpt, &pub_pem)
+            .expect("every ledger receipt must verify");
+    }
 
     server_task.abort();
 }

@@ -23,7 +23,7 @@ use hourglass_core::adapters::namespace::NamespaceProvider;
 use hourglass_core::adapters::namespace_windows::NamespaceWindowsProvider;
 use hourglass_core::adapters::smolmachines::SmolMachinesProvider;
 use hourglass_core::adapters::tensorlake::TensorlakeProvider;
-use hourglass_core::router::SandboxRouter;
+use hourglass_core::router::{SandboxAttribution, SandboxRouter};
 use hourglass_core::telemetry::{
     sink_from_config, LocalLedgerSink, ProviderBenchmarkSummary, ReceiptFilter,
 };
@@ -32,7 +32,7 @@ use hourglass_core::{
     CreateSandboxRequest, DiagnosticStep, EgressPolicy, EnvConfigCredentialSource, ExecOutput,
     ExecRequest, ExecStreamEvent, FailureCode, FileWriteRequest, HourglassConfig, HourglassError,
     OutcomeEnvelope, PricingCatalog, ProviderRateCard, Receipt, ReceiptCost, ReceiptOutcome,
-    ReceiptResources, ReceiptSink, ReceiptTimings, RequestAuthContext, ResourceSpec,
+    ReceiptResources, ReceiptSigner, ReceiptSink, ReceiptTimings, RequestAuthContext, ResourceSpec,
     RoutingStrategySpec, SandboxHandle, SandboxOperation, SandboxProvider, SandboxStatus,
     SecretEnvMap, TelemetrySinkKind, WorkloadMode,
 };
@@ -102,6 +102,8 @@ pub struct CreateSandboxApiRequest {
     pub capabilities: CapabilityRequirements,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strategy: Option<RoutingStrategySpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
 }
 
 impl CreateSandboxApiRequest {
@@ -128,6 +130,7 @@ impl CreateSandboxApiRequest {
             drain_grace_secs: self.drain_grace_secs,
             capabilities: self.capabilities,
             strategy: self.strategy,
+            correlation_id: self.correlation_id,
         }
     }
 }
@@ -145,6 +148,7 @@ impl From<CreateSandboxRequest> for CreateSandboxApiRequest {
             drain_grace_secs: req.drain_grace_secs,
             capabilities: req.capabilities,
             strategy: req.strategy,
+            correlation_id: req.correlation_id,
         }
     }
 }
@@ -464,11 +468,13 @@ impl GatewayService {
             )));
         }
 
-        let router = Arc::new(SandboxRouter::new(
+        let signer = ReceiptSigner::from_telemetry_config(&config.telemetry)?.map(Arc::new);
+        let router = Arc::new(SandboxRouter::new_with_signer(
             providers,
             Arc::clone(&sink),
             Some(catalog.clone()),
             config.default_strategy.clone(),
+            signer,
         ));
 
         Ok(Self {
@@ -490,14 +496,28 @@ impl GatewayService {
         sink: Arc<dyn ReceiptSink>,
         ledger: Option<Arc<LocalLedgerSink>>,
     ) -> Result<Self, HourglassError> {
+        Self::with_custom_and_signer(config, catalog, providers, sink, ledger, None)
+    }
+
+    /// Deterministic constructor accepting custom [`SandboxProvider`] backends, [`ReceiptSink`],
+    /// optional [`LocalLedgerSink`], and optional [`ReceiptSigner`].
+    pub fn with_custom_and_signer(
+        config: HourglassConfig,
+        catalog: PricingCatalog,
+        providers: Vec<Arc<dyn SandboxProvider>>,
+        sink: Arc<dyn ReceiptSink>,
+        ledger: Option<Arc<LocalLedgerSink>>,
+        signer: Option<Arc<ReceiptSigner>>,
+    ) -> Result<Self, HourglassError> {
         config.validate()?;
         catalog.validate()?;
 
-        let router = Arc::new(SandboxRouter::new(
+        let router = Arc::new(SandboxRouter::new_with_signer(
             providers,
             Arc::clone(&sink),
             Some(catalog.clone()),
             config.default_strategy.clone(),
+            signer,
         ));
 
         Ok(Self {
@@ -520,6 +540,18 @@ impl GatewayService {
     ) -> Result<Self, HourglassError> {
         let sink = Arc::clone(&ledger) as Arc<dyn ReceiptSink>;
         Self::with_custom(config, catalog, providers, sink, Some(ledger))
+    }
+
+    /// Convenience deterministic constructor wiring a shared [`LocalLedgerSink`] and [`ReceiptSigner`].
+    pub fn with_ledger_providers_and_signer(
+        config: HourglassConfig,
+        catalog: PricingCatalog,
+        providers: Vec<Arc<dyn SandboxProvider>>,
+        ledger: Arc<LocalLedgerSink>,
+        signer: Arc<ReceiptSigner>,
+    ) -> Result<Self, HourglassError> {
+        let sink = Arc::clone(&ledger) as Arc<dyn ReceiptSink>;
+        Self::with_custom_and_signer(config, catalog, providers, sink, Some(ledger), Some(signer))
     }
 
     /// Registers a [`StreamingExecBackend`] for `provider_id` (used for unbuffered SSE `exec`).
@@ -592,14 +624,22 @@ impl GatewayService {
                 WorkloadMode::Worker => SandboxOperation::SpawnWorker,
             };
             return Err(self
-                .emit_byok_rejection(None, core_req.mode, op, &core_req.resources)
+                .emit_byok_rejection(None, core_req.mode, op, &core_req.resources, ctx)
                 .await);
         }
 
         let strategy_override = core_req.strategy.as_ref();
         match core_req.mode {
-            WorkloadMode::Command => self.router.create(&core_req, strategy_override).await,
-            WorkloadMode::Worker => self.router.spawn_worker(&core_req, strategy_override).await,
+            WorkloadMode::Command => {
+                self.router
+                    .create_with_auth(&core_req, strategy_override, ctx)
+                    .await
+            }
+            WorkloadMode::Worker => {
+                self.router
+                    .spawn_worker_with_auth(&core_req, strategy_override, ctx)
+                    .await
+            }
         }
     }
 
@@ -608,12 +648,23 @@ impl GatewayService {
         &self,
         id: &str,
     ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError> {
+        self.get_sandbox_status_with_auth(id, &RequestAuthContext::default())
+            .await
+    }
+
+    /// Queries the current lifecycle status of `id` under `ctx` with strict tenant isolation.
+    pub async fn get_sandbox_status_with_auth(
+        &self,
+        id: &str,
+        ctx: &RequestAuthContext,
+    ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError> {
         if self.router.owner_provider_id(id).is_none() {
             if let Some(provider_id) = self.find_unregistered_cleanup_owner(id) {
-                return self.router.status_on(&provider_id, id).await;
+                self.hydrate_cleanup_attribution(id);
+                return self.router.status_on_with_auth(&provider_id, id, ctx).await;
             }
         }
-        self.router.status(id).await
+        self.router.status_with_auth(id, ctx).await
     }
 
     /// Executes an imperative `Command`-mode process inside sandbox `id`.
@@ -622,28 +673,43 @@ impl GatewayService {
         id: &str,
         req: ExecRequest,
     ) -> Result<OutcomeEnvelope<ExecOutput>, HourglassError> {
-        self.router.exec(id, &req).await
+        self.exec_sandbox_with_auth(id, req, &RequestAuthContext::default())
+            .await
+    }
+
+    /// Executes an imperative `Command`-mode process inside sandbox `id` under `ctx`.
+    pub async fn exec_sandbox_with_auth(
+        &self,
+        id: &str,
+        req: ExecRequest,
+        ctx: &RequestAuthContext,
+    ) -> Result<OutcomeEnvelope<ExecOutput>, HourglassError> {
+        self.router.exec_with_auth(id, &req, ctx).await
     }
 
     /// Executes a command inside sandbox `id` as a true unbuffered async stream of [`ExecSseFrame`]s.
-    ///
-    /// When the owning provider has a registered [`StreamingExecBackend`] (such as
-    /// [`CloudflareProvider::exec_stream`]), incremental `stdout`, `stderr`, and `exit` frames
-    /// stream directly over a bounded channel (`capacity = 1`) as chunks arrive without `.collect()`
-    /// buffering, followed by a catalog-stamped `receipt` event emitted to [`ReceiptSink`].
     pub async fn exec_sandbox_stream(
         &self,
         id: &str,
         req: ExecRequest,
     ) -> Result<Pin<Box<dyn Stream<Item = ExecSseFrame> + Send>>, HourglassError> {
-        let Some(provider_id) = self.router.owner_provider_id(id) else {
-            // Delegate missing-sandbox failure + receipt emission to SandboxRouter::exec.
-            let err = self
-                .router
-                .exec(id, &req)
-                .await
-                .expect_err("unowned sandbox_id must fail lookup");
-            return Err(err);
+        self.exec_sandbox_stream_with_auth(id, req, &RequestAuthContext::default())
+            .await
+    }
+
+    /// Executes a command inside sandbox `id` as a true unbuffered async stream of [`ExecSseFrame`]s,
+    /// enforcing strict tenant isolation, attribution threading, and receipt signing.
+    pub async fn exec_sandbox_stream_with_auth(
+        &self,
+        id: &str,
+        req: ExecRequest,
+        ctx: &RequestAuthContext,
+    ) -> Result<Pin<Box<dyn Stream<Item = ExecSseFrame> + Send>>, HourglassError> {
+        let (provider_id, effective_attr) = match self.router.authorize_sandbox_access(id, ctx) {
+            Ok(authorized) => authorized,
+            Err(err) => {
+                return Err(self.router.record_exec_access_failure(id, ctx, err).await);
+            }
         };
 
         if let Some(streaming_backend) = self.streaming_backends.get(&provider_id).cloned() {
@@ -676,12 +742,14 @@ impl GatewayService {
                             stream_gpu_generation,
                             &tracked_spec,
                             pre_header_exec_ms,
+                            &effective_attr,
                         )
                         .await);
                 }
             };
 
             let sink = Arc::clone(&self.sink);
+            let signer = self.router.receipt_signer().cloned();
             let catalog = self.catalog.clone();
             let sandbox_id_owned = id.to_string();
             let provider_id_owned = provider_id;
@@ -741,7 +809,7 @@ impl GatewayService {
                                     &tracked_spec,
                                     exec_ms,
                                 );
-                            let rcpt = enrich_gateway_stream_error_receipt(
+                            let mut rcpt = enrich_gateway_stream_error_receipt(
                                 hg_err.receipt(),
                                 &catalog,
                                 &provider_id_owned,
@@ -750,7 +818,11 @@ impl GatewayService {
                                 exec_ms,
                                 gpu_seconds_override,
                                 hg_err.to_receipt_outcome(),
+                                &effective_attr,
                             );
+                            if let Some(ref s) = signer {
+                                let _ = s.sign_receipt(&mut rcpt);
+                            }
                             let _ = sink.emit(&rcpt).await;
                             hg_err = hg_err.with_receipt(rcpt);
                             let _ = tx
@@ -778,7 +850,7 @@ impl GatewayService {
                     } else {
                         ReceiptOutcome::success()
                     };
-                    let receipt = build_gateway_exec_receipt(
+                    let mut receipt = build_gateway_exec_receipt(
                         &catalog,
                         &provider_id_owned,
                         &sandbox_id_owned,
@@ -786,7 +858,11 @@ impl GatewayService {
                         exec_ms,
                         gpu_seconds_override,
                         outcome,
+                        &effective_attr,
                     );
+                    if let Some(ref s) = signer {
+                        let _ = s.sign_receipt(&mut receipt);
+                    }
                     let _ = sink.emit(&receipt).await;
                     if !client_disconnected {
                         let _ = tx.send(ExecSseFrame::Receipt(receipt)).await;
@@ -802,7 +878,7 @@ impl GatewayService {
 
         // Non-streaming provider fallback: execute via SandboxRouter (emitting receipt) and stream
         // stdout, stderr, exit, and receipt SSE events in order.
-        let envelope = self.router.exec(id, &req).await?;
+        let envelope = self.router.exec_with_auth(id, &req, ctx).await?;
         let mut frames = Vec::with_capacity(4);
         if !envelope.data.stdout.is_empty() {
             frames.push(ExecSseFrame::Stdout(ExecStreamChunkPayload::from_bytes(
@@ -827,9 +903,20 @@ impl GatewayService {
         id: &str,
         req: FileWriteRequest,
     ) -> Result<OutcomeEnvelope<FileWriteAck>, HourglassError> {
+        self.write_sandbox_file_with_auth(id, req, &RequestAuthContext::default())
+            .await
+    }
+
+    /// Writes binary-safe file bytes into sandbox `id` under `ctx` with strict tenant isolation.
+    pub async fn write_sandbox_file_with_auth(
+        &self,
+        id: &str,
+        req: FileWriteRequest,
+        ctx: &RequestAuthContext,
+    ) -> Result<OutcomeEnvelope<FileWriteAck>, HourglassError> {
         let path = req.path.clone();
         let bytes_written = req.contents.len();
-        let outcome = self.router.write_file(id, &req).await?;
+        let outcome = self.router.write_file_with_auth(id, &req, ctx).await?;
         Ok(outcome.map(|()| FileWriteAck {
             path,
             bytes_written,
@@ -842,7 +929,18 @@ impl GatewayService {
         id: &str,
         path: &str,
     ) -> Result<OutcomeEnvelope<FileReadApiResponse>, HourglassError> {
-        let outcome = self.router.read_file(id, path).await?;
+        self.read_sandbox_file_with_auth(id, path, &RequestAuthContext::default())
+            .await
+    }
+
+    /// Reads binary-safe file bytes from `path` inside sandbox `id` under `ctx`.
+    pub async fn read_sandbox_file_with_auth(
+        &self,
+        id: &str,
+        path: &str,
+        ctx: &RequestAuthContext,
+    ) -> Result<OutcomeEnvelope<FileReadApiResponse>, HourglassError> {
+        let outcome = self.router.read_file_with_auth(id, path, ctx).await?;
         Ok(outcome.map(|resp| {
             let size_bytes = resp.contents.len();
             let contents_b64 = BASE64_STANDARD.encode(&resp.contents);
@@ -859,12 +957,23 @@ impl GatewayService {
         &self,
         id: &str,
     ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError> {
+        self.drain_sandbox_with_auth(id, &RequestAuthContext::default())
+            .await
+    }
+
+    /// Triggers graceful drain on a `Worker`-mode sandbox `id` under `ctx`.
+    pub async fn drain_sandbox_with_auth(
+        &self,
+        id: &str,
+        ctx: &RequestAuthContext,
+    ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError> {
         if self.router.owner_provider_id(id).is_none() {
             if let Some(provider_id) = self.find_unregistered_cleanup_owner(id) {
-                return self.router.drain_on(&provider_id, id).await;
+                self.hydrate_cleanup_attribution(id);
+                return self.router.drain_on_with_auth(&provider_id, id, ctx).await;
             }
         }
-        self.router.drain(id).await
+        self.router.drain_with_auth(id, ctx).await
     }
 
     /// Destroys sandbox `id` and removes it from active router tracking.
@@ -872,20 +981,51 @@ impl GatewayService {
         &self,
         id: &str,
     ) -> Result<OutcomeEnvelope<DestroyAck>, HourglassError> {
+        self.destroy_sandbox_with_auth(id, &RequestAuthContext::default())
+            .await
+    }
+
+    /// Destroys sandbox `id` under `ctx` with strict tenant isolation.
+    pub async fn destroy_sandbox_with_auth(
+        &self,
+        id: &str,
+        ctx: &RequestAuthContext,
+    ) -> Result<OutcomeEnvelope<DestroyAck>, HourglassError> {
         let sandbox_id = id.to_string();
         let outcome = if self.router.owner_provider_id(id).is_none() {
             if let Some(provider_id) = self.find_unregistered_cleanup_owner(id) {
-                self.router.destroy_on(&provider_id, id).await?
+                self.hydrate_cleanup_attribution(id);
+                self.router
+                    .destroy_on_with_auth(&provider_id, id, ctx)
+                    .await?
             } else {
-                self.router.destroy(id).await?
+                self.router.destroy_with_auth(id, ctx).await?
             }
         } else {
-            self.router.destroy(id).await?
+            self.router.destroy_with_auth(id, ctx).await?
         };
         Ok(outcome.map(|()| DestroyAck {
             sandbox_id,
             destroyed: true,
         }))
+    }
+
+    fn hydrate_cleanup_attribution(&self, id: &str) {
+        if self.router.sandbox_attribution(id).is_some() {
+            return;
+        }
+        let Some(ledger) = &self.ledger else {
+            return;
+        };
+        if let Ok(Some((subject_id, correlation_id))) = ledger.latest_sandbox_attribution(id) {
+            self.router.hydrate_sandbox_attribution(
+                id,
+                SandboxAttribution {
+                    subject_id: Some(subject_id),
+                    correlation_id,
+                },
+            );
+        }
     }
 
     fn find_unregistered_cleanup_owner(&self, id: &str) -> Option<String> {
@@ -920,6 +1060,32 @@ impl GatewayService {
         }
     }
 
+    /// Queries per-`(provider, mode, measurement_vantage)` benchmark summaries scoped strictly
+    /// to `ctx.authenticated_subject` (or `subject_id IS NULL` when unattributed) so neither
+    /// cross-tenant nor unscoped HTTP callers can read another tenant's metrics via `/v1/stats`.
+    pub fn query_stats_with_auth(
+        &self,
+        filter: &ReceiptFilter,
+        ctx: &RequestAuthContext,
+    ) -> Result<StatsResponse, HourglassError> {
+        let mut effective_filter = filter.clone();
+        if let Some(ref subject) = ctx.authenticated_subject {
+            if subject != subject.trim()
+                || !hourglass_core::telemetry::is_safe_receipt_identifier(subject, true)
+            {
+                return Err(HourglassError::config(
+                    hourglass_core::ConfigErrorKind::InvalidReceiptIdentifier,
+                ));
+            }
+            effective_filter.subject_id = Some(subject.clone());
+            effective_filter.unscoped_only = false;
+        } else {
+            effective_filter.subject_id = None;
+            effective_filter.unscoped_only = true;
+        }
+        self.query_stats(&effective_filter)
+    }
+
     /// Enforces `allow_byok == false` and rejects per-request BYOK headers on any `/v1/*` route.
     pub async fn ensure_no_byok(
         &self,
@@ -934,6 +1100,7 @@ impl GatewayService {
                     WorkloadMode::Command,
                     operation,
                     &ResourceSpec::default(),
+                    ctx,
                 )
                 .await);
         }
@@ -947,14 +1114,16 @@ impl GatewayService {
             FailureCode::AuthFailed,
             DiagnosticStep::Auth,
         );
-        let receipt = self.build_gateway_failure_receipt(
+        let mut receipt = self.build_gateway_failure_receipt(
             None,
             GATEWAY_PROVIDER_ID,
             WorkloadMode::Command,
             SandboxOperation::RouteGate,
             &ResourceSpec::default(),
             err.to_receipt_outcome(),
+            &SandboxAttribution::default(),
         );
+        let _ = self.router.sign_receipt(&mut receipt);
         let _ = self.sink.emit(&receipt).await;
         err.with_receipt(receipt)
     }
@@ -965,16 +1134,31 @@ impl GatewayService {
         mode: WorkloadMode,
         operation: SandboxOperation,
         resources_spec: &ResourceSpec,
+        ctx: &RequestAuthContext,
     ) -> HourglassError {
         let err = HourglassError::config(ConfigErrorKind::ByokUnsupportedInV0_1);
-        let receipt = self.build_gateway_failure_receipt(
+        let attr = SandboxAttribution {
+            subject_id: ctx
+                .authenticated_subject
+                .as_deref()
+                .filter(|v| hourglass_core::telemetry::is_safe_receipt_identifier(v, true))
+                .map(str::to_string),
+            correlation_id: ctx
+                .correlation_id
+                .as_deref()
+                .filter(|v| hourglass_core::telemetry::is_safe_receipt_identifier(v, true))
+                .map(str::to_string),
+        };
+        let mut receipt = self.build_gateway_failure_receipt(
             sandbox_id,
             GATEWAY_PROVIDER_ID,
             mode,
             operation,
             resources_spec,
             err.to_receipt_outcome(),
+            &attr,
         );
+        let _ = self.router.sign_receipt(&mut receipt);
         let _ = self.sink.emit(&receipt).await;
         err.with_receipt(receipt)
     }
@@ -988,6 +1172,7 @@ impl GatewayService {
         expected_generation: Option<u64>,
         spec: &ResourceSpec,
         elapsed_exec_ms: u64,
+        attribution: &SandboxAttribution,
     ) -> HourglassError {
         // When `err` does not already carry an adapter-settled GPU receipt (e.g. a custom test
         // backend returning a bare error after `elapsed_exec_ms > 0`), settle via the backend if
@@ -1006,7 +1191,7 @@ impl GatewayService {
             }),
             _ => None,
         };
-        let receipt = enrich_gateway_stream_error_receipt(
+        let mut receipt = enrich_gateway_stream_error_receipt(
             err.receipt(),
             &self.catalog,
             provider_id,
@@ -1015,11 +1200,14 @@ impl GatewayService {
             elapsed_exec_ms,
             gpu_seconds_override,
             err.to_receipt_outcome(),
+            attribution,
         );
+        let _ = self.router.sign_receipt(&mut receipt);
         let _ = self.sink.emit(&receipt).await;
         err.with_receipt(receipt)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_gateway_failure_receipt(
         &self,
         sandbox_id: Option<&str>,
@@ -1028,9 +1216,10 @@ impl GatewayService {
         operation: SandboxOperation,
         spec: &ResourceSpec,
         outcome: ReceiptOutcome,
+        attribution: &SandboxAttribution,
     ) -> Receipt {
         let safe_sandbox_id = sandbox_id
-            .filter(|id| hourglass_core::telemetry::is_safe_receipt_identifier(id, false))
+            .filter(|id| hourglass_core::telemetry::is_safe_receipt_identifier(id, true))
             .map(str::to_string);
         let (gpu_model, gpu_count, gpu_seconds) = match &spec.gpu {
             Some(gpu) if gpu.is_valid() => (
@@ -1067,7 +1256,7 @@ impl GatewayService {
             .get(provider_id)
             .map(|c| c.billing_model)
             .unwrap_or(BillingModel::Local);
-        Receipt::new(
+        let mut receipt = Receipt::new(
             safe_sandbox_id,
             provider_id,
             mode,
@@ -1082,7 +1271,10 @@ impl GatewayService {
                 provider_reported_cost_usd: None,
             },
             outcome,
-        )
+        );
+        receipt.subject_id = attribution.subject_id.clone();
+        receipt.correlation_id = attribution.correlation_id.clone();
+        receipt
     }
 }
 
@@ -1096,6 +1288,7 @@ fn enrich_gateway_stream_error_receipt(
     elapsed_exec_ms: u64,
     gpu_seconds_override: Option<f64>,
     outcome: ReceiptOutcome,
+    attribution: &SandboxAttribution,
 ) -> Receipt {
     let Some(ex) = existing else {
         return build_gateway_exec_receipt(
@@ -1106,6 +1299,7 @@ fn enrich_gateway_stream_error_receipt(
             elapsed_exec_ms,
             gpu_seconds_override,
             outcome,
+            attribution,
         );
     };
 
@@ -1178,7 +1372,7 @@ fn enrich_gateway_stream_error_receipt(
             catalog_estimated_cost_usd: 0.0,
             provider_reported_cost_usd,
         });
-    let safe_sandbox_id = hourglass_core::telemetry::is_safe_receipt_identifier(sandbox_id, false)
+    let safe_sandbox_id = hourglass_core::telemetry::is_safe_receipt_identifier(sandbox_id, true)
         .then(|| sandbox_id.to_string());
     let safe_provider = if hourglass_core::telemetry::is_safe_receipt_identifier(provider_id, false)
     {
@@ -1200,12 +1394,15 @@ fn enrich_gateway_stream_error_receipt(
         cost,
         outcome,
     );
-    if hourglass_core::telemetry::is_safe_receipt_identifier(&ex.receipt_id, false) {
+    if hourglass_core::telemetry::is_safe_receipt_identifier(&ex.receipt_id, true) {
         rcpt.receipt_id = ex.receipt_id.clone();
     }
+    rcpt.subject_id = attribution.subject_id.clone();
+    rcpt.correlation_id = attribution.correlation_id.clone();
     rcpt
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_gateway_exec_receipt(
     catalog: &PricingCatalog,
     provider_id: &str,
@@ -1214,6 +1411,7 @@ fn build_gateway_exec_receipt(
     exec_ms: u64,
     gpu_seconds_override: Option<f64>,
     outcome: ReceiptOutcome,
+    attribution: &SandboxAttribution,
 ) -> Receipt {
     let mut resources = ReceiptResources::from_spec_and_duration_ms(spec, exec_ms);
     if let Some(gpu_secs) = gpu_seconds_override {
@@ -1229,7 +1427,7 @@ fn build_gateway_exec_receipt(
             catalog_estimated_cost_usd: 0.0,
             provider_reported_cost_usd: None,
         });
-    let safe_sandbox_id = hourglass_core::telemetry::is_safe_receipt_identifier(sandbox_id, false)
+    let safe_sandbox_id = hourglass_core::telemetry::is_safe_receipt_identifier(sandbox_id, true)
         .then(|| sandbox_id.to_string());
     let safe_provider = if hourglass_core::telemetry::is_safe_receipt_identifier(provider_id, false)
     {
@@ -1237,7 +1435,7 @@ fn build_gateway_exec_receipt(
     } else {
         GATEWAY_PROVIDER_ID
     };
-    Receipt::new(
+    let mut receipt = Receipt::new(
         safe_sandbox_id,
         safe_provider,
         WorkloadMode::Command,
@@ -1250,5 +1448,8 @@ fn build_gateway_exec_receipt(
         resources,
         cost,
         outcome,
-    )
+    );
+    receipt.subject_id = attribution.subject_id.clone();
+    receipt.correlation_id = attribution.correlation_id.clone();
+    receipt
 }

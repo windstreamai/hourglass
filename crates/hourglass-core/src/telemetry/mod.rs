@@ -807,6 +807,7 @@ mod tests {
             ledger_path: unused_ledger.clone(),
             jsonl_path: None,
             http_endpoint: Some(format!("{}/v1/receipts", server.uri())),
+            ..TelemetryConfig::default()
         };
 
         let sink = sink_from_config_with_bearer_token(&cfg, Some(bearer))
@@ -1061,6 +1062,7 @@ mod tests {
             ledger_path: tmp.path().join("cfg/receipts.db"),
             jsonl_path: Some(tmp.path().join("cfg/receipts.jsonl")),
             http_endpoint: None,
+            ..TelemetryConfig::default()
         };
         let s_ledger = sink_from_config(&ledger_cfg).expect("local_ledger from config");
 
@@ -1070,6 +1072,7 @@ mod tests {
             ledger_path: tmp.path().join("unused.db"),
             jsonl_path: Some(tmp.path().join("cfg/otel.jsonl")),
             http_endpoint: None,
+            ..TelemetryConfig::default()
         };
         let s_otel = sink_from_config(&otel_cfg).expect("otel from config");
 
@@ -1118,6 +1121,7 @@ mod tests {
             ledger_path: tmp.path().join("unused2.db"),
             jsonl_path: None,
             http_endpoint: None,
+            ..TelemetryConfig::default()
         };
         assert!(sink_from_config(&bad_http_cfg).is_err());
 

@@ -912,6 +912,8 @@ pub struct CreateSandboxRequest {
     pub capabilities: CapabilityRequirements,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strategy: Option<RoutingStrategySpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
 }
 
 impl CreateSandboxRequest {
@@ -928,6 +930,7 @@ impl CreateSandboxRequest {
             drain_grace_secs: None,
             capabilities: CapabilityRequirements::default(),
             strategy: None,
+            correlation_id: None,
         }
     }
 
@@ -944,6 +947,7 @@ impl CreateSandboxRequest {
             drain_grace_secs: Some(15),
             capabilities: CapabilityRequirements::default(),
             strategy: None,
+            correlation_id: None,
         }
     }
 
@@ -1224,6 +1228,14 @@ impl ReceiptOutcome {
     }
 }
 
+/// Detached Ed25519 signature metadata attached to a signed [`Receipt`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReceiptSignature {
+    pub alg: String,
+    pub kid: String,
+    pub sig: String,
+}
+
 /// Standardized, scrubbed cost, latency, and reliability receipt for a sandbox operation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Receipt {
@@ -1240,6 +1252,14 @@ pub struct Receipt {
     pub outcome: ReceiptOutcome,
     #[serde(default = "Utc::now")]
     pub timestamp: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<ReceiptSignature>,
 }
 
 impl Receipt {
@@ -1276,6 +1296,10 @@ impl Receipt {
             cost,
             outcome,
             timestamp: Utc::now(),
+            subject_id: None,
+            correlation_id: None,
+            receipt_sha256: None,
+            signature: None,
         }
     }
 }

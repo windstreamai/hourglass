@@ -207,6 +207,12 @@ pub enum ConfigErrorKind {
         provider_id: String,
         mode: WorkloadMode,
     },
+    #[error("invalid receipt attribution identifier")]
+    InvalidReceiptIdentifier,
+    #[error("invalid receipt signing or verification key")]
+    InvalidSigningKey,
+    #[error("invalid or tampered receipt signature")]
+    InvalidReceiptSignature,
 }
 
 /// Scrubbed error returned across all `hourglass-core` traits and operations.
@@ -312,6 +318,15 @@ impl HourglassError {
             }
             ConfigErrorKind::SandboxNotFound { .. } => {
                 (FailureCode::Aborted, DiagnosticStep::Status)
+            }
+            ConfigErrorKind::InvalidReceiptIdentifier => {
+                (FailureCode::InternalError, DiagnosticStep::Auth)
+            }
+            ConfigErrorKind::InvalidSigningKey => {
+                (FailureCode::InternalError, DiagnosticStep::Config)
+            }
+            ConfigErrorKind::InvalidReceiptSignature => {
+                (FailureCode::AuthFailed, DiagnosticStep::Telemetry)
             }
             _ => (FailureCode::InternalError, DiagnosticStep::Config),
         };

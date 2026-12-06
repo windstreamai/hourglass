@@ -223,6 +223,8 @@ impl From<QueryStatsToolArgs> for ReceiptFilter {
             measurement_vantage: args.measurement_vantage,
             operation: args.operation,
             sandbox_id: args.sandbox_id,
+            subject_id: None,
+            unscoped_only: false,
         }
     }
 }
@@ -616,12 +618,13 @@ fn extract_mcp_auth_context(
 
     RequestAuthContext {
         authenticated_subject: None,
+        correlation_id: None,
         has_byok_override: meta_has_byok || args_has_byok,
     }
 }
 
 fn validate_allowed_create_keys(raw_args: &Value) -> bool {
-    const ALLOWED: [&str; 10] = [
+    const ALLOWED: [&str; 11] = [
         "mode",
         "image",
         "entrypoint",
@@ -632,6 +635,7 @@ fn validate_allowed_create_keys(raw_args: &Value) -> bool {
         "drain_grace_secs",
         "capabilities",
         "strategy",
+        "correlation_id",
     ];
     let Some(map) = raw_args.as_object() else {
         return false;
@@ -1096,12 +1100,19 @@ mod tests {
         );
 
         let openapi_doc = build_openapi_document();
-        let expected_receipt_keys: BTreeSet<String> = openapi_doc["components"]["schemas"]
+        let all_receipt_schema_keys: BTreeSet<String> = openapi_doc["components"]["schemas"]
             ["Receipt"]["properties"]
             .as_object()
             .unwrap()
             .keys()
             .cloned()
+            .collect();
+        let required_receipt_keys: BTreeSet<String> = openapi_doc["components"]["schemas"]
+            ["Receipt"]["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
             .collect();
 
         // Phase 1: initialize + notifications/initialized (no reply!) + ping + tools/list + list_providers + create_sandbox (Command & Worker)
@@ -1201,14 +1212,15 @@ mod tests {
             serde_json::from_str(&cmd_create_call.content[0].text).unwrap();
         let cmd_id = cmd_created.data.sandbox_id.clone();
 
-        // Verify byte-identical Receipt JSON keys against `/openapi.json` Receipt schema!
+        // Verify byte-identical required Receipt JSON keys against `/openapi.json` Receipt schema!
         let receipt_keys: BTreeSet<String> = cmd_create_call.structured_content["receipt"]
             .as_object()
             .unwrap()
             .keys()
             .cloned()
             .collect();
-        assert_eq!(receipt_keys, expected_receipt_keys);
+        assert_eq!(receipt_keys, required_receipt_keys);
+        assert!(receipt_keys.is_subset(&all_receipt_schema_keys));
 
         let worker_create_call: McpCallToolResult =
             serde_json::from_value(phase1_resps[5]["result"].clone()).unwrap();

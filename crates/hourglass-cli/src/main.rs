@@ -7,6 +7,7 @@ pub mod bench;
 pub mod commands;
 pub mod format;
 pub mod mcp;
+pub mod remote;
 pub mod stats;
 
 use std::path::PathBuf;
@@ -22,6 +23,10 @@ pub struct Cli {
     /// Optional path to `hourglass.toml` (loads `./hourglass.toml` if present, else built-in defaults).
     #[arg(long, global = true, value_name = "PATH")]
     pub config: Option<PathBuf>,
+
+    /// Optional remote Hourglass HTTP gateway base URL (`HOURGLASS_GATEWAY_URL`).
+    #[arg(long, global = true, env = "HOURGLASS_GATEWAY_URL", value_name = "URL")]
+    pub gateway_url: Option<String>,
 
     #[command(subcommand)]
     pub command: Option<Commands>,
@@ -40,6 +45,8 @@ pub enum Commands {
     Providers(commands::ProvidersCommandArgs),
     /// Imperative sandbox lifecycle commands (`create`, `exec`, `write-file`, `read-file`, `status`, `drain`, `destroy`).
     Sandbox(commands::SandboxCommandArgs),
+    /// Verify an Ed25519 signed receipt JSON file offline.
+    VerifyReceipt(remote::VerifyReceiptCommandArgs),
     /// Start the thin stdio MCP JSON-RPC projection over `hourglass-server` / `hourglass-core`.
     Mcp(mcp::McpCommandArgs),
 }
@@ -85,8 +92,18 @@ async fn run_cli(cli: Cli) -> Result<Option<String>, HourglassError> {
             Ok(None)
         }
         Commands::Providers(args) => {
-            let config = commands::load_runtime_config(cli.config.as_deref())?;
             let catalog = PricingCatalog::builtin()?;
+            if let Some(gateway_url) = cli
+                .gateway_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let remote_cfg = remote::RemoteGatewayConfig::from_env(gateway_url);
+                let out = remote::run_remote_providers(&args, remote_cfg, &catalog).await?;
+                return Ok(Some(out));
+            }
+            let config = commands::load_runtime_config(cli.config.as_deref())?;
             let out = commands::run_providers(&args, &config, &catalog)?;
             Ok(Some(out))
         }
@@ -103,9 +120,23 @@ async fn run_cli(cli: Cli) -> Result<Option<String>, HourglassError> {
             Ok(Some(out))
         }
         Commands::Sandbox(args) => {
+            if let Some(gateway_url) = cli
+                .gateway_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let remote_cfg = remote::RemoteGatewayConfig::from_env(gateway_url);
+                let out = remote::run_remote_sandbox_command(&args, remote_cfg).await?;
+                return Ok(Some(out));
+            }
             let config = commands::load_runtime_config(cli.config.as_deref())?;
             let catalog = PricingCatalog::builtin()?;
             let out = commands::run_sandbox_command(&args, &config, &catalog).await?;
+            Ok(Some(out))
+        }
+        Commands::VerifyReceipt(args) => {
+            let out = remote::run_verify_receipt(&args)?;
             Ok(Some(out))
         }
     }
@@ -407,6 +438,41 @@ mod tests {
             .unwrap_or_else(|e| panic!("failed to parse `sandbox {sub}`: {e}"));
             assert!(matches!(parsed.command, Some(Commands::Sandbox(_))));
         }
+
+        // 7. `verify-receipt` and global `--gateway-url`
+        let parsed_verify = Cli::try_parse_from([
+            "hourglass",
+            "verify-receipt",
+            "receipt.json",
+            "--public-key",
+            "pub.pem",
+        ])
+        .expect("parse `verify-receipt`");
+        match parsed_verify.command {
+            Some(Commands::VerifyReceipt(args)) => {
+                assert_eq!(args.file.as_path(), Path::new("receipt.json"));
+                assert_eq!(args.public_key, "pub.pem");
+            }
+            other => panic!("expected VerifyReceipt, got {other:?}"),
+        }
+
+        let parsed_remote = Cli::try_parse_from([
+            "hourglass",
+            "--gateway-url",
+            "https://sandbox.example.com",
+            "providers",
+            "--format",
+            "json",
+        ])
+        .expect("parse `--gateway-url providers`");
+        assert_eq!(
+            parsed_remote.gateway_url.as_deref(),
+            Some("https://sandbox.example.com")
+        );
+        assert!(matches!(
+            parsed_remote.command,
+            Some(Commands::Providers(_))
+        ));
     }
 
     #[test]

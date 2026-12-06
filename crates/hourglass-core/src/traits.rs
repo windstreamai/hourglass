@@ -220,10 +220,11 @@ pub trait ReceiptSink: Send + Sync {
     async fn emit(&self, receipt: &Receipt) -> Result<(), HourglassError>;
 }
 
-/// Per-request caller authentication metadata passed to [`CredentialSource`].
+/// Per-request caller authentication and attribution metadata passed to [`CredentialSource`] and [`crate::router::SandboxRouter`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RequestAuthContext {
     pub authenticated_subject: Option<String>,
+    pub correlation_id: Option<String>,
     /// Indicates whether the incoming request attempted to supply per-request BYOK credentials.
     pub has_byok_override: bool,
 }
@@ -946,6 +947,7 @@ mod tests {
         // Per-request BYOK header override is rejected in v0.1.0.
         let byok_ctx = RequestAuthContext {
             authenticated_subject: None,
+            correlation_id: None,
             has_byok_override: true,
         };
         let err = source.resolve("docker", &byok_ctx).unwrap_err();
