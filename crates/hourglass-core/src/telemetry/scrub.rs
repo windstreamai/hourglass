@@ -143,6 +143,34 @@ pub fn scrub_and_validate_receipt(receipt: &Receipt) -> Result<Receipt, Hourglas
     if !is_safe_receipt_identifier(&receipt.cost.pricing_catalog_version, false) {
         return Err(HourglassError::telemetry(FailureCode::InternalError));
     }
+    if let Some(subject_id) = &receipt.subject_id {
+        if !is_safe_receipt_identifier(subject_id, true) {
+            return Err(HourglassError::telemetry(FailureCode::InternalError));
+        }
+    }
+    if let Some(correlation_id) = &receipt.correlation_id {
+        if !is_safe_receipt_identifier(correlation_id, true) {
+            return Err(HourglassError::telemetry(FailureCode::InternalError));
+        }
+    }
+    if let Some(sha) = &receipt.receipt_sha256 {
+        if sha.len() != 64 || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err(HourglassError::telemetry(FailureCode::InternalError));
+        }
+    }
+    if let Some(sig) = &receipt.signature {
+        if sig.alg != "Ed25519"
+            || !is_safe_receipt_identifier(&sig.kid, true)
+            || sig.sig.is_empty()
+            || sig.sig.len() > MAX_RECEIPT_IDENTIFIER_LEN
+            || !sig
+                .sig
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(HourglassError::telemetry(FailureCode::InternalError));
+        }
+    }
 
     // 4. Separate, finite, non-negative dual cost fields and resource metrics.
     let resources = validate_resources(&receipt.resources)?;

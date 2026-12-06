@@ -1,16 +1,19 @@
 //! High-level `SandboxRouter` orchestrator enforcing the Capability Gate, executing routing
 //! strategies and retryable failover, tracking sandbox ownership, and emitting scrubbed receipts.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
+
+use async_trait::async_trait;
 
 use crate::config::{PricingCatalog, DEFAULT_PRICING_CATALOG_VERSION};
 use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError};
 use crate::router::filter_eligible_providers;
 use crate::router::strategies::strategy_from_spec;
-use crate::telemetry::NoopReceiptSink;
-use crate::traits::{GpuRuntimeStateSnapshot, ReceiptSink, SandboxProvider};
+use crate::signing::ReceiptSigner;
+use crate::telemetry::{is_safe_receipt_identifier, NoopReceiptSink};
+use crate::traits::{GpuRuntimeStateSnapshot, ReceiptSink, RequestAuthContext, SandboxProvider};
 use crate::types::{
     canonicalize_gpu_model, is_safe_gpu_model_id, resolve_requested_gpu, BillingModel,
     CapabilityDescriptor, CreateSandboxRequest, ExecOutput, ExecRequest, FileReadResponse,
@@ -21,18 +24,69 @@ use crate::types::{
 
 const ROUTER_GATE_PROVIDER_ID: &str = "router";
 
+/// Upper bound on destroyed sandbox attribution tombstones retained in RAM for late TTL reaper
+/// receipts and post-destroy cleanup settlement. Active sandboxes are never evicted.
+const MAX_RETAINED_ATTRIBUTION_TOMBSTONES: usize = 16_384;
+
+/// Scrubbed tenant and request-correlation attribution associated with a sandbox lifecycle.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SandboxAttribution {
+    pub subject_id: Option<String>,
+    pub correlation_id: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 struct ActiveSandboxEntry {
     provider_id: String,
     mode: WorkloadMode,
     resources: ResourceSpec,
     adapter_tracks_resources: bool,
+    attribution: SandboxAttribution,
+}
+
+/// Wrapper [`ReceiptSink`] attached to providers for background TTL reapers and cleanup
+/// settlements so asynchronous receipts inherit tracked `(subject_id, correlation_id)` and
+/// Ed25519 signatures before reaching the downstream sink.
+struct RouterBackgroundReceiptSink {
+    inner: Arc<dyn ReceiptSink>,
+    attribution: Arc<RwLock<HashMap<String, SandboxAttribution>>>,
+    signer: Option<Arc<ReceiptSigner>>,
+}
+
+#[async_trait]
+impl ReceiptSink for RouterBackgroundReceiptSink {
+    async fn emit(&self, receipt: &Receipt) -> Result<(), HourglassError> {
+        let mut enriched = receipt.clone();
+        if let Some(ref sandbox_id) = enriched.sandbox_id {
+            if let Some(attr) = self
+                .attribution
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(sandbox_id)
+                .cloned()
+            {
+                if enriched.subject_id.is_none() {
+                    enriched.subject_id = attr.subject_id;
+                }
+                if enriched.correlation_id.is_none() {
+                    enriched.correlation_id = attr.correlation_id;
+                }
+            }
+        }
+        if let Some(ref signer) = self.signer {
+            if enriched.signature.is_none() {
+                signer.sign_receipt(&mut enriched)?;
+            }
+        }
+        self.inner.emit(&enriched).await
+    }
 }
 
 /// Builder for configuring and constructing a [`SandboxRouter`].
 pub struct SandboxRouterBuilder {
     providers: Vec<Arc<dyn SandboxProvider>>,
     sink: Option<Arc<dyn ReceiptSink>>,
+    signer: Option<Arc<ReceiptSigner>>,
     pricing_catalog: Option<PricingCatalog>,
     use_builtin_catalog: bool,
     default_strategy: RoutingStrategySpec,
@@ -43,6 +97,7 @@ impl Default for SandboxRouterBuilder {
         Self {
             providers: Vec::new(),
             sink: None,
+            signer: None,
             pricing_catalog: None,
             use_builtin_catalog: true,
             default_strategy: RoutingStrategySpec::default(),
@@ -56,6 +111,7 @@ impl fmt::Debug for SandboxRouterBuilder {
         f.debug_struct("SandboxRouterBuilder")
             .field("providers", &provider_ids)
             .field("has_sink", &self.sink.is_some())
+            .field("has_signer", &self.signer.is_some())
             .field("has_pricing_catalog", &self.pricing_catalog.is_some())
             .field("default_strategy", &self.default_strategy)
             .finish()
@@ -81,6 +137,18 @@ impl SandboxRouterBuilder {
     /// Configures the [`ReceiptSink`] receiving all operation receipts.
     pub fn receipt_sink(mut self, sink: Arc<dyn ReceiptSink>) -> Self {
         self.sink = Some(sink);
+        self
+    }
+
+    /// Configures an Ed25519 [`ReceiptSigner`] applied to every emitted and returned receipt.
+    pub fn receipt_signer(mut self, signer: Arc<ReceiptSigner>) -> Self {
+        self.signer = Some(signer);
+        self
+    }
+
+    /// Configures an optional Ed25519 [`ReceiptSigner`].
+    pub fn optional_receipt_signer(mut self, signer: Option<Arc<ReceiptSigner>>) -> Self {
+        self.signer = signer;
         self
     }
 
@@ -114,7 +182,13 @@ impl SandboxRouterBuilder {
         } else {
             None
         };
-        SandboxRouter::new(self.providers, sink, catalog, self.default_strategy)
+        SandboxRouter::new_with_signer(
+            self.providers,
+            sink,
+            catalog,
+            self.default_strategy,
+            self.signer,
+        )
     }
 }
 
@@ -122,15 +196,19 @@ impl SandboxRouterBuilder {
 ///
 /// Enforces the two-stage routing invariant (`filter_eligible_providers` -> `RoutingStrategy`),
 /// executes retryable failover for `FallbackChain`, tracks active `sandbox_id -> provider_id`
-/// ownership, enriches catalog cost estimates, and emits scrubbed [`Receipt`]s for every operation.
+/// ownership and tenant attribution, enriches catalog cost estimates, optionally signs receipts
+/// with Ed25519, and emits scrubbed [`Receipt`]s for every operation.
 pub struct SandboxRouter {
     providers: Vec<Arc<dyn SandboxProvider>>,
     providers_by_id: HashMap<String, Arc<dyn SandboxProvider>>,
     sink: Arc<dyn ReceiptSink>,
+    signer: Option<Arc<ReceiptSigner>>,
     pricing_catalog: Option<PricingCatalog>,
     default_strategy: RoutingStrategySpec,
     sandbox_owners: RwLock<HashMap<String, String>>,
     sandbox_metadata: RwLock<HashMap<String, ActiveSandboxEntry>>,
+    sandbox_attribution: Arc<RwLock<HashMap<String, SandboxAttribution>>>,
+    attribution_tombstones: Mutex<VecDeque<String>>,
 }
 
 impl fmt::Debug for SandboxRouter {
@@ -144,6 +222,7 @@ impl fmt::Debug for SandboxRouter {
         f.debug_struct("SandboxRouter")
             .field("providers", &provider_ids)
             .field("default_strategy", &self.default_strategy)
+            .field("has_signer", &self.signer.is_some())
             .field(
                 "pricing_catalog_version",
                 &self
@@ -158,17 +237,35 @@ impl fmt::Debug for SandboxRouter {
 
 impl SandboxRouter {
     /// Creates a new [`SandboxRouter`] with explicit providers, telemetry sink, optional pricing
-    /// catalog, and default routing strategy.
+    /// catalog, and default routing strategy (without receipt signing).
     pub fn new(
         providers: Vec<Arc<dyn SandboxProvider>>,
         sink: Arc<dyn ReceiptSink>,
         pricing_catalog: Option<PricingCatalog>,
         default_strategy: RoutingStrategySpec,
     ) -> Self {
+        Self::new_with_signer(providers, sink, pricing_catalog, default_strategy, None)
+    }
+
+    /// Creates a new [`SandboxRouter`] with an optional Ed25519 [`ReceiptSigner`].
+    pub fn new_with_signer(
+        providers: Vec<Arc<dyn SandboxProvider>>,
+        sink: Arc<dyn ReceiptSink>,
+        pricing_catalog: Option<PricingCatalog>,
+        default_strategy: RoutingStrategySpec,
+        signer: Option<Arc<ReceiptSigner>>,
+    ) -> Self {
+        let sandbox_attribution = Arc::new(RwLock::new(HashMap::new()));
+        let bg_sink: Arc<dyn ReceiptSink> = Arc::new(RouterBackgroundReceiptSink {
+            inner: Arc::clone(&sink),
+            attribution: Arc::clone(&sandbox_attribution),
+            signer: signer.clone(),
+        });
+
         let mut deduped = Vec::with_capacity(providers.len());
         let mut by_id = HashMap::with_capacity(providers.len());
         for provider in providers {
-            provider.attach_background_receipt_sink(Arc::clone(&sink));
+            provider.attach_background_receipt_sink(Arc::clone(&bg_sink));
             let id = provider.provider_id().to_string();
             if let Some(existing_idx) = deduped
                 .iter()
@@ -185,10 +282,13 @@ impl SandboxRouter {
             providers: deduped,
             providers_by_id: by_id,
             sink,
+            signer,
             pricing_catalog,
             default_strategy,
             sandbox_owners: RwLock::new(HashMap::new()),
             sandbox_metadata: RwLock::new(HashMap::new()),
+            sandbox_attribution,
+            attribution_tombstones: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -242,6 +342,87 @@ impl SandboxRouter {
         &self.sink
     }
 
+    /// Borrows the configured [`ReceiptSigner`], if receipt signing is enabled.
+    pub fn receipt_signer(&self) -> Option<&Arc<ReceiptSigner>> {
+        self.signer.as_ref()
+    }
+
+    /// Signs `receipt` in-place when this router has a configured [`ReceiptSigner`].
+    pub fn sign_receipt(&self, receipt: &mut Receipt) -> Result<(), HourglassError> {
+        if let Some(ref signer) = self.signer {
+            signer.sign_receipt(receipt)?;
+        }
+        Ok(())
+    }
+
+    /// Returns the tracked [`SandboxAttribution`] (`subject_id`, `correlation_id`) for `sandbox_id`.
+    pub fn sandbox_attribution(&self, sandbox_id: &str) -> Option<SandboxAttribution> {
+        self.sandbox_attribution
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(sandbox_id)
+            .cloned()
+    }
+
+    /// Hydrates persisted [`SandboxAttribution`] (e.g. from SQLite after a gateway restart) when
+    /// no in-memory attribution entry is currently tracked for `sandbox_id`.
+    pub fn hydrate_sandbox_attribution(&self, sandbox_id: &str, attribution: SandboxAttribution) {
+        if attribution.subject_id.is_none() && attribution.correlation_id.is_none() {
+            return;
+        }
+        let inserted = {
+            let mut guard = self
+                .sandbox_attribution
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            if guard.contains_key(sandbox_id) {
+                false
+            } else {
+                guard.insert(sandbox_id.to_string(), attribution);
+                true
+            }
+        };
+        if inserted {
+            self.retain_attribution_tombstone(sandbox_id);
+        }
+    }
+
+    /// Verifies that `auth_ctx` is authorized to access active sandbox `sandbox_id` (enforcing
+    /// strict tenant isolation when the sandbox was created with a `subject_id`), returning its
+    /// owning `provider_id` and effective [`SandboxAttribution`].
+    pub fn authorize_sandbox_access(
+        &self,
+        sandbox_id: &str,
+        auth_ctx: &RequestAuthContext,
+    ) -> Result<(String, SandboxAttribution), HourglassError> {
+        let caller_attr = validate_auth_context_attribution(auth_ctx)?;
+        let entry = self.lookup_active_sandbox_for_auth(sandbox_id, &caller_attr)?;
+        let effective_attr = merge_operation_attribution(&entry.attribution, &caller_attr);
+        Ok((entry.provider_id, effective_attr))
+    }
+
+    /// Emits and attaches a scrubbed, signed failure receipt for a rejected `exec` authorization
+    /// check without re-performing the sandbox lookup (avoiding TOCTOU races).
+    pub async fn record_exec_access_failure(
+        &self,
+        sandbox_id: &str,
+        auth_ctx: &RequestAuthContext,
+        err: HourglassError,
+    ) -> HourglassError {
+        let attr = validate_auth_context_attribution(auth_ctx).unwrap_or_default();
+        self.emit_and_attach_failure(
+            err,
+            Some(sandbox_id),
+            ROUTER_GATE_PROVIDER_ID,
+            WorkloadMode::Command,
+            SandboxOperation::Exec,
+            &ResourceSpec::default(),
+            false,
+            &attr,
+        )
+        .await
+    }
+
     /// Returns the `provider_id` owning `sandbox_id`, if currently active.
     pub fn owner_provider_id(&self, sandbox_id: &str) -> Option<String> {
         self.sandbox_owners
@@ -284,6 +465,7 @@ impl SandboxRouter {
             mode,
             ResourceSpec::default(),
             true,
+            SandboxAttribution::default(),
         );
     }
 
@@ -309,6 +491,7 @@ impl SandboxRouter {
             mode,
             resources,
             adapter_tracks,
+            SandboxAttribution::default(),
         );
     }
 
@@ -339,7 +522,19 @@ impl SandboxRouter {
         req: &CreateSandboxRequest,
         strategy_override: Option<&RoutingStrategySpec>,
     ) -> Result<OutcomeEnvelope<SandboxHandle>, HourglassError> {
-        self.provision_internal(req, strategy_override, false).await
+        self.create_with_auth(req, strategy_override, &RequestAuthContext::default())
+            .await
+    }
+
+    /// Provisions a sandbox with explicit caller [`RequestAuthContext`] attribution and tenant ownership.
+    pub async fn create_with_auth(
+        &self,
+        req: &CreateSandboxRequest,
+        strategy_override: Option<&RoutingStrategySpec>,
+        auth_ctx: &RequestAuthContext,
+    ) -> Result<OutcomeEnvelope<SandboxHandle>, HourglassError> {
+        self.provision_internal(req, strategy_override, false, auth_ctx)
+            .await
     }
 
     /// Provisions a `Worker`-mode sandbox (`WorkloadMode::Worker`) through the Capability Gate +
@@ -349,9 +544,20 @@ impl SandboxRouter {
         req: &CreateSandboxRequest,
         strategy_override: Option<&RoutingStrategySpec>,
     ) -> Result<OutcomeEnvelope<SandboxHandle>, HourglassError> {
+        self.spawn_worker_with_auth(req, strategy_override, &RequestAuthContext::default())
+            .await
+    }
+
+    /// Provisions a `Worker`-mode sandbox with explicit caller [`RequestAuthContext`] attribution.
+    pub async fn spawn_worker_with_auth(
+        &self,
+        req: &CreateSandboxRequest,
+        strategy_override: Option<&RoutingStrategySpec>,
+        auth_ctx: &RequestAuthContext,
+    ) -> Result<OutcomeEnvelope<SandboxHandle>, HourglassError> {
         let mut worker_req = req.clone();
         worker_req.mode = WorkloadMode::Worker;
-        self.provision_internal(&worker_req, strategy_override, true)
+        self.provision_internal(&worker_req, strategy_override, true, auth_ctx)
             .await
     }
 
@@ -361,7 +567,35 @@ impl SandboxRouter {
         sandbox_id: &str,
         req: &ExecRequest,
     ) -> Result<OutcomeEnvelope<ExecOutput>, HourglassError> {
-        let entry = match self.lookup_active_sandbox(sandbox_id) {
+        self.exec_with_auth(sandbox_id, req, &RequestAuthContext::default())
+            .await
+    }
+
+    /// Executes an imperative command with strict tenant isolation and receipt attribution.
+    pub async fn exec_with_auth(
+        &self,
+        sandbox_id: &str,
+        req: &ExecRequest,
+        auth_ctx: &RequestAuthContext,
+    ) -> Result<OutcomeEnvelope<ExecOutput>, HourglassError> {
+        let caller_attr = match validate_auth_context_attribution(auth_ctx) {
+            Ok(attr) => attr,
+            Err(err) => {
+                return Err(self
+                    .emit_and_attach_failure(
+                        err,
+                        Some(sandbox_id),
+                        ROUTER_GATE_PROVIDER_ID,
+                        WorkloadMode::Command,
+                        SandboxOperation::Exec,
+                        &ResourceSpec::default(),
+                        false,
+                        &SandboxAttribution::default(),
+                    )
+                    .await);
+            }
+        };
+        let entry = match self.lookup_active_sandbox_for_auth(sandbox_id, &caller_attr) {
             Ok(entry) => entry,
             Err(err) => {
                 return Err(self
@@ -373,11 +607,13 @@ impl SandboxRouter {
                         SandboxOperation::Exec,
                         &ResourceSpec::default(),
                         false,
+                        &caller_attr,
                     )
                     .await);
             }
         };
-        self.exec_with_entry(&entry.provider_id, sandbox_id, req, &entry)
+        let op_attr = merge_operation_attribution(&entry.attribution, &caller_attr);
+        self.exec_with_entry(&entry.provider_id, sandbox_id, req, &entry, &op_attr)
             .await
     }
 
@@ -388,8 +624,59 @@ impl SandboxRouter {
         sandbox_id: &str,
         req: &ExecRequest,
     ) -> Result<OutcomeEnvelope<ExecOutput>, HourglassError> {
-        let entry = self.entry_or_default(provider_id, sandbox_id, WorkloadMode::Command);
-        self.exec_with_entry(provider_id, sandbox_id, req, &entry)
+        self.exec_on_with_auth(provider_id, sandbox_id, req, &RequestAuthContext::default())
+            .await
+    }
+
+    /// Executes an imperative command on an explicit provider with tenant isolation and attribution.
+    pub async fn exec_on_with_auth(
+        &self,
+        provider_id: &str,
+        sandbox_id: &str,
+        req: &ExecRequest,
+        auth_ctx: &RequestAuthContext,
+    ) -> Result<OutcomeEnvelope<ExecOutput>, HourglassError> {
+        let caller_attr = match validate_auth_context_attribution(auth_ctx) {
+            Ok(attr) => attr,
+            Err(err) => {
+                return Err(self
+                    .emit_and_attach_failure(
+                        err,
+                        Some(sandbox_id),
+                        ROUTER_GATE_PROVIDER_ID,
+                        WorkloadMode::Command,
+                        SandboxOperation::Exec,
+                        &ResourceSpec::default(),
+                        false,
+                        &SandboxAttribution::default(),
+                    )
+                    .await);
+            }
+        };
+        let entry = match self.entry_or_default_for_auth(
+            provider_id,
+            sandbox_id,
+            WorkloadMode::Command,
+            &caller_attr,
+        ) {
+            Ok(entry) => entry,
+            Err(err) => {
+                return Err(self
+                    .emit_and_attach_failure(
+                        err,
+                        Some(sandbox_id),
+                        ROUTER_GATE_PROVIDER_ID,
+                        WorkloadMode::Command,
+                        SandboxOperation::Exec,
+                        &ResourceSpec::default(),
+                        false,
+                        &caller_attr,
+                    )
+                    .await);
+            }
+        };
+        let op_attr = merge_operation_attribution(&entry.attribution, &caller_attr);
+        self.exec_with_entry(provider_id, sandbox_id, req, &entry, &op_attr)
             .await
     }
 
@@ -399,7 +686,35 @@ impl SandboxRouter {
         sandbox_id: &str,
         req: &FileWriteRequest,
     ) -> Result<OutcomeEnvelope<()>, HourglassError> {
-        let entry = match self.lookup_active_sandbox(sandbox_id) {
+        self.write_file_with_auth(sandbox_id, req, &RequestAuthContext::default())
+            .await
+    }
+
+    /// Writes binary-safe file contents with strict tenant isolation and receipt attribution.
+    pub async fn write_file_with_auth(
+        &self,
+        sandbox_id: &str,
+        req: &FileWriteRequest,
+        auth_ctx: &RequestAuthContext,
+    ) -> Result<OutcomeEnvelope<()>, HourglassError> {
+        let caller_attr = match validate_auth_context_attribution(auth_ctx) {
+            Ok(attr) => attr,
+            Err(err) => {
+                return Err(self
+                    .emit_and_attach_failure(
+                        err,
+                        Some(sandbox_id),
+                        ROUTER_GATE_PROVIDER_ID,
+                        WorkloadMode::Command,
+                        SandboxOperation::WriteFile,
+                        &ResourceSpec::default(),
+                        false,
+                        &SandboxAttribution::default(),
+                    )
+                    .await);
+            }
+        };
+        let entry = match self.lookup_active_sandbox_for_auth(sandbox_id, &caller_attr) {
             Ok(entry) => entry,
             Err(err) => {
                 return Err(self
@@ -411,11 +726,13 @@ impl SandboxRouter {
                         SandboxOperation::WriteFile,
                         &ResourceSpec::default(),
                         false,
+                        &caller_attr,
                     )
                     .await);
             }
         };
-        self.write_file_with_entry(&entry.provider_id, sandbox_id, req, &entry)
+        let op_attr = merge_operation_attribution(&entry.attribution, &caller_attr);
+        self.write_file_with_entry(&entry.provider_id, sandbox_id, req, &entry, &op_attr)
             .await
     }
 
@@ -426,8 +743,59 @@ impl SandboxRouter {
         sandbox_id: &str,
         req: &FileWriteRequest,
     ) -> Result<OutcomeEnvelope<()>, HourglassError> {
-        let entry = self.entry_or_default(provider_id, sandbox_id, WorkloadMode::Command);
-        self.write_file_with_entry(provider_id, sandbox_id, req, &entry)
+        self.write_file_on_with_auth(provider_id, sandbox_id, req, &RequestAuthContext::default())
+            .await
+    }
+
+    /// Writes binary-safe file contents on an explicit provider with tenant isolation and attribution.
+    pub async fn write_file_on_with_auth(
+        &self,
+        provider_id: &str,
+        sandbox_id: &str,
+        req: &FileWriteRequest,
+        auth_ctx: &RequestAuthContext,
+    ) -> Result<OutcomeEnvelope<()>, HourglassError> {
+        let caller_attr = match validate_auth_context_attribution(auth_ctx) {
+            Ok(attr) => attr,
+            Err(err) => {
+                return Err(self
+                    .emit_and_attach_failure(
+                        err,
+                        Some(sandbox_id),
+                        ROUTER_GATE_PROVIDER_ID,
+                        WorkloadMode::Command,
+                        SandboxOperation::WriteFile,
+                        &ResourceSpec::default(),
+                        false,
+                        &SandboxAttribution::default(),
+                    )
+                    .await);
+            }
+        };
+        let entry = match self.entry_or_default_for_auth(
+            provider_id,
+            sandbox_id,
+            WorkloadMode::Command,
+            &caller_attr,
+        ) {
+            Ok(entry) => entry,
+            Err(err) => {
+                return Err(self
+                    .emit_and_attach_failure(
+                        err,
+                        Some(sandbox_id),
+                        ROUTER_GATE_PROVIDER_ID,
+                        WorkloadMode::Command,
+                        SandboxOperation::WriteFile,
+                        &ResourceSpec::default(),
+                        false,
+                        &caller_attr,
+                    )
+                    .await);
+            }
+        };
+        let op_attr = merge_operation_attribution(&entry.attribution, &caller_attr);
+        self.write_file_with_entry(provider_id, sandbox_id, req, &entry, &op_attr)
             .await
     }
 
@@ -437,7 +805,35 @@ impl SandboxRouter {
         sandbox_id: &str,
         path: &str,
     ) -> Result<OutcomeEnvelope<FileReadResponse>, HourglassError> {
-        let entry = match self.lookup_active_sandbox(sandbox_id) {
+        self.read_file_with_auth(sandbox_id, path, &RequestAuthContext::default())
+            .await
+    }
+
+    /// Reads binary-safe file contents with strict tenant isolation and receipt attribution.
+    pub async fn read_file_with_auth(
+        &self,
+        sandbox_id: &str,
+        path: &str,
+        auth_ctx: &RequestAuthContext,
+    ) -> Result<OutcomeEnvelope<FileReadResponse>, HourglassError> {
+        let caller_attr = match validate_auth_context_attribution(auth_ctx) {
+            Ok(attr) => attr,
+            Err(err) => {
+                return Err(self
+                    .emit_and_attach_failure(
+                        err,
+                        Some(sandbox_id),
+                        ROUTER_GATE_PROVIDER_ID,
+                        WorkloadMode::Command,
+                        SandboxOperation::ReadFile,
+                        &ResourceSpec::default(),
+                        false,
+                        &SandboxAttribution::default(),
+                    )
+                    .await);
+            }
+        };
+        let entry = match self.lookup_active_sandbox_for_auth(sandbox_id, &caller_attr) {
             Ok(entry) => entry,
             Err(err) => {
                 return Err(self
@@ -449,11 +845,13 @@ impl SandboxRouter {
                         SandboxOperation::ReadFile,
                         &ResourceSpec::default(),
                         false,
+                        &caller_attr,
                     )
                     .await);
             }
         };
-        self.read_file_with_entry(&entry.provider_id, sandbox_id, path, &entry)
+        let op_attr = merge_operation_attribution(&entry.attribution, &caller_attr);
+        self.read_file_with_entry(&entry.provider_id, sandbox_id, path, &entry, &op_attr)
             .await
     }
 
@@ -464,8 +862,64 @@ impl SandboxRouter {
         sandbox_id: &str,
         path: &str,
     ) -> Result<OutcomeEnvelope<FileReadResponse>, HourglassError> {
-        let entry = self.entry_or_default(provider_id, sandbox_id, WorkloadMode::Command);
-        self.read_file_with_entry(provider_id, sandbox_id, path, &entry)
+        self.read_file_on_with_auth(
+            provider_id,
+            sandbox_id,
+            path,
+            &RequestAuthContext::default(),
+        )
+        .await
+    }
+
+    /// Reads binary-safe file contents on an explicit provider with tenant isolation and attribution.
+    pub async fn read_file_on_with_auth(
+        &self,
+        provider_id: &str,
+        sandbox_id: &str,
+        path: &str,
+        auth_ctx: &RequestAuthContext,
+    ) -> Result<OutcomeEnvelope<FileReadResponse>, HourglassError> {
+        let caller_attr = match validate_auth_context_attribution(auth_ctx) {
+            Ok(attr) => attr,
+            Err(err) => {
+                return Err(self
+                    .emit_and_attach_failure(
+                        err,
+                        Some(sandbox_id),
+                        ROUTER_GATE_PROVIDER_ID,
+                        WorkloadMode::Command,
+                        SandboxOperation::ReadFile,
+                        &ResourceSpec::default(),
+                        false,
+                        &SandboxAttribution::default(),
+                    )
+                    .await);
+            }
+        };
+        let entry = match self.entry_or_default_for_auth(
+            provider_id,
+            sandbox_id,
+            WorkloadMode::Command,
+            &caller_attr,
+        ) {
+            Ok(entry) => entry,
+            Err(err) => {
+                return Err(self
+                    .emit_and_attach_failure(
+                        err,
+                        Some(sandbox_id),
+                        ROUTER_GATE_PROVIDER_ID,
+                        WorkloadMode::Command,
+                        SandboxOperation::ReadFile,
+                        &ResourceSpec::default(),
+                        false,
+                        &caller_attr,
+                    )
+                    .await);
+            }
+        };
+        let op_attr = merge_operation_attribution(&entry.attribution, &caller_attr);
+        self.read_file_with_entry(provider_id, sandbox_id, path, &entry, &op_attr)
             .await
     }
 
@@ -474,7 +928,34 @@ impl SandboxRouter {
         &self,
         sandbox_id: &str,
     ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError> {
-        let entry = match self.lookup_active_sandbox(sandbox_id) {
+        self.status_with_auth(sandbox_id, &RequestAuthContext::default())
+            .await
+    }
+
+    /// Queries lifecycle status with strict tenant isolation and receipt attribution.
+    pub async fn status_with_auth(
+        &self,
+        sandbox_id: &str,
+        auth_ctx: &RequestAuthContext,
+    ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError> {
+        let caller_attr = match validate_auth_context_attribution(auth_ctx) {
+            Ok(attr) => attr,
+            Err(err) => {
+                return Err(self
+                    .emit_and_attach_failure(
+                        err,
+                        Some(sandbox_id),
+                        ROUTER_GATE_PROVIDER_ID,
+                        WorkloadMode::Command,
+                        SandboxOperation::Status,
+                        &ResourceSpec::default(),
+                        false,
+                        &SandboxAttribution::default(),
+                    )
+                    .await);
+            }
+        };
+        let entry = match self.lookup_active_sandbox_for_auth(sandbox_id, &caller_attr) {
             Ok(entry) => entry,
             Err(err) => {
                 return Err(self
@@ -486,11 +967,13 @@ impl SandboxRouter {
                         SandboxOperation::Status,
                         &ResourceSpec::default(),
                         false,
+                        &caller_attr,
                     )
                     .await);
             }
         };
-        self.status_with_entry(&entry.provider_id, sandbox_id, &entry)
+        let op_attr = merge_operation_attribution(&entry.attribution, &caller_attr);
+        self.status_with_entry(&entry.provider_id, sandbox_id, &entry, &op_attr)
             .await
     }
 
@@ -500,8 +983,58 @@ impl SandboxRouter {
         provider_id: &str,
         sandbox_id: &str,
     ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError> {
-        let entry = self.entry_or_default(provider_id, sandbox_id, WorkloadMode::Command);
-        self.status_with_entry(provider_id, sandbox_id, &entry)
+        self.status_on_with_auth(provider_id, sandbox_id, &RequestAuthContext::default())
+            .await
+    }
+
+    /// Queries lifecycle status on an explicit provider with tenant isolation and attribution.
+    pub async fn status_on_with_auth(
+        &self,
+        provider_id: &str,
+        sandbox_id: &str,
+        auth_ctx: &RequestAuthContext,
+    ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError> {
+        let caller_attr = match validate_auth_context_attribution(auth_ctx) {
+            Ok(attr) => attr,
+            Err(err) => {
+                return Err(self
+                    .emit_and_attach_failure(
+                        err,
+                        Some(sandbox_id),
+                        ROUTER_GATE_PROVIDER_ID,
+                        WorkloadMode::Command,
+                        SandboxOperation::Status,
+                        &ResourceSpec::default(),
+                        false,
+                        &SandboxAttribution::default(),
+                    )
+                    .await);
+            }
+        };
+        let entry = match self.entry_or_default_for_auth(
+            provider_id,
+            sandbox_id,
+            WorkloadMode::Command,
+            &caller_attr,
+        ) {
+            Ok(entry) => entry,
+            Err(err) => {
+                return Err(self
+                    .emit_and_attach_failure(
+                        err,
+                        Some(sandbox_id),
+                        ROUTER_GATE_PROVIDER_ID,
+                        WorkloadMode::Command,
+                        SandboxOperation::Status,
+                        &ResourceSpec::default(),
+                        false,
+                        &caller_attr,
+                    )
+                    .await);
+            }
+        };
+        let op_attr = merge_operation_attribution(&entry.attribution, &caller_attr);
+        self.status_with_entry(provider_id, sandbox_id, &entry, &op_attr)
             .await
     }
 
@@ -510,7 +1043,34 @@ impl SandboxRouter {
         &self,
         sandbox_id: &str,
     ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError> {
-        let entry = match self.lookup_active_sandbox(sandbox_id) {
+        self.drain_with_auth(sandbox_id, &RequestAuthContext::default())
+            .await
+    }
+
+    /// Initiates graceful `Worker` drain with strict tenant isolation and receipt attribution.
+    pub async fn drain_with_auth(
+        &self,
+        sandbox_id: &str,
+        auth_ctx: &RequestAuthContext,
+    ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError> {
+        let caller_attr = match validate_auth_context_attribution(auth_ctx) {
+            Ok(attr) => attr,
+            Err(err) => {
+                return Err(self
+                    .emit_and_attach_failure(
+                        err,
+                        Some(sandbox_id),
+                        ROUTER_GATE_PROVIDER_ID,
+                        WorkloadMode::Worker,
+                        SandboxOperation::Drain,
+                        &ResourceSpec::default(),
+                        false,
+                        &SandboxAttribution::default(),
+                    )
+                    .await);
+            }
+        };
+        let entry = match self.lookup_active_sandbox_for_auth(sandbox_id, &caller_attr) {
             Ok(entry) => entry,
             Err(err) => {
                 return Err(self
@@ -522,11 +1082,13 @@ impl SandboxRouter {
                         SandboxOperation::Drain,
                         &ResourceSpec::default(),
                         false,
+                        &caller_attr,
                     )
                     .await);
             }
         };
-        self.drain_with_entry(&entry.provider_id, sandbox_id, &entry)
+        let op_attr = merge_operation_attribution(&entry.attribution, &caller_attr);
+        self.drain_with_entry(&entry.provider_id, sandbox_id, &entry, &op_attr)
             .await
     }
 
@@ -536,13 +1098,91 @@ impl SandboxRouter {
         provider_id: &str,
         sandbox_id: &str,
     ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError> {
-        let entry = self.entry_or_default(provider_id, sandbox_id, WorkloadMode::Worker);
-        self.drain_with_entry(provider_id, sandbox_id, &entry).await
+        self.drain_on_with_auth(provider_id, sandbox_id, &RequestAuthContext::default())
+            .await
+    }
+
+    /// Initiates graceful `Worker` drain on an explicit provider with tenant isolation and attribution.
+    pub async fn drain_on_with_auth(
+        &self,
+        provider_id: &str,
+        sandbox_id: &str,
+        auth_ctx: &RequestAuthContext,
+    ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError> {
+        let caller_attr = match validate_auth_context_attribution(auth_ctx) {
+            Ok(attr) => attr,
+            Err(err) => {
+                return Err(self
+                    .emit_and_attach_failure(
+                        err,
+                        Some(sandbox_id),
+                        ROUTER_GATE_PROVIDER_ID,
+                        WorkloadMode::Worker,
+                        SandboxOperation::Drain,
+                        &ResourceSpec::default(),
+                        false,
+                        &SandboxAttribution::default(),
+                    )
+                    .await);
+            }
+        };
+        let entry = match self.entry_or_default_for_auth(
+            provider_id,
+            sandbox_id,
+            WorkloadMode::Worker,
+            &caller_attr,
+        ) {
+            Ok(entry) => entry,
+            Err(err) => {
+                return Err(self
+                    .emit_and_attach_failure(
+                        err,
+                        Some(sandbox_id),
+                        ROUTER_GATE_PROVIDER_ID,
+                        WorkloadMode::Worker,
+                        SandboxOperation::Drain,
+                        &ResourceSpec::default(),
+                        false,
+                        &caller_attr,
+                    )
+                    .await);
+            }
+        };
+        let op_attr = merge_operation_attribution(&entry.attribution, &caller_attr);
+        self.drain_with_entry(provider_id, sandbox_id, &entry, &op_attr)
+            .await
     }
 
     /// Destroys `sandbox_id` on its owning provider and removes it from the active registry.
     pub async fn destroy(&self, sandbox_id: &str) -> Result<OutcomeEnvelope<()>, HourglassError> {
-        let entry = match self.lookup_active_sandbox(sandbox_id) {
+        self.destroy_with_auth(sandbox_id, &RequestAuthContext::default())
+            .await
+    }
+
+    /// Destroys `sandbox_id` with strict tenant isolation and receipt attribution.
+    pub async fn destroy_with_auth(
+        &self,
+        sandbox_id: &str,
+        auth_ctx: &RequestAuthContext,
+    ) -> Result<OutcomeEnvelope<()>, HourglassError> {
+        let caller_attr = match validate_auth_context_attribution(auth_ctx) {
+            Ok(attr) => attr,
+            Err(err) => {
+                return Err(self
+                    .emit_and_attach_failure(
+                        err,
+                        Some(sandbox_id),
+                        ROUTER_GATE_PROVIDER_ID,
+                        WorkloadMode::Command,
+                        SandboxOperation::Destroy,
+                        &ResourceSpec::default(),
+                        false,
+                        &SandboxAttribution::default(),
+                    )
+                    .await);
+            }
+        };
+        let entry = match self.lookup_active_sandbox_for_auth(sandbox_id, &caller_attr) {
             Ok(entry) => entry,
             Err(err) => {
                 return Err(self
@@ -554,11 +1194,13 @@ impl SandboxRouter {
                         SandboxOperation::Destroy,
                         &ResourceSpec::default(),
                         false,
+                        &caller_attr,
                     )
                     .await);
             }
         };
-        self.destroy_with_entry(&entry.provider_id, sandbox_id, &entry)
+        let op_attr = merge_operation_attribution(&entry.attribution, &caller_attr);
+        self.destroy_with_entry(&entry.provider_id, sandbox_id, &entry, &op_attr)
             .await
     }
 
@@ -569,8 +1211,58 @@ impl SandboxRouter {
         provider_id: &str,
         sandbox_id: &str,
     ) -> Result<OutcomeEnvelope<()>, HourglassError> {
-        let entry = self.entry_or_default(provider_id, sandbox_id, WorkloadMode::Command);
-        self.destroy_with_entry(provider_id, sandbox_id, &entry)
+        self.destroy_on_with_auth(provider_id, sandbox_id, &RequestAuthContext::default())
+            .await
+    }
+
+    /// Destroys a sandbox on an explicit provider with strict tenant isolation and attribution.
+    pub async fn destroy_on_with_auth(
+        &self,
+        provider_id: &str,
+        sandbox_id: &str,
+        auth_ctx: &RequestAuthContext,
+    ) -> Result<OutcomeEnvelope<()>, HourglassError> {
+        let caller_attr = match validate_auth_context_attribution(auth_ctx) {
+            Ok(attr) => attr,
+            Err(err) => {
+                return Err(self
+                    .emit_and_attach_failure(
+                        err,
+                        Some(sandbox_id),
+                        ROUTER_GATE_PROVIDER_ID,
+                        WorkloadMode::Command,
+                        SandboxOperation::Destroy,
+                        &ResourceSpec::default(),
+                        false,
+                        &SandboxAttribution::default(),
+                    )
+                    .await);
+            }
+        };
+        let entry = match self.entry_or_default_for_auth(
+            provider_id,
+            sandbox_id,
+            WorkloadMode::Command,
+            &caller_attr,
+        ) {
+            Ok(entry) => entry,
+            Err(err) => {
+                return Err(self
+                    .emit_and_attach_failure(
+                        err,
+                        Some(sandbox_id),
+                        ROUTER_GATE_PROVIDER_ID,
+                        WorkloadMode::Command,
+                        SandboxOperation::Destroy,
+                        &ResourceSpec::default(),
+                        false,
+                        &caller_attr,
+                    )
+                    .await);
+            }
+        };
+        let op_attr = merge_operation_attribution(&entry.attribution, &caller_attr);
+        self.destroy_with_entry(provider_id, sandbox_id, &entry, &op_attr)
             .await
     }
 
@@ -579,6 +1271,7 @@ impl SandboxRouter {
         req: &CreateSandboxRequest,
         strategy_override: Option<&RoutingStrategySpec>,
         use_spawn_worker_method: bool,
+        auth_ctx: &RequestAuthContext,
     ) -> Result<OutcomeEnvelope<SandboxHandle>, HourglassError> {
         let provider_refs: Vec<&dyn SandboxProvider> =
             self.providers.iter().map(Arc::as_ref).collect();
@@ -587,6 +1280,30 @@ impl SandboxRouter {
         if let Ok(Some(gpu)) = resolve_requested_gpu(req) {
             effective_req_resources.gpu = Some(gpu);
         }
+
+        let op = if use_spawn_worker_method || req.mode == WorkloadMode::Worker {
+            SandboxOperation::SpawnWorker
+        } else {
+            SandboxOperation::Create
+        };
+
+        let attribution = match resolve_create_attribution(auth_ctx, req) {
+            Ok(attr) => attr,
+            Err(err) => {
+                return Err(self
+                    .emit_and_attach_failure(
+                        err,
+                        None,
+                        ROUTER_GATE_PROVIDER_ID,
+                        req.mode,
+                        op,
+                        &effective_req_resources,
+                        false,
+                        &SandboxAttribution::default(),
+                    )
+                    .await);
+            }
+        };
 
         // Stage 1: Capability Gate security boundary.
         let eligible = filter_eligible_providers(&provider_refs, req);
@@ -604,6 +1321,7 @@ impl SandboxRouter {
                     SandboxOperation::RouteGate,
                     &effective_req_resources,
                     false,
+                    &attribution,
                 )
                 .await);
         }
@@ -625,6 +1343,7 @@ impl SandboxRouter {
                         SandboxOperation::RouteGate,
                         &effective_req_resources,
                         false,
+                        &attribution,
                     )
                     .await);
             }
@@ -646,6 +1365,7 @@ impl SandboxRouter {
                         SandboxOperation::RouteGate,
                         &effective_req_resources,
                         false,
+                        &attribution,
                     )
                     .await);
             }
@@ -659,6 +1379,7 @@ impl SandboxRouter {
                         SandboxOperation::RouteGate,
                         &effective_req_resources,
                         false,
+                        &attribution,
                     )
                     .await);
             }
@@ -671,16 +1392,10 @@ impl SandboxRouter {
             &candidates[..1]
         };
 
-        let op = if use_spawn_worker_method || req.mode == WorkloadMode::Worker {
-            SandboxOperation::SpawnWorker
-        } else {
-            SandboxOperation::Create
-        };
-
         let mut last_error: Option<HourglassError> = None;
 
         // Stage 3 & 4: Execute candidate attempts, emitting scrubbed receipts for every failed
-        // attempt and enriching + emitting the winning receipt on success.
+        // attempt and enriching + signing + emitting the winning receipt on success.
         for candidate in attempt_slice {
             let candidate_id = candidate.provider_id();
             let attempt_result = if use_spawn_worker_method || req.mode == WorkloadMode::Worker {
@@ -716,23 +1431,33 @@ impl SandboxRouter {
                             min_vram_gb: tracked_resources.gpu.as_ref().and_then(|g| g.min_vram_gb),
                         });
                     }
-                    self.record_sandbox_owner(
+                    self.record_sandbox_owner_internal(
                         &envelope.data.sandbox_id,
                         candidate_id,
                         envelope.data.mode,
                         tracked_resources,
+                        true,
+                        attribution.clone(),
                     );
-                    envelope.receipt = self.prepare_success_receipt(
+                    let receipt = self.prepare_success_receipt(
                         envelope.receipt,
                         Some(&envelope.data.sandbox_id),
                         candidate_id,
                         envelope.data.mode,
                         None,
+                        &attribution,
                     );
-                    self.sink.emit(&envelope.receipt).await?;
+                    envelope.receipt = self.finalize_and_emit_success(receipt).await?;
                     return Ok(envelope);
                 }
                 Err(err) => {
+                    if let Some(orphan_id) = err
+                        .receipt()
+                        .and_then(|r| r.sandbox_id.as_deref())
+                        .and_then(sanitize_identifier)
+                    {
+                        self.record_sandbox_attribution(&orphan_id, attribution.clone());
+                    }
                     let retryable = err.failure_code().is_retryable();
                     let enriched_err = self
                         .emit_and_attach_failure(
@@ -743,6 +1468,7 @@ impl SandboxRouter {
                             op,
                             &effective_req_resources,
                             false,
+                            &attribution,
                         )
                         .await;
 
@@ -768,6 +1494,7 @@ impl SandboxRouter {
         sandbox_id: &str,
         req: &ExecRequest,
         entry: &ActiveSandboxEntry,
+        attribution: &SandboxAttribution,
     ) -> Result<OutcomeEnvelope<ExecOutput>, HourglassError> {
         let provider = match self.require_provider(provider_id) {
             Ok(p) => p,
@@ -781,6 +1508,7 @@ impl SandboxRouter {
                         SandboxOperation::Exec,
                         &entry.resources,
                         !entry.adapter_tracks_resources,
+                        attribution,
                     )
                     .await);
             }
@@ -792,14 +1520,15 @@ impl SandboxRouter {
                     self.sync_tracked_sandbox_resources(provider.as_ref(), sandbox_id, None);
                 let fallback_spec = (!entry.adapter_tracks_resources && synced.is_none())
                     .then_some(&entry.resources);
-                envelope.receipt = self.prepare_success_receipt(
+                let receipt = self.prepare_success_receipt(
                     envelope.receipt,
                     Some(sandbox_id),
                     provider.provider_id(),
                     WorkloadMode::Command,
                     fallback_spec,
+                    attribution,
                 );
-                self.sink.emit(&envelope.receipt).await?;
+                envelope.receipt = self.finalize_and_emit_success(receipt).await?;
                 Ok(envelope)
             }
             Err(err) => {
@@ -816,6 +1545,7 @@ impl SandboxRouter {
                         SandboxOperation::Exec,
                         effective_spec,
                         allow_gpu_backfill,
+                        attribution,
                     )
                     .await)
             }
@@ -828,6 +1558,7 @@ impl SandboxRouter {
         sandbox_id: &str,
         req: &FileWriteRequest,
         entry: &ActiveSandboxEntry,
+        attribution: &SandboxAttribution,
     ) -> Result<OutcomeEnvelope<()>, HourglassError> {
         let provider = match self.require_provider(provider_id) {
             Ok(p) => p,
@@ -841,6 +1572,7 @@ impl SandboxRouter {
                         SandboxOperation::WriteFile,
                         &entry.resources,
                         !entry.adapter_tracks_resources,
+                        attribution,
                     )
                     .await);
             }
@@ -852,14 +1584,15 @@ impl SandboxRouter {
                     self.sync_tracked_sandbox_resources(provider.as_ref(), sandbox_id, None);
                 let fallback_spec = (!entry.adapter_tracks_resources && synced.is_none())
                     .then_some(&entry.resources);
-                envelope.receipt = self.prepare_success_receipt(
+                let receipt = self.prepare_success_receipt(
                     envelope.receipt,
                     Some(sandbox_id),
                     provider.provider_id(),
                     WorkloadMode::Command,
                     fallback_spec,
+                    attribution,
                 );
-                self.sink.emit(&envelope.receipt).await?;
+                envelope.receipt = self.finalize_and_emit_success(receipt).await?;
                 Ok(envelope)
             }
             Err(err) => {
@@ -876,6 +1609,7 @@ impl SandboxRouter {
                         SandboxOperation::WriteFile,
                         effective_spec,
                         allow_gpu_backfill,
+                        attribution,
                     )
                     .await)
             }
@@ -888,6 +1622,7 @@ impl SandboxRouter {
         sandbox_id: &str,
         path: &str,
         entry: &ActiveSandboxEntry,
+        attribution: &SandboxAttribution,
     ) -> Result<OutcomeEnvelope<FileReadResponse>, HourglassError> {
         let provider = match self.require_provider(provider_id) {
             Ok(p) => p,
@@ -901,6 +1636,7 @@ impl SandboxRouter {
                         SandboxOperation::ReadFile,
                         &entry.resources,
                         !entry.adapter_tracks_resources,
+                        attribution,
                     )
                     .await);
             }
@@ -912,14 +1648,15 @@ impl SandboxRouter {
                     self.sync_tracked_sandbox_resources(provider.as_ref(), sandbox_id, None);
                 let fallback_spec = (!entry.adapter_tracks_resources && synced.is_none())
                     .then_some(&entry.resources);
-                envelope.receipt = self.prepare_success_receipt(
+                let receipt = self.prepare_success_receipt(
                     envelope.receipt,
                     Some(sandbox_id),
                     provider.provider_id(),
                     WorkloadMode::Command,
                     fallback_spec,
+                    attribution,
                 );
-                self.sink.emit(&envelope.receipt).await?;
+                envelope.receipt = self.finalize_and_emit_success(receipt).await?;
                 Ok(envelope)
             }
             Err(err) => {
@@ -936,6 +1673,7 @@ impl SandboxRouter {
                         SandboxOperation::ReadFile,
                         effective_spec,
                         allow_gpu_backfill,
+                        attribution,
                     )
                     .await)
             }
@@ -947,6 +1685,7 @@ impl SandboxRouter {
         provider_id: &str,
         sandbox_id: &str,
         entry: &ActiveSandboxEntry,
+        attribution: &SandboxAttribution,
     ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError> {
         let provider = match self.require_provider(provider_id) {
             Ok(p) => p,
@@ -960,6 +1699,7 @@ impl SandboxRouter {
                         SandboxOperation::Status,
                         &entry.resources,
                         !entry.adapter_tracks_resources,
+                        attribution,
                     )
                     .await);
             }
@@ -974,15 +1714,16 @@ impl SandboxRouter {
                 );
                 let fallback_spec = (!entry.adapter_tracks_resources && synced.is_none())
                     .then_some(&entry.resources);
-                envelope.receipt = self.prepare_status_receipt(
+                let receipt = self.prepare_status_receipt(
                     envelope.receipt,
                     &envelope.data,
                     Some(sandbox_id),
                     provider.provider_id(),
                     DiagnosticStep::Status,
                     fallback_spec,
+                    attribution,
                 );
-                self.sink.emit(&envelope.receipt).await?;
+                envelope.receipt = self.finalize_and_emit_success(receipt).await?;
                 Ok(envelope)
             }
             Err(err) => {
@@ -999,6 +1740,7 @@ impl SandboxRouter {
                         SandboxOperation::Status,
                         effective_spec,
                         allow_gpu_backfill,
+                        attribution,
                     )
                     .await)
             }
@@ -1010,6 +1752,7 @@ impl SandboxRouter {
         provider_id: &str,
         sandbox_id: &str,
         entry: &ActiveSandboxEntry,
+        attribution: &SandboxAttribution,
     ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError> {
         let provider = match self.require_provider(provider_id) {
             Ok(p) => p,
@@ -1023,6 +1766,7 @@ impl SandboxRouter {
                         SandboxOperation::Drain,
                         &entry.resources,
                         !entry.adapter_tracks_resources,
+                        attribution,
                     )
                     .await);
             }
@@ -1037,15 +1781,16 @@ impl SandboxRouter {
                 );
                 let fallback_spec = (!entry.adapter_tracks_resources && synced.is_none())
                     .then_some(&entry.resources);
-                envelope.receipt = self.prepare_status_receipt(
+                let receipt = self.prepare_status_receipt(
                     envelope.receipt,
                     &envelope.data,
                     Some(sandbox_id),
                     provider.provider_id(),
                     DiagnosticStep::Drain,
                     fallback_spec,
+                    attribution,
                 );
-                self.sink.emit(&envelope.receipt).await?;
+                envelope.receipt = self.finalize_and_emit_success(receipt).await?;
                 Ok(envelope)
             }
             Err(err) => {
@@ -1062,6 +1807,7 @@ impl SandboxRouter {
                         SandboxOperation::Drain,
                         effective_spec,
                         allow_gpu_backfill,
+                        attribution,
                     )
                     .await)
             }
@@ -1073,6 +1819,7 @@ impl SandboxRouter {
         provider_id: &str,
         sandbox_id: &str,
         entry: &ActiveSandboxEntry,
+        attribution: &SandboxAttribution,
     ) -> Result<OutcomeEnvelope<()>, HourglassError> {
         let provider = match self.require_provider(provider_id) {
             Ok(p) => p,
@@ -1086,6 +1833,7 @@ impl SandboxRouter {
                         SandboxOperation::Destroy,
                         &entry.resources,
                         !entry.adapter_tracks_resources,
+                        attribution,
                     )
                     .await);
             }
@@ -1096,14 +1844,15 @@ impl SandboxRouter {
                 self.remove_sandbox_owner(sandbox_id);
                 let mode = envelope.receipt.mode;
                 let fallback_spec = (!entry.adapter_tracks_resources).then_some(&entry.resources);
-                envelope.receipt = self.prepare_success_receipt(
+                let receipt = self.prepare_success_receipt(
                     envelope.receipt,
                     Some(sandbox_id),
                     provider.provider_id(),
                     mode,
                     fallback_spec,
+                    attribution,
                 );
-                self.sink.emit(&envelope.receipt).await?;
+                envelope.receipt = self.finalize_and_emit_success(receipt).await?;
                 Ok(envelope)
             }
             Err(err) => Err(self
@@ -1115,19 +1864,22 @@ impl SandboxRouter {
                     SandboxOperation::Destroy,
                     &entry.resources,
                     !entry.adapter_tracks_resources,
+                    attribution,
                 )
                 .await),
         }
     }
 
-    fn record_sandbox_owner(
-        &self,
-        sandbox_id: &str,
-        provider_id: &str,
-        mode: WorkloadMode,
-        resources: ResourceSpec,
-    ) {
-        self.record_sandbox_owner_internal(sandbox_id, provider_id, mode, resources, true);
+    fn record_sandbox_attribution(&self, sandbox_id: &str, attribution: SandboxAttribution) {
+        let mut guard = self
+            .sandbox_attribution
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        if attribution.subject_id.is_some() || attribution.correlation_id.is_some() {
+            guard.insert(sandbox_id.to_string(), attribution);
+        } else {
+            guard.remove(sandbox_id);
+        }
     }
 
     fn record_sandbox_owner_internal(
@@ -1137,7 +1889,9 @@ impl SandboxRouter {
         mode: WorkloadMode,
         resources: ResourceSpec,
         adapter_tracks_resources: bool,
+        attribution: SandboxAttribution,
     ) {
+        self.record_sandbox_attribution(sandbox_id, attribution.clone());
         self.sandbox_owners
             .write()
             .unwrap_or_else(|p| p.into_inner())
@@ -1152,6 +1906,7 @@ impl SandboxRouter {
                     mode,
                     resources,
                     adapter_tracks_resources,
+                    attribution,
                 },
             );
     }
@@ -1185,60 +1940,110 @@ impl SandboxRouter {
             .write()
             .unwrap_or_else(|p| p.into_inner())
             .remove(sandbox_id);
+        self.retain_attribution_tombstone(sandbox_id);
     }
 
-    fn lookup_active_sandbox(
+    fn retain_attribution_tombstone(&self, sandbox_id: &str) {
+        let mut evicted = Vec::new();
+        {
+            let mut tombstones = self
+                .attribution_tombstones
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            tombstones.push_back(sandbox_id.to_string());
+            while tombstones.len() > MAX_RETAINED_ATTRIBUTION_TOMBSTONES {
+                if let Some(oldest) = tombstones.pop_front() {
+                    evicted.push(oldest);
+                }
+            }
+        }
+        if !evicted.is_empty() {
+            let owners = self
+                .sandbox_owners
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            let mut attr = self
+                .sandbox_attribution
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            for old_id in evicted {
+                if !owners.contains_key(&old_id) {
+                    attr.remove(&old_id);
+                }
+            }
+        }
+    }
+
+    fn lookup_active_sandbox_for_auth(
         &self,
         sandbox_id: &str,
+        caller_attr: &SandboxAttribution,
     ) -> Result<ActiveSandboxEntry, HourglassError> {
-        if let Some(entry) = self
+        let entry = if let Some(entry) = self
             .sandbox_metadata
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .get(sandbox_id)
             .cloned()
         {
-            return Ok(entry);
-        }
-
-        if let Some(provider_id) = self
+            entry
+        } else if let Some(provider_id) = self
             .sandbox_owners
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .get(sandbox_id)
             .cloned()
         {
-            return Ok(ActiveSandboxEntry {
+            let attr = self.sandbox_attribution(sandbox_id).unwrap_or_default();
+            ActiveSandboxEntry {
                 provider_id,
                 mode: WorkloadMode::Command,
                 resources: ResourceSpec::default(),
                 adapter_tracks_resources: true,
-            });
-        }
+                attribution: attr,
+            }
+        } else {
+            return Err(sandbox_not_found_error(sandbox_id));
+        };
 
-        Err(HourglassError::config(ConfigErrorKind::SandboxNotFound {
-            provider_id: ROUTER_GATE_PROVIDER_ID.to_string(),
-            sandbox_id: sanitize_identifier(sandbox_id).unwrap_or_else(|| "unknown".to_string()),
-        }))
+        enforce_tenant_isolation(
+            sandbox_id,
+            entry.attribution.subject_id.as_deref(),
+            caller_attr.subject_id.as_deref(),
+        )?;
+        Ok(entry)
     }
 
-    fn entry_or_default(
+    fn entry_or_default_for_auth(
         &self,
         provider_id: &str,
         sandbox_id: &str,
         fallback_mode: WorkloadMode,
-    ) -> ActiveSandboxEntry {
-        self.sandbox_metadata
+        caller_attr: &SandboxAttribution,
+    ) -> Result<ActiveSandboxEntry, HourglassError> {
+        let entry = self
+            .sandbox_metadata
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .get(sandbox_id)
             .cloned()
-            .unwrap_or_else(|| ActiveSandboxEntry {
-                provider_id: provider_id.to_string(),
-                mode: fallback_mode,
-                resources: ResourceSpec::default(),
-                adapter_tracks_resources: true,
-            })
+            .unwrap_or_else(|| {
+                let persisted_attr = self.sandbox_attribution(sandbox_id).unwrap_or_default();
+                ActiveSandboxEntry {
+                    provider_id: provider_id.to_string(),
+                    mode: fallback_mode,
+                    resources: ResourceSpec::default(),
+                    adapter_tracks_resources: true,
+                    attribution: persisted_attr,
+                }
+            });
+
+        enforce_tenant_isolation(
+            sandbox_id,
+            entry.attribution.subject_id.as_deref(),
+            caller_attr.subject_id.as_deref(),
+        )?;
+        Ok(entry)
     }
 
     fn require_provider(
@@ -1250,7 +2055,7 @@ impl SandboxRouter {
             .cloned()
             .ok_or_else(|| {
                 HourglassError::config(ConfigErrorKind::UnknownProvider {
-                    provider_id: sanitize_identifier(provider_id)
+                    provider_id: sanitize_provider_identifier(provider_id)
                         .unwrap_or_else(|| "unknown".to_string()),
                 })
             })
@@ -1345,6 +2150,15 @@ impl SandboxRouter {
         changed
     }
 
+    async fn finalize_and_emit_success(
+        &self,
+        mut receipt: Receipt,
+    ) -> Result<Receipt, HourglassError> {
+        self.sign_receipt(&mut receipt)?;
+        self.sink.emit(&receipt).await?;
+        Ok(receipt)
+    }
+
     fn prepare_success_receipt(
         &self,
         mut receipt: Receipt,
@@ -1352,11 +2166,12 @@ impl SandboxRouter {
         canonical_provider_id: &str,
         expected_mode: WorkloadMode,
         fallback_spec: Option<&ResourceSpec>,
+        attribution: &SandboxAttribution,
     ) -> Receipt {
         if sanitize_identifier(&receipt.receipt_id).is_none() {
             receipt.receipt_id = Receipt::new_receipt_id();
         }
-        receipt.provider = sanitize_identifier(canonical_provider_id)
+        receipt.provider = sanitize_provider_identifier(canonical_provider_id)
             .unwrap_or_else(|| ROUTER_GATE_PROVIDER_ID.to_string());
         receipt.sandbox_id = receipt
             .sandbox_id
@@ -1366,6 +2181,10 @@ impl SandboxRouter {
         receipt.mode = expected_mode;
         receipt.measurement_vantage = receipt.mode.measurement_vantage();
         receipt.outcome = ReceiptOutcome::success();
+        receipt.subject_id = attribution.subject_id.clone();
+        receipt.correlation_id = attribution.correlation_id.clone();
+        receipt.receipt_sha256 = None;
+        receipt.signature = None;
 
         let changed = self.enrich_receipt_from_fallback_spec(&mut receipt, fallback_spec);
 
@@ -1387,6 +2206,7 @@ impl SandboxRouter {
         receipt
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_status_receipt(
         &self,
         receipt: Receipt,
@@ -1395,6 +2215,7 @@ impl SandboxRouter {
         canonical_provider_id: &str,
         default_step: DiagnosticStep,
         fallback_spec: Option<&ResourceSpec>,
+        attribution: &SandboxAttribution,
     ) -> Receipt {
         let prior_step = receipt.outcome.diagnostic_step;
         let prior_code = receipt.outcome.failure_code;
@@ -1409,6 +2230,7 @@ impl SandboxRouter {
             canonical_provider_id,
             status.mode,
             effective_fallback,
+            attribution,
         );
         if status.state == SandboxState::Failed {
             if let Some(code) = status.failure_code.or(prior_code) {
@@ -1429,9 +2251,10 @@ impl SandboxRouter {
         operation: SandboxOperation,
         spec: &ResourceSpec,
         allow_gpu_backfill: bool,
+        attribution: &SandboxAttribution,
     ) -> Receipt {
-        let safe_provider =
-            sanitize_identifier(provider_id).unwrap_or_else(|| ROUTER_GATE_PROVIDER_ID.to_string());
+        let safe_provider = sanitize_provider_identifier(provider_id)
+            .unwrap_or_else(|| ROUTER_GATE_PROVIDER_ID.to_string());
         let safe_sandbox_id = sandbox_id.and_then(sanitize_identifier);
         let outcome = err.to_receipt_outcome();
 
@@ -1448,6 +2271,10 @@ impl SandboxRouter {
                 .or(safe_sandbox_id);
             receipt.measurement_vantage = receipt.mode.measurement_vantage();
             receipt.outcome = outcome;
+            receipt.subject_id = attribution.subject_id.clone();
+            receipt.correlation_id = attribution.correlation_id.clone();
+            receipt.receipt_sha256 = None;
+            receipt.signature = None;
             let changed = self.enrich_receipt_from_fallback_spec(
                 &mut receipt,
                 allow_gpu_backfill.then_some(spec),
@@ -1501,7 +2328,7 @@ impl SandboxRouter {
             gpu_seconds,
         };
 
-        Receipt::new(
+        let mut receipt = Receipt::new(
             safe_sandbox_id,
             safe_provider.clone(),
             mode,
@@ -1516,7 +2343,10 @@ impl SandboxRouter {
                 provider_reported_cost_usd: None,
             },
             outcome,
-        )
+        );
+        receipt.subject_id = attribution.subject_id.clone();
+        receipt.correlation_id = attribution.correlation_id.clone();
+        receipt
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1529,8 +2359,9 @@ impl SandboxRouter {
         operation: SandboxOperation,
         spec: &ResourceSpec,
         allow_gpu_backfill: bool,
+        attribution: &SandboxAttribution,
     ) -> HourglassError {
-        let receipt = self.prepare_failure_receipt(
+        let mut receipt = self.prepare_failure_receipt(
             &err,
             sandbox_id,
             provider_id,
@@ -1538,7 +2369,14 @@ impl SandboxRouter {
             operation,
             spec,
             allow_gpu_backfill,
+            attribution,
         );
+        if let Err(sign_err) = self.sign_receipt(&mut receipt) {
+            tracing::warn!(
+                sign_code = %sign_err.failure_code(),
+                "failed to sign failure receipt"
+            );
+        }
         if let Err(sink_err) = self.sink.emit(&receipt).await {
             tracing::warn!(
                 sink_code = %sink_err.failure_code(),
@@ -1549,15 +2387,87 @@ impl SandboxRouter {
     }
 }
 
+fn sandbox_not_found_error(sandbox_id: &str) -> HourglassError {
+    HourglassError::config(ConfigErrorKind::SandboxNotFound {
+        provider_id: ROUTER_GATE_PROVIDER_ID.to_string(),
+        sandbox_id: sanitize_identifier(sandbox_id).unwrap_or_else(|| "unknown".to_string()),
+    })
+}
+
+fn validate_optional_attribution_id(raw: Option<&str>) -> Result<Option<String>, HourglassError> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    if val != val.trim() || !is_safe_receipt_identifier(val, true) {
+        return Err(HourglassError::config(
+            ConfigErrorKind::InvalidReceiptIdentifier,
+        ));
+    }
+    Ok(Some(val.to_string()))
+}
+
+fn validate_auth_context_attribution(
+    auth_ctx: &RequestAuthContext,
+) -> Result<SandboxAttribution, HourglassError> {
+    let subject_id = validate_optional_attribution_id(auth_ctx.authenticated_subject.as_deref())?;
+    let correlation_id = validate_optional_attribution_id(auth_ctx.correlation_id.as_deref())?;
+    Ok(SandboxAttribution {
+        subject_id,
+        correlation_id,
+    })
+}
+
+fn resolve_create_attribution(
+    auth_ctx: &RequestAuthContext,
+    req: &CreateSandboxRequest,
+) -> Result<SandboxAttribution, HourglassError> {
+    let caller = validate_auth_context_attribution(auth_ctx)?;
+    let req_corr = validate_optional_attribution_id(req.correlation_id.as_deref())?;
+    Ok(SandboxAttribution {
+        subject_id: caller.subject_id,
+        correlation_id: caller.correlation_id.or(req_corr),
+    })
+}
+
+fn merge_operation_attribution(
+    sandbox_attr: &SandboxAttribution,
+    caller_attr: &SandboxAttribution,
+) -> SandboxAttribution {
+    SandboxAttribution {
+        subject_id: sandbox_attr
+            .subject_id
+            .clone()
+            .or_else(|| caller_attr.subject_id.clone()),
+        correlation_id: caller_attr
+            .correlation_id
+            .clone()
+            .or_else(|| sandbox_attr.correlation_id.clone()),
+    }
+}
+
+fn enforce_tenant_isolation(
+    sandbox_id: &str,
+    owner_subject: Option<&str>,
+    caller_subject: Option<&str>,
+) -> Result<(), HourglassError> {
+    if owner_subject != caller_subject {
+        return Err(sandbox_not_found_error(sandbox_id));
+    }
+    Ok(())
+}
+
 fn sanitize_identifier(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 128 {
-        return None;
+    if is_safe_receipt_identifier(trimmed, true) {
+        Some(trimmed.to_string())
+    } else {
+        None
     }
-    if trimmed
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
-    {
+}
+
+fn sanitize_provider_identifier(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if is_safe_receipt_identifier(trimmed, false) {
         Some(trimmed.to_string())
     } else {
         None

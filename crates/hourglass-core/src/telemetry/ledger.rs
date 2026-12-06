@@ -21,6 +21,7 @@ const LEDGER_SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS receipts (
     receipt_id TEXT PRIMARY KEY NOT NULL,
     sandbox_id TEXT,
+    subject_id TEXT,
     provider TEXT NOT NULL,
     mode TEXT NOT NULL,
     operation TEXT NOT NULL,
@@ -112,6 +113,12 @@ pub struct ReceiptFilter {
     pub operation: Option<SandboxOperation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject_id: Option<String>,
+    /// When `true` and `subject_id` is `None`, restricts results to unscoped receipts (`subject_id IS NULL`)
+    /// so unattributed HTTP callers never observe tenant-scoped receipts.
+    #[serde(skip)]
+    pub unscoped_only: bool,
 }
 
 impl ReceiptFilter {
@@ -147,6 +154,20 @@ impl ReceiptFilter {
     /// Filters receipts to a specific `sandbox_id`.
     pub fn with_sandbox_id(mut self, sandbox_id: impl Into<String>) -> Self {
         self.sandbox_id = Some(sandbox_id.into());
+        self
+    }
+
+    /// Filters receipts to a specific `subject_id`.
+    pub fn with_subject_id(mut self, subject_id: impl Into<String>) -> Self {
+        self.subject_id = Some(subject_id.into());
+        self.unscoped_only = false;
+        self
+    }
+
+    /// Restricts results to unscoped receipts (`subject_id IS NULL`).
+    pub fn with_unscoped_only(mut self) -> Self {
+        self.subject_id = None;
+        self.unscoped_only = true;
         self
     }
 }
@@ -781,6 +802,10 @@ impl LocalLedgerSink {
         conn.execute_batch(LEDGER_SCHEMA_SQL)
             .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
         Self::ensure_migrated_columns(conn)?;
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_receipts_subject_id ON receipts (subject_id);",
+        )
+        .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
         Ok(())
     }
 
@@ -802,6 +827,7 @@ impl LocalLedgerSink {
 
     fn ensure_migrated_columns(conn: &Connection) -> Result<(), HourglassError> {
         const REQUIRED_ADDITIVE_COLUMNS: &[(&str, &str)] = &[
+            ("subject_id", "TEXT"),
             ("peak_memory_mb", "INTEGER"),
             ("gpu_model", "TEXT"),
             ("gpu_count", "INTEGER"),
@@ -883,6 +909,7 @@ impl LocalLedgerSink {
                 INSERT OR REPLACE INTO receipts (
                     receipt_id,
                     sandbox_id,
+                    subject_id,
                     provider,
                     mode,
                     operation,
@@ -910,12 +937,13 @@ impl LocalLedgerSink {
                 ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
                     ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20,
-                    ?21, ?22, ?23, ?24, ?25, ?26
+                    ?21, ?22, ?23, ?24, ?25, ?26, ?27
                 )
                 "#,
                 params![
                     scrubbed.receipt_id,
                     scrubbed.sandbox_id,
+                    scrubbed.subject_id,
                     scrubbed.provider,
                     mode_str,
                     op_str,
@@ -980,6 +1008,12 @@ impl LocalLedgerSink {
             clauses.push("sandbox_id = ?");
             values.push(SqlValue::Text(sandbox_id.clone()));
         }
+        if let Some(subject_id) = &filter.subject_id {
+            clauses.push("subject_id = ?");
+            values.push(SqlValue::Text(subject_id.clone()));
+        } else if filter.unscoped_only {
+            clauses.push("subject_id IS NULL");
+        }
 
         let mut sql = String::from("SELECT receipt_json FROM receipts");
         if !clauses.is_empty() {
@@ -1017,6 +1051,53 @@ impl LocalLedgerSink {
             receipts.push(scrub_and_validate_receipt(&parsed)?);
         }
         Ok(receipts)
+    }
+
+    /// Looks up the most recent authoritative provisioning `(subject_id, correlation_id)` for
+    /// `sandbox_id` (from `create` / `spawn_worker` receipts emitted by an actual provider,
+    /// ignoring `router` gate 404 probes), enabling server-restart tenant-isolation hydration
+    /// before unregistered cleanup paths execute.
+    pub fn latest_sandbox_attribution(
+        &self,
+        sandbox_id: &str,
+    ) -> Result<Option<(String, Option<String>)>, HourglassError> {
+        let raw_json: Option<String> = {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT receipt_json FROM receipts \
+                     WHERE sandbox_id = ?1 \
+                       AND operation IN ('create', 'spawn_worker') \
+                       AND provider != 'router' \
+                     ORDER BY rowid DESC LIMIT 1",
+                )
+                .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+            let mut rows = stmt
+                .query(params![sandbox_id])
+                .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+            match rows
+                .next()
+                .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?
+            {
+                Some(row) => Some(
+                    row.get::<_, String>(0)
+                        .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?,
+                ),
+                None => None,
+            }
+        };
+        let Some(json_str) = raw_json else {
+            return Ok(None);
+        };
+        let parsed: Receipt = serde_json::from_str(&json_str)
+            .map_err(|_| HourglassError::telemetry(FailureCode::InternalError))?;
+        let scrubbed = scrub_and_validate_receipt(&parsed)?;
+        Ok(scrubbed
+            .subject_id
+            .map(|subject_id| (subject_id, scrubbed.correlation_id)))
     }
 
     /// Aggregates stored receipts matching `filter` into [`ProviderBenchmarkSummary`] rows

@@ -6,7 +6,8 @@ use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap};
 use axum::middleware::Next;
 use axum::response::Response;
-use hourglass_core::RequestAuthContext;
+use hourglass_core::telemetry::is_safe_receipt_identifier;
+use hourglass_core::{DiagnosticStep, FailureCode, RequestAuthContext};
 use subtle::ConstantTimeEq;
 
 use crate::error::ApiError;
@@ -20,6 +21,12 @@ pub const HEADER_HOURGLASS_PROVIDER_KEY: &str = "x-hourglass-provider-key";
 
 /// Alternate header name used by clients attempting per-request BYOK credential passthrough.
 pub const HEADER_PROVIDER_API_KEY: &str = "x-provider-api-key";
+
+/// Optional scrubbed tenant/caller subject header (`X-Hourglass-Subject`).
+pub const HEADER_HOURGLASS_SUBJECT: &str = "x-hourglass-subject";
+
+/// Optional scrubbed request correlation header (`X-Hourglass-Correlation-Id`).
+pub const HEADER_HOURGLASS_CORRELATION_ID: &str = "x-hourglass-correlation-id";
 
 /// Gateway authentication configuration enforcing constant-time Bearer token verification.
 ///
@@ -117,21 +124,94 @@ pub fn constant_time_verify_digest(expected_sha256: &[u8; 32], candidate: &[u8])
     bool::from(expected_sha256.ct_eq(&actual_sha256))
 }
 
-/// Inspects request headers for BYOK override headers without ever reading or storing header values.
+fn extract_safe_optional_header(
+    headers: &HeaderMap,
+    header_name: &'static str,
+    error_message: &'static str,
+) -> Result<Option<String>, ApiError> {
+    let mut values = headers.get_all(header_name).iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(ApiError::bad_request(
+            error_message,
+            FailureCode::InternalError,
+            DiagnosticStep::Auth,
+        ));
+    }
+    let Ok(raw) = first.to_str() else {
+        return Err(ApiError::bad_request(
+            error_message,
+            FailureCode::InternalError,
+            DiagnosticStep::Auth,
+        ));
+    };
+    if raw != raw.trim() || !is_safe_receipt_identifier(raw, true) {
+        return Err(ApiError::bad_request(
+            error_message,
+            FailureCode::InternalError,
+            DiagnosticStep::Auth,
+        ));
+    }
+    Ok(Some(raw.to_string()))
+}
+
+/// Extracts validated `X-Hourglass-Subject`, `X-Hourglass-Correlation-Id`, and BYOK header flags
+/// into [`RequestAuthContext`], rejecting malformed attribution headers with a scrubbed `400 Bad Request`.
+pub fn extract_request_auth_context_checked(
+    headers: &HeaderMap,
+) -> Result<RequestAuthContext, ApiError> {
+    let authenticated_subject = extract_safe_optional_header(
+        headers,
+        HEADER_HOURGLASS_SUBJECT,
+        "invalid X-Hourglass-Subject header",
+    )?;
+    let correlation_id = extract_safe_optional_header(
+        headers,
+        HEADER_HOURGLASS_CORRELATION_ID,
+        "invalid X-Hourglass-Correlation-Id header",
+    )?;
+    let has_byok_override = headers.contains_key(HEADER_HOURGLASS_PROVIDER_KEY)
+        || headers.contains_key(HEADER_PROVIDER_API_KEY);
+    Ok(RequestAuthContext {
+        authenticated_subject,
+        correlation_id,
+        has_byok_override,
+    })
+}
+
+/// Inspects request headers for BYOK override headers without ever reading or storing secret header values.
 pub fn extract_request_auth_context(
     headers: &HeaderMap,
     authenticated_subject: Option<String>,
 ) -> RequestAuthContext {
     let has_byok_override = headers.contains_key(HEADER_HOURGLASS_PROVIDER_KEY)
         || headers.contains_key(HEADER_PROVIDER_API_KEY);
+    let header_subject = extract_safe_optional_header(
+        headers,
+        HEADER_HOURGLASS_SUBJECT,
+        "invalid X-Hourglass-Subject header",
+    )
+    .ok()
+    .flatten();
+    let correlation_id = extract_safe_optional_header(
+        headers,
+        HEADER_HOURGLASS_CORRELATION_ID,
+        "invalid X-Hourglass-Correlation-Id header",
+    )
+    .ok()
+    .flatten();
     RequestAuthContext {
-        authenticated_subject,
+        authenticated_subject: authenticated_subject.or(header_subject),
+        correlation_id,
         has_byok_override,
     }
 }
 
 /// Axum middleware protecting all `/v1/*` routes with constant-time Bearer token verification
-/// and populating [`RequestAuthContext`] (including BYOK header detection) in request extensions.
+/// and populating [`RequestAuthContext`] (including validated attribution headers and BYOK
+/// header detection) in request extensions.
 pub async fn require_v1_auth(
     State(state): State<GatewayRouterState>,
     mut request: Request,
@@ -150,107 +230,16 @@ pub async fn require_v1_auth(
         return Err(ApiError::from(err));
     }
 
-    let subject = state
-        .auth
-        .requires_bearer_auth()
-        .then(|| "gateway_bearer".to_string());
-    let ctx = extract_request_auth_context(request.headers(), subject);
+    let ctx = extract_request_auth_context_checked(request.headers())?;
     request.extensions_mut().insert(ctx);
 
     Ok(next.run(request).await)
 }
 
-/// Pure-Rust FIPS 180-4 SHA-256 implementation used to normalize arbitrary-length tokens
-/// into fixed 32-byte digests prior to `subtle::ConstantTimeEq` comparison.
-#[allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
+/// Computes a FIPS 180-4 SHA-256 digest using `hourglass_core::signing::sha256_bytes` (`sha2` crate)
+/// to normalize arbitrary-length tokens into fixed 32-byte digests prior to `subtle::ConstantTimeEq`.
 pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-
-    let mut state: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while (padded.len() % 64) != 56 {
-        padded.push(0x00);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-
-    for chunk in padded.chunks_exact(64) {
-        let mut w = [0u32; 64];
-        for (i, word_bytes) in chunk.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes([word_bytes[0], word_bytes[1], word_bytes[2], word_bytes[3]]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-
-        let mut a = state[0];
-        let mut b = state[1];
-        let mut c = state[2];
-        let mut d = state[3];
-        let mut e = state[4];
-        let mut f = state[5];
-        let mut g = state[6];
-        let mut h = state[7];
-
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = h
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-
-        state[0] = state[0].wrapping_add(a);
-        state[1] = state[1].wrapping_add(b);
-        state[2] = state[2].wrapping_add(c);
-        state[3] = state[3].wrapping_add(d);
-        state[4] = state[4].wrapping_add(e);
-        state[5] = state[5].wrapping_add(f);
-        state[6] = state[6].wrapping_add(g);
-        state[7] = state[7].wrapping_add(h);
-    }
-
-    let mut out = [0u8; 32];
-    for (idx, word) in state.iter().enumerate() {
-        out[idx * 4..(idx + 1) * 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
+    hourglass_core::signing::sha256_bytes(data)
 }
 
 #[cfg(test)]
@@ -278,6 +267,17 @@ mod tests {
                 0xf2, 0x00, 0x15, 0xad
             ]
         );
+
+        // Two-block FIPS 180-4 test vector (56 bytes -> 2 compression blocks).
+        let two_block = sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq");
+        assert_eq!(
+            two_block,
+            [
+                0x24, 0x8d, 0x6a, 0x61, 0xd2, 0x06, 0x38, 0xb8, 0xe5, 0xc0, 0x26, 0x93, 0x0c, 0x3e,
+                0x60, 0x39, 0xa3, 0x3c, 0xe4, 0x59, 0x64, 0xff, 0x21, 0x67, 0xf6, 0xec, 0xed, 0xd4,
+                0x19, 0xdb, 0x06, 0xc1
+            ]
+        );
     }
 
     #[test]
@@ -294,5 +294,28 @@ mod tests {
         assert!(!auth.verify_authorization_header(Some("Basic dXNlcjpwYXNz")));
         assert!(!auth.verify_authorization_header(Some("Bearer wrong")));
         assert!(!auth.verify_authorization_header(Some(&format!("Bearer {secret}_extra"))));
+    }
+
+    #[test]
+    fn extract_request_auth_context_prefers_verified_subject_over_header() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HEADER_HOURGLASS_SUBJECT,
+            "org:spoofed:user:mallory".parse().unwrap(),
+        );
+        headers.insert(HEADER_HOURGLASS_CORRELATION_ID, "corr-123".parse().unwrap());
+
+        let ctx = extract_request_auth_context(&headers, Some("org:verified:user:alice".into()));
+        assert_eq!(
+            ctx.authenticated_subject.as_deref(),
+            Some("org:verified:user:alice")
+        );
+        assert_eq!(ctx.correlation_id.as_deref(), Some("corr-123"));
+
+        let fallback = extract_request_auth_context(&headers, None);
+        assert_eq!(
+            fallback.authenticated_subject.as_deref(),
+            Some("org:spoofed:user:mallory")
+        );
     }
 }

@@ -1,0 +1,236 @@
+{
+  "benchmark": "hourglass-v0.4.0-live-gpu-lifecycle",
+  "started_at": "2026-12-06T06:39:55.013Z",
+  "finished_at": "2026-12-06T06:40:34.212Z",
+  "modal": {
+    "provider": "modal",
+    "gpu_sku": "T4:1",
+    "image": "nvidia/cuda:12.6.0-base-ubuntu24.04",
+    "beacon_cadence_ms": 100,
+    "rate_card": {
+      "pricing_catalog_version": "2026.12.3",
+      "billing_model": "active_cpu",
+      "vcpu_per_second_usd": 0.0000131,
+      "memory_gb_per_second_usd": 0.00000222,
+      "gpu_t4_per_second_usd": 0.000164
+    },
+    "iterations": [
+      {
+        "iteration": 1,
+        "sandbox_id": "sb-wzYUoLCTh1SCM4Vrv8IcN3",
+        "gpu_sku": "T4:1",
+        "vcpu": 2,
+        "memory_mb": 2048,
+        "nvidia_smi": "Tesla T4, 15360 MiB, 620.70.06",
+        "create_ms": 962,
+        "exec_ms": 999,
+        "destroy_ack_ms": 125,
+        "teardown_ms": 852,
+        "lifecycle_core_ms": 2813,
+        "poll_exit_code": 137,
+        "pre_destroy_beacon_count": 8,
+        "during_destroy_beacon_count": 2,
+        "post_ack_beacon_count": 0,
+        "post_destroy_beacon_count": 0,
+        "post_ack_zombie_egress_ms": 0,
+        "post_destroy_zombie_egress_ms": 0,
+        "active_seconds": 3.206,
+        "gpu_seconds": 3.206,
+        "catalog_estimated_cost_usd": 0.000624
+      },
+      {
+        "iteration": 2,
+        "sandbox_id": "sb-Tw6B2YU2bbdyTLgPWu6znU",
+        "gpu_sku": "T4:1",
+        "vcpu": 2,
+        "memory_mb": 2048,
+        "nvidia_smi": "Tesla T4, 15360 MiB, 620.70.06",
+        "create_ms": 338,
+        "exec_ms": 1001,
+        "destroy_ack_ms": 137,
+        "teardown_ms": 837,
+        "lifecycle_core_ms": 2176,
+        "poll_exit_code": 137,
+        "pre_destroy_beacon_count": 8,
+        "during_destroy_beacon_count": 2,
+        "post_ack_beacon_count": 0,
+        "post_destroy_beacon_count": 0,
+        "post_ack_zombie_egress_ms": 0,
+        "post_destroy_zombie_egress_ms": 0,
+        "active_seconds": 3.159,
+        "gpu_seconds": 3.159,
+        "catalog_estimated_cost_usd": 0.000615
+      },
+      {
+        "iteration": 3,
+        "sandbox_id": "sb-6qAf9cShpzw7hnjPIqAJr7",
+        "gpu_sku": "T4:1",
+        "vcpu": 2,
+        "memory_mb": 2048,
+        "nvidia_smi": "Tesla T4, 15360 MiB, 620.70.06",
+        "create_ms": 549,
+        "exec_ms": 1035,
+        "destroy_ack_ms": 129,
+        "teardown_ms": 983,
+        "lifecycle_core_ms": 2567,
+        "poll_exit_code": 137,
+        "pre_destroy_beacon_count": 8,
+        "during_destroy_beacon_count": 2,
+        "post_ack_beacon_count": 0,
+        "post_destroy_beacon_count": 0,
+        "post_ack_zombie_egress_ms": 0,
+        "post_destroy_zombie_egress_ms": 0,
+        "active_seconds": 3.342,
+        "gpu_seconds": 3.342,
+        "catalog_estimated_cost_usd": 0.00065
+      },
+      {
+        "iteration": 4,
+        "sandbox_id": "sb-lcVzJiawmLwTQoHIpIP1sE",
+        "gpu_sku": "T4:1",
+        "vcpu": 2,
+        "memory_mb": 2048,
+        "nvidia_smi": "Tesla T4, 15360 MiB, 620.70.06",
+        "create_ms": 737,
+        "exec_ms": 1249,
+        "destroy_ack_ms": 113,
+        "teardown_ms": 685,
+        "lifecycle_core_ms": 2671,
+        "poll_exit_code": 137,
+        "pre_destroy_beacon_count": 8,
+        "during_destroy_beacon_count": 2,
+        "post_ack_beacon_count": 0,
+        "post_destroy_beacon_count": 0,
+        "post_ack_zombie_egress_ms": 0,
+        "post_destroy_zombie_egress_ms": 0,
+        "active_seconds": 3.262,
+        "gpu_seconds": 3.262,
+        "catalog_estimated_cost_usd": 0.000635
+      },
+      {
+        "iteration": 5,
+        "sandbox_id": "sb-InGSxmrc7rKWm42gSs3HXT",
+        "gpu_sku": "T4:1",
+        "vcpu": 2,
+        "memory_mb": 2048,
+        "nvidia_smi": "Tesla T4, 15360 MiB, 620.70.06",
+        "create_ms": 844,
+        "exec_ms": 1079,
+        "destroy_ack_ms": 113,
+        "teardown_ms": 1392,
+        "lifecycle_core_ms": 3315,
+        "poll_exit_code": 137,
+        "pre_destroy_beacon_count": 8,
+        "during_destroy_beacon_count": 2,
+        "post_ack_beacon_count": 0,
+        "post_destroy_beacon_count": 0,
+        "post_ack_zombie_egress_ms": 0,
+        "post_destroy_zombie_egress_ms": 0,
+        "active_seconds": 3.775,
+        "gpu_seconds": 3.775,
+        "catalog_estimated_cost_usd": 0.000735
+      }
+    ],
+    "summary": {
+      "create_ms": {
+        "n": 5,
+        "min": 338,
+        "p50": 737,
+        "p95": 962,
+        "max": 962,
+        "mean": 686
+      },
+      "exec_ms": {
+        "n": 5,
+        "min": 999,
+        "p50": 1035,
+        "p95": 1249,
+        "max": 1249,
+        "mean": 1072.6
+      },
+      "destroy_ack_ms": {
+        "n": 5,
+        "min": 113,
+        "p50": 125,
+        "p95": 137,
+        "max": 137,
+        "mean": 123.4
+      },
+      "teardown_ms": {
+        "n": 5,
+        "min": 685,
+        "p50": 852,
+        "p95": 1392,
+        "max": 1392,
+        "mean": 949.8
+      },
+      "lifecycle_core_ms": {
+        "n": 5,
+        "min": 2176,
+        "p50": 2671,
+        "p95": 3315,
+        "max": 3315,
+        "mean": 2708.4
+      },
+      "post_ack_zombie_egress_ms": {
+        "n": 5,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "max": 0,
+        "mean": 0
+      },
+      "post_destroy_zombie_egress_ms": {
+        "n": 5,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "max": 0,
+        "mean": 0
+      },
+      "total_gpu_seconds": 16.744,
+      "total_catalog_estimated_cost_usd": 0.003259
+    },
+    "lingering_sandboxes": []
+  },
+  "fly": {
+    "provider": "fly",
+    "status": "unavailable",
+    "note": "Public Fly Machines GPU infrastructure shut down on July 31, 2026; live API rejects GPU machine creation.",
+    "attempts": [
+      {
+        "region": "iad",
+        "gpu_kind": "a10",
+        "http_status": 400,
+        "response": {
+          "error": "GPU machines are no longer supported: config.guest.gpu_kind and config.guest.gpus must be unset"
+        }
+      },
+      {
+        "region": "ord",
+        "gpu_kind": "a10",
+        "http_status": 400,
+        "response": {
+          "error": "GPU machines are no longer supported: config.guest.gpu_kind and config.guest.gpus must be unset"
+        }
+      },
+      {
+        "region": "iad",
+        "gpu_kind": "l40s",
+        "http_status": 400,
+        "response": {
+          "error": "GPU machines are no longer supported: config.guest.gpu_kind and config.guest.gpus must be unset"
+        }
+      },
+      {
+        "region": "ord",
+        "gpu_kind": "l40s",
+        "http_status": 400,
+        "response": {
+          "error": "GPU machines are no longer supported: config.guest.gpu_kind and config.guest.gpus must be unset"
+        }
+      }
+    ],
+    "lingering_apps": []
+  }
+}

@@ -3,7 +3,7 @@
 pub mod engine;
 pub mod strategies;
 
-pub use engine::{SandboxRouter, SandboxRouterBuilder};
+pub use engine::{SandboxAttribution, SandboxRouter, SandboxRouterBuilder};
 pub use strategies::{
     strategy_from_spec, CheapestStrategy, ExplicitStrategy, FallbackChainStrategy,
     WeightedSplitStrategy,
@@ -1395,5 +1395,360 @@ mod tests {
             .expect_err("poisoned GPU model must fail closed");
         assert_error_no_canary_leak(&bad_err, DEFAULT_CANARY_SECRET, "poisoned GPU model gate");
         assert_eq!(bad_err.receipt().unwrap().resources.gpu_model, None);
+    }
+
+    struct BgReaperProvider {
+        inner: FakeSandboxProvider,
+        bg_sink: std::sync::RwLock<Option<Arc<dyn ReceiptSink>>>,
+        exec_calls: AtomicUsize,
+        write_calls: AtomicUsize,
+        read_calls: AtomicUsize,
+        status_calls: AtomicUsize,
+        drain_calls: AtomicUsize,
+        destroy_calls: AtomicUsize,
+    }
+
+    impl BgReaperProvider {
+        fn new(id: &str) -> Self {
+            Self {
+                inner: FakeSandboxProvider::new(id),
+                bg_sink: std::sync::RwLock::new(None),
+                exec_calls: AtomicUsize::new(0),
+                write_calls: AtomicUsize::new(0),
+                read_calls: AtomicUsize::new(0),
+                status_calls: AtomicUsize::new(0),
+                drain_calls: AtomicUsize::new(0),
+                destroy_calls: AtomicUsize::new(0),
+            }
+        }
+
+        async fn emit_simulated_ttl_reaper(&self, sandbox_id: &str) {
+            let sink = self.bg_sink.read().unwrap().clone().expect("bg sink");
+            let rcpt = Receipt::new(
+                Some(sandbox_id.to_string()),
+                self.inner.provider_id(),
+                WorkloadMode::Command,
+                SandboxOperation::Destroy,
+                false,
+                crate::types::ReceiptTimings {
+                    teardown_ms: Some(12),
+                    ..crate::types::ReceiptTimings::default()
+                },
+                crate::types::ReceiptResources::default(),
+                crate::types::ReceiptCost {
+                    billing_model: crate::types::BillingModel::Local,
+                    pricing_catalog_version: crate::DEFAULT_PRICING_CATALOG_VERSION.to_string(),
+                    catalog_estimated_cost_usd: 0.0,
+                    provider_reported_cost_usd: None,
+                },
+                crate::types::ReceiptOutcome::success(),
+            );
+            sink.emit(&rcpt).await.expect("emit background reaper");
+        }
+    }
+
+    #[async_trait]
+    impl SandboxProvider for BgReaperProvider {
+        fn capabilities(&self) -> &CapabilityDescriptor {
+            self.inner.capabilities()
+        }
+
+        fn attach_background_receipt_sink(&self, sink: Arc<dyn ReceiptSink>) {
+            *self.bg_sink.write().unwrap() = Some(sink);
+        }
+
+        async fn create(
+            &self,
+            req: &CreateSandboxRequest,
+        ) -> Result<OutcomeEnvelope<SandboxHandle>, HourglassError> {
+            self.inner.create(req).await
+        }
+
+        async fn exec(
+            &self,
+            sandbox_id: &str,
+            req: &ExecRequest,
+        ) -> Result<OutcomeEnvelope<ExecOutput>, HourglassError> {
+            self.exec_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.exec(sandbox_id, req).await
+        }
+
+        async fn write_file(
+            &self,
+            sandbox_id: &str,
+            req: &FileWriteRequest,
+        ) -> Result<OutcomeEnvelope<()>, HourglassError> {
+            self.write_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.write_file(sandbox_id, req).await
+        }
+
+        async fn read_file(
+            &self,
+            sandbox_id: &str,
+            path: &str,
+        ) -> Result<OutcomeEnvelope<FileReadResponse>, HourglassError> {
+            self.read_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.read_file(sandbox_id, path).await
+        }
+
+        async fn status(
+            &self,
+            sandbox_id: &str,
+        ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError> {
+            self.status_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.status(sandbox_id).await
+        }
+
+        async fn drain(
+            &self,
+            sandbox_id: &str,
+        ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError> {
+            self.drain_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.drain(sandbox_id).await
+        }
+
+        async fn destroy(&self, sandbox_id: &str) -> Result<OutcomeEnvelope<()>, HourglassError> {
+            self.destroy_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.destroy(sandbox_id).await
+        }
+    }
+
+    #[tokio::test]
+    async fn router_enforces_strict_tenant_isolation_attribution_and_ed25519_signing() {
+        let sink = Arc::new(RecordingReceiptSink::default());
+        let signer = Arc::new(crate::ReceiptSigner::generate_ephemeral("hg-router-v1").unwrap());
+        let pub_pem = signer.public_key_pem().unwrap();
+        let provider = Arc::new(BgReaperProvider::new("docker"));
+
+        let router = SandboxRouter::builder()
+            .provider(Arc::clone(&provider) as Arc<dyn SandboxProvider>)
+            .receipt_sink(Arc::clone(&sink) as Arc<dyn ReceiptSink>)
+            .receipt_signer(Arc::clone(&signer))
+            .build();
+
+        let tenant_a = crate::RequestAuthContext {
+            authenticated_subject: Some("org:acme:user:alice".to_string()),
+            correlation_id: Some("corr-alice-create".to_string()),
+            has_byok_override: false,
+        };
+        let tenant_b = crate::RequestAuthContext {
+            authenticated_subject: Some("org:other:user:bob".to_string()),
+            correlation_id: Some("corr-bob-probe".to_string()),
+            has_byok_override: false,
+        };
+        let unattributed = crate::RequestAuthContext::default();
+
+        // 1. Create sandbox as tenant A.
+        let req = CreateSandboxRequest::command("alpine:3.20");
+        let created = router
+            .create_with_auth(&req, None, &tenant_a)
+            .await
+            .expect("create for tenant A");
+        let sbx_id = created.data.sandbox_id.clone();
+        assert_eq!(
+            created.receipt.subject_id.as_deref(),
+            Some("org:acme:user:alice")
+        );
+        assert_eq!(
+            created.receipt.correlation_id.as_deref(),
+            Some("corr-alice-create")
+        );
+        crate::verify_receipt_signature(&created.receipt, &pub_pem).expect("signed create receipt");
+
+        // 2. Cross-tenant (tenant B) AND unattributed callers MUST fail closed with 404 SandboxNotFound
+        //    on EVERY operation without calling the provider or leaking tenant A's attribution!
+        for attacker in [&tenant_b, &unattributed] {
+            let e_exec = router
+                .exec_with_auth(&sbx_id, &ExecRequest::new(["echo", "hi"]), attacker)
+                .await
+                .expect_err("cross-tenant exec must 404");
+            assert!(matches!(
+                e_exec.config_error,
+                Some(ConfigErrorKind::SandboxNotFound { .. })
+            ));
+            let exec_rcpt = e_exec.receipt().expect("signed failure receipt");
+            assert_eq!(exec_rcpt.provider, "router");
+            assert_eq!(exec_rcpt.subject_id, attacker.authenticated_subject);
+            assert_eq!(exec_rcpt.correlation_id, attacker.correlation_id);
+            crate::verify_receipt_signature(exec_rcpt, &pub_pem).unwrap();
+
+            let e_write = router
+                .write_file_with_auth(
+                    &sbx_id,
+                    &FileWriteRequest {
+                        path: "/workspace/a.txt".to_string(),
+                        contents: b"nope".to_vec(),
+                    },
+                    attacker,
+                )
+                .await
+                .expect_err("cross-tenant write_file must 404");
+            assert!(matches!(
+                e_write.config_error,
+                Some(ConfigErrorKind::SandboxNotFound { .. })
+            ));
+
+            let e_read = router
+                .read_file_with_auth(&sbx_id, "/workspace/a.txt", attacker)
+                .await
+                .expect_err("cross-tenant read_file must 404");
+            assert!(matches!(
+                e_read.config_error,
+                Some(ConfigErrorKind::SandboxNotFound { .. })
+            ));
+
+            let e_status = router
+                .status_with_auth(&sbx_id, attacker)
+                .await
+                .expect_err("cross-tenant status must 404");
+            assert!(matches!(
+                e_status.config_error,
+                Some(ConfigErrorKind::SandboxNotFound { .. })
+            ));
+
+            let e_drain = router
+                .drain_with_auth(&sbx_id, attacker)
+                .await
+                .expect_err("cross-tenant drain must 404");
+            assert!(matches!(
+                e_drain.config_error,
+                Some(ConfigErrorKind::SandboxNotFound { .. })
+            ));
+
+            let e_destroy = router
+                .destroy_with_auth(&sbx_id, attacker)
+                .await
+                .expect_err("cross-tenant destroy must 404");
+            assert!(matches!(
+                e_destroy.config_error,
+                Some(ConfigErrorKind::SandboxNotFound { .. })
+            ));
+        }
+
+        // Provider must have received ZERO calls from cross-tenant probes!
+        assert_eq!(provider.exec_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(provider.write_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(provider.read_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(provider.status_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(provider.drain_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(provider.destroy_calls.load(Ordering::SeqCst), 0);
+
+        // 3. Owner (tenant A) succeeds; inherits creation correlation_id when omitted, and overrides when supplied.
+        let tenant_a_no_corr = crate::RequestAuthContext {
+            authenticated_subject: Some("org:acme:user:alice".to_string()),
+            correlation_id: None,
+            has_byok_override: false,
+        };
+        let exec_ok = router
+            .exec_with_auth(
+                &sbx_id,
+                &ExecRequest::new(["echo", "ok"]),
+                &tenant_a_no_corr,
+            )
+            .await
+            .expect("owner exec succeeds");
+        assert_eq!(
+            exec_ok.receipt.subject_id.as_deref(),
+            Some("org:acme:user:alice")
+        );
+        assert_eq!(
+            exec_ok.receipt.correlation_id.as_deref(),
+            Some("corr-alice-create")
+        );
+        crate::verify_receipt_signature(&exec_ok.receipt, &pub_pem).unwrap();
+
+        let tenant_a_custom_corr = crate::RequestAuthContext {
+            authenticated_subject: Some("org:acme:user:alice".to_string()),
+            correlation_id: Some("corr-alice-status-2".to_string()),
+            has_byok_override: false,
+        };
+        let status_ok = router
+            .status_with_auth(&sbx_id, &tenant_a_custom_corr)
+            .await
+            .expect("owner status succeeds");
+        assert_eq!(
+            status_ok.receipt.correlation_id.as_deref(),
+            Some("corr-alice-status-2")
+        );
+        crate::verify_receipt_signature(&status_ok.receipt, &pub_pem).unwrap();
+
+        // 4. Background TTL reaper receipt inherits attribution AND Ed25519 signature automatically!
+        provider.emit_simulated_ttl_reaper(&sbx_id).await;
+        let all_receipts = sink.snapshot();
+        let reaper_rcpt = all_receipts.last().expect("reaper receipt in sink");
+        assert_eq!(reaper_rcpt.operation, SandboxOperation::Destroy);
+        assert_eq!(
+            reaper_rcpt.subject_id.as_deref(),
+            Some("org:acme:user:alice")
+        );
+        assert_eq!(
+            reaper_rcpt.correlation_id.as_deref(),
+            Some("corr-alice-create")
+        );
+        crate::verify_receipt_signature(reaper_rcpt, &pub_pem)
+            .expect("background reaper receipt must be signed");
+
+        // 5. Destroy as owner succeeds; cleanup settlement on explicit provider still blocks tenant B!
+        let destroy_ok = router
+            .destroy_with_auth(&sbx_id, &tenant_a_no_corr)
+            .await
+            .expect("owner destroy succeeds");
+        crate::verify_receipt_signature(&destroy_ok.receipt, &pub_pem).unwrap();
+
+        let cleanup_blocked = router
+            .status_on_with_auth("docker", &sbx_id, &tenant_b)
+            .await
+            .expect_err("cleanup settlement must still enforce tenant isolation");
+        assert!(matches!(
+            cleanup_blocked.config_error,
+            Some(ConfigErrorKind::SandboxNotFound { .. })
+        ));
+
+        // 6. Default single-tenant OSS mode (`subject_id: None`) preserves 100% existing behavior.
+        let mut req_with_body_corr = CreateSandboxRequest::command("alpine:3.20");
+        req_with_body_corr.correlation_id = Some("body-corr-1".to_string());
+        let open_created = router
+            .create(&req_with_body_corr, None)
+            .await
+            .expect("default OSS create");
+        assert_eq!(open_created.receipt.subject_id, None);
+        assert_eq!(
+            open_created.receipt.correlation_id.as_deref(),
+            Some("body-corr-1")
+        );
+        let open_exec = router
+            .exec(&open_created.data.sandbox_id, &ExecRequest::new(["true"]))
+            .await
+            .expect("default OSS exec");
+        assert_eq!(open_exec.receipt.subject_id, None);
+        assert_eq!(
+            open_exec.receipt.correlation_id.as_deref(),
+            Some("body-corr-1")
+        );
+
+        // 7. Scoped tenant B MUST NOT access an unscoped sandbox (`subject_id: None`).
+        let scoped_probe = router
+            .exec_with_auth(
+                &open_created.data.sandbox_id,
+                &ExecRequest::new(["echo", "probe"]),
+                &tenant_b,
+            )
+            .await
+            .expect_err("scoped caller must be rejected on unscoped sandbox");
+        assert!(matches!(
+            scoped_probe.config_error,
+            Some(ConfigErrorKind::SandboxNotFound { .. })
+        ));
+
+        // 8. Re-registering a previously tenant-owned sandbox ID without attribution clears stale attribution.
+        assert!(router.sandbox_attribution(&sbx_id).is_some());
+        router.register_sandbox(&sbx_id, "docker", WorkloadMode::Command);
+        assert!(router.sandbox_attribution(&sbx_id).is_none());
+
+        // Every single receipt persisted to the sink must verify with Ed25519!
+        for rcpt in sink.snapshot() {
+            crate::verify_receipt_signature(&rcpt, &pub_pem)
+                .expect("every sink receipt must have valid Ed25519 signature");
+        }
     }
 }

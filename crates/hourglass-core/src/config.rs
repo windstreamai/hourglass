@@ -28,6 +28,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_receipt_signing_key_env() -> String {
+    crate::signing::DEFAULT_RECEIPT_SIGNING_KEY_ENV.to_string()
+}
+
+fn default_receipt_key_id() -> String {
+    crate::signing::DEFAULT_RECEIPT_KEY_ID.to_string()
+}
+
 /// Top-level `hourglass.toml` runtime configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HourglassConfig {
@@ -223,6 +231,10 @@ pub struct TelemetryConfig {
     pub jsonl_path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http_endpoint: Option<String>,
+    #[serde(default = "default_receipt_signing_key_env")]
+    pub receipt_signing_key_env: String,
+    #[serde(default = "default_receipt_key_id")]
+    pub receipt_key_id: String,
 }
 
 impl Default for TelemetryConfig {
@@ -232,6 +244,8 @@ impl Default for TelemetryConfig {
             ledger_path: default_ledger_path(),
             jsonl_path: None,
             http_endpoint: None,
+            receipt_signing_key_env: default_receipt_signing_key_env(),
+            receipt_key_id: default_receipt_key_id(),
         }
     }
 }

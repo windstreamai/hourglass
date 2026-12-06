@@ -13,8 +13,10 @@ use hourglass_core::{FailureCode, HourglassConfig, HourglassError, PricingCatalo
 use tokio::net::TcpListener;
 
 pub use auth::{
-    constant_time_verify_digest, extract_request_auth_context, GatewayAuthConfig,
-    GATEWAY_API_KEY_ENV, HEADER_HOURGLASS_PROVIDER_KEY, HEADER_PROVIDER_API_KEY,
+    constant_time_verify_digest, extract_request_auth_context,
+    extract_request_auth_context_checked, GatewayAuthConfig, GATEWAY_API_KEY_ENV,
+    HEADER_HOURGLASS_CORRELATION_ID, HEADER_HOURGLASS_PROVIDER_KEY, HEADER_HOURGLASS_SUBJECT,
+    HEADER_PROVIDER_API_KEY,
 };
 pub use error::{scrubbed_message_for_error, status_code_for_error, ApiError, ApiErrorResponse};
 pub use openapi::{build_openapi_document, openapi_json_string};
@@ -77,6 +79,6 @@ mod tests {
 
     #[test]
     fn server_version_is_non_empty() {
-        assert_eq!(server_version(), "0.4.0");
+        assert_eq!(server_version(), "0.5.0");
     }
 }

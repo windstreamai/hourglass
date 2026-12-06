@@ -5,6 +5,7 @@ pub mod config;
 pub mod conformance;
 pub mod error;
 pub mod router;
+pub mod signing;
 pub mod telemetry;
 pub mod traits;
 pub mod types;
@@ -18,6 +19,11 @@ pub use config::{
 };
 pub use error::{ConfigErrorKind, DiagnosticStep, FailureCode, FailureFamily, HourglassError};
 pub use router::{filter_eligible_providers, CheapestStrategy};
+pub use signing::{
+    canonical_json, canonical_receipt_body_json, verify_receipt_json, verify_receipt_signature,
+    ReceiptSigner, DEFAULT_RECEIPT_KEY_ID, DEFAULT_RECEIPT_SIGNING_KEY_ENV, RECEIPT_KEY_ID_ENV,
+    RECEIPT_SIGNATURE_ALG,
+};
 pub use traits::{
     CredentialSource, EnvConfigCredentialSource, GpuRuntimeStateSnapshot, ProviderCredentials,
     ReceiptSink, RequestAuthContext, RoutingStrategy, SandboxProvider,
@@ -27,7 +33,7 @@ pub use types::{
     BillingModel, CapabilityDescriptor, CapabilityRequirements, CreateSandboxRequest,
     EgressCapability, EgressPolicy, ExecOutput, ExecRequest, ExecStreamEvent, FileReadResponse,
     FileWriteRequest, GpuSpec, InvalidGpuSpec, IsolationTier, MeasurementVantage, OsEnvironment,
-    OutcomeEnvelope, Receipt, ReceiptCost, ReceiptOutcome, ReceiptResources, ReceiptTimings,
-    ResourceSpec, RoutingStrategySpec, SandboxHandle, SandboxOperation, SandboxState,
-    SandboxStatus, SecretEnvMap, WorkloadMode,
+    OutcomeEnvelope, Receipt, ReceiptCost, ReceiptOutcome, ReceiptResources, ReceiptSignature,
+    ReceiptTimings, ResourceSpec, RoutingStrategySpec, SandboxHandle, SandboxOperation,
+    SandboxState, SandboxStatus, SecretEnvMap, WorkloadMode,
 };

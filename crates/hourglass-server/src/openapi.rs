@@ -778,7 +778,11 @@ fn build_openapi_core_schemas() -> Value {
                         "ttl_secs": { "type": "integer", "minimum": 1 },
                         "drain_grace_secs": { "type": "integer", "minimum": 0 },
                         "capabilities": { "$ref": "#/components/schemas/CapabilityRequirements" },
-                        "strategy": { "$ref": "#/components/schemas/RoutingStrategySpec" }
+                        "strategy": { "$ref": "#/components/schemas/RoutingStrategySpec" },
+                        "correlation_id": {
+                            "type": "string",
+                            "description": "Optional scrubbed request correlation identifier stamped onto emitted receipts"
+                        }
                     }
                 },
                 "SandboxHandle": {
@@ -974,6 +978,16 @@ fn build_openapi_receipt_and_envelope_schemas() -> Value {
                         }
                     }
                 },
+                "ReceiptSignature": {
+                    "type": "object",
+                    "required": ["alg", "kid", "sig"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "alg": { "type": "string", "enum": ["Ed25519"] },
+                        "kid": { "type": "string" },
+                        "sig": { "type": "string" }
+                    }
+                },
                 "Receipt": {
                     "type": "object",
                     "required": [
@@ -1003,7 +1017,11 @@ fn build_openapi_receipt_and_envelope_schemas() -> Value {
                         "resources": { "$ref": "#/components/schemas/ReceiptResources" },
                         "cost": { "$ref": "#/components/schemas/ReceiptCost" },
                         "outcome": { "$ref": "#/components/schemas/ReceiptOutcome" },
-                        "timestamp": { "type": "string", "format": "date-time" }
+                        "timestamp": { "type": "string", "format": "date-time" },
+                        "subject_id": { "type": "string" },
+                        "correlation_id": { "type": "string" },
+                        "receipt_sha256": { "type": "string" },
+                        "signature": { "$ref": "#/components/schemas/ReceiptSignature" }
                     }
                 },
                 "LatencyStats": {

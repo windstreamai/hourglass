@@ -56,7 +56,10 @@ pub fn status_code_for_error(err: &HourglassError) -> StatusCode {
         return StatusCode::NOT_FOUND;
     }
 
-    if matches!(err.config_error, Some(ConfigErrorKind::InvalidSandboxPath)) {
+    if matches!(
+        err.config_error,
+        Some(ConfigErrorKind::InvalidSandboxPath | ConfigErrorKind::InvalidReceiptIdentifier)
+    ) {
         return StatusCode::BAD_REQUEST;
     }
 
@@ -99,12 +102,17 @@ pub const fn scrubbed_message_for_error(err: &HourglassError) -> &'static str {
             ConfigErrorKind::UnsupportedWorkloadMode { .. } => {
                 "provider does not support requested workload mode"
             }
+            ConfigErrorKind::InvalidReceiptIdentifier => {
+                "invalid subject_id or correlation_id identifier"
+            }
+            ConfigErrorKind::InvalidReceiptSignature => "invalid receipt signature",
             ConfigErrorKind::InvalidTomlSyntax { .. }
             | ConfigErrorKind::IoReadFailed
             | ConfigErrorKind::EmptyPricingCatalogVersion
             | ConfigErrorKind::EmptyPricingCatalogProviders
             | ConfigErrorKind::InvalidCatalogRate { .. }
-            | ConfigErrorKind::InvalidProviderConfig { .. } => "invalid server configuration",
+            | ConfigErrorKind::InvalidProviderConfig { .. }
+            | ConfigErrorKind::InvalidSigningKey => "invalid server configuration",
         };
     }
 

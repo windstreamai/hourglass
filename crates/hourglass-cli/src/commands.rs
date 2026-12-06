@@ -39,9 +39,9 @@ use hourglass_core::{
     EnvConfigCredentialSource, ExecOutput, ExecRequest, FailureCode, FileReadResponse,
     FileWriteRequest, GpuRuntimeStateSnapshot, GpuSpec, HourglassConfig, HourglassError,
     IsolationTier, OsEnvironment, OutcomeEnvelope, PricingCatalog, ProviderCredentials,
-    ProviderRateCard, Receipt, ReceiptCost, ReceiptOutcome, ReceiptResources, ReceiptSink,
-    ReceiptTimings, RequestAuthContext, ResourceSpec, RoutingStrategySpec, SandboxHandle,
-    SandboxOperation, SandboxProvider, SandboxState, SandboxStatus, SecretEnvMap,
+    ProviderRateCard, Receipt, ReceiptCost, ReceiptOutcome, ReceiptResources, ReceiptSigner,
+    ReceiptSink, ReceiptTimings, RequestAuthContext, ResourceSpec, RoutingStrategySpec,
+    SandboxHandle, SandboxOperation, SandboxProvider, SandboxState, SandboxStatus, SecretEnvMap,
     TelemetrySinkKind, WorkloadMode, DEFAULT_PRICING_CATALOG_VERSION,
 };
 use serde::{Deserialize, Serialize};
@@ -2514,10 +2514,12 @@ pub async fn run_sandbox_command(
     let providers = build_cli_providers(config, catalog, &explicit_slice, state_store.clone())?;
     let deferred_sink = Arc::new(DeferredCliReceiptSink::default());
     let router_sink: Arc<dyn ReceiptSink> = Arc::clone(&deferred_sink) as Arc<dyn ReceiptSink>;
+    let signer = ReceiptSigner::from_telemetry_config(&config.telemetry)?.map(Arc::new);
 
     let router = SandboxRouter::builder()
         .providers(providers)
         .receipt_sink(router_sink)
+        .optional_receipt_signer(signer)
         .pricing_catalog(catalog.clone())
         .default_strategy(config.default_strategy.clone())
         .build();
@@ -2529,6 +2531,50 @@ pub async fn run_sandbox_command(
         Some((&deferred_sink, &real_sink)),
     )
     .await
+}
+
+/// Converts CLI `hourglass sandbox create` flags into a core [`CreateSandboxRequest`].
+pub fn build_create_sandbox_request_from_args(
+    create_args: &SandboxCreateArgs,
+) -> Result<CreateSandboxRequest, HourglassError> {
+    let mode = WorkloadMode::from(create_args.mode);
+    let mut req = match mode {
+        WorkloadMode::Command => CreateSandboxRequest::command(&create_args.image),
+        WorkloadMode::Worker => {
+            CreateSandboxRequest::worker(&create_args.image, create_args.entrypoint.clone())
+        }
+    };
+    if mode == WorkloadMode::Command && !create_args.entrypoint.is_empty() {
+        req.entrypoint = create_args.entrypoint.clone();
+    }
+    req.env = parse_secret_env_pairs(&create_args.env_vars)?;
+    req.egress = if !create_args.egress_allowlist.is_empty() {
+        EgressPolicy::Allowlist(create_args.egress_allowlist.clone())
+    } else {
+        match create_args.egress {
+            CliEgressMode::None => EgressPolicy::None,
+            CliEgressMode::Full => EgressPolicy::Full,
+        }
+    };
+    let requested_gpu = parse_cli_gpu_flags(create_args.gpu.as_deref(), create_args.min_vram_gb)?;
+    req.resources = ResourceSpec {
+        vcpu: create_args.vcpu,
+        memory_mb: create_args.memory_mb,
+        disk_mb: None,
+        gpu: requested_gpu,
+    };
+    req.ttl_secs = create_args.ttl_secs;
+    if let Some(grace) = create_args.drain_grace_secs {
+        req.drain_grace_secs = Some(grace);
+    }
+    req.capabilities.min_isolation_tier = create_args.min_isolation.map(Into::into);
+    req.capabilities.os_environment = create_args.os.map(Into::into);
+    Ok(req)
+}
+
+/// Parses `--env KEY=VALUE` pairs into a write-only [`SecretEnvMap`].
+pub fn parse_cli_secret_env_pairs(pairs: &[String]) -> Result<SecretEnvMap, HourglassError> {
+    parse_secret_env_pairs(pairs)
 }
 
 /// Executes an imperative `hourglass sandbox <subcommand>` against an assembled [`SandboxRouter`].
