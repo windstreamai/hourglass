@@ -93,13 +93,9 @@ async fn run_cli(cli: Cli) -> Result<Option<String>, HourglassError> {
         }
         Commands::Providers(args) => {
             let catalog = PricingCatalog::builtin()?;
-            if let Some(gateway_url) = cli
-                .gateway_url
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+            if let Some(remote_cfg) =
+                remote::RemoteGatewayConfig::resolve_for_cli(cli.gateway_url.as_deref())
             {
-                let remote_cfg = remote::RemoteGatewayConfig::from_env(gateway_url);
                 let out = remote::run_remote_providers(&args, remote_cfg, &catalog).await?;
                 return Ok(Some(out));
             }
@@ -120,13 +116,9 @@ async fn run_cli(cli: Cli) -> Result<Option<String>, HourglassError> {
             Ok(Some(out))
         }
         Commands::Sandbox(args) => {
-            if let Some(gateway_url) = cli
-                .gateway_url
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+            if let Some(remote_cfg) =
+                remote::RemoteGatewayConfig::resolve_for_cli(cli.gateway_url.as_deref())
             {
-                let remote_cfg = remote::RemoteGatewayConfig::from_env(gateway_url);
                 let out = remote::run_remote_sandbox_command(&args, remote_cfg).await?;
                 return Ok(Some(out));
             }

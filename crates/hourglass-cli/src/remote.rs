@@ -36,6 +36,26 @@ use crate::format::{
     format_outcome_envelope, format_providers_report, ProviderRosterEntry, ProvidersReportJson,
 };
 
+/// Primary authorizing environment variable for Wind Stream Execution Gateway (`WINDSTREAM_API_KEY`).
+///
+/// Evaluated first: when present, automatically activates remote gateway routing against
+/// [`DEFAULT_WINDSTREAM_GATEWAY_URL`] (or `${WIND_HOST}/api/execution/v1`) unless an explicit
+/// `--gateway-url` / `HOURGLASS_GATEWAY_URL` overrides the target.
+pub const WINDSTREAM_API_KEY_ENV: &str = "WINDSTREAM_API_KEY";
+
+/// Optional Wind Stream organization selector (`WINDSTREAM_ORGANIZATION_ID`), evaluated before
+/// [`GATEWAY_ORGANIZATION_ID_ENV`].
+pub const WINDSTREAM_ORGANIZATION_ID_ENV: &str = "WINDSTREAM_ORGANIZATION_ID";
+
+/// Optional Wind Stream deployment host override (`WIND_HOST`), e.g. `https://app.windstream.ai`.
+pub const WINDSTREAM_HOST_ENV: &str = "WIND_HOST";
+
+/// Default Wind Stream Execution Gateway base URL used when [`WINDSTREAM_API_KEY_ENV`] is set.
+pub const DEFAULT_WINDSTREAM_HOST: &str = "https://app.windstream.ai";
+
+/// Default Wind Stream Execution Gateway route path appended to [`WINDSTREAM_HOST_ENV`].
+pub const DEFAULT_WINDSTREAM_GATEWAY_PATH: &str = "/api/execution/v1";
+
 /// Environment variable configuring the remote Hourglass HTTP gateway base URL.
 pub const GATEWAY_URL_ENV: &str = "HOURGLASS_GATEWAY_URL";
 
@@ -181,8 +201,69 @@ impl fmt::Debug for RemoteGatewayConfig {
 }
 
 impl RemoteGatewayConfig {
-    /// Builds a [`RemoteGatewayConfig`] from `gateway_url` and process environment variables
-    /// (`HOURGLASS_API_KEY`, `HOURGLASS_SUBJECT`, `HOURGLASS_CORRELATION_ID`, `HOURGLASS_ORGANIZATION_ID`).
+    /// Resolves remote HTTP gateway configuration from an explicit `--gateway-url` /
+    /// `HOURGLASS_GATEWAY_URL` or automatically from `WINDSTREAM_API_KEY`.
+    ///
+    /// Evaluation order:
+    /// 1. `WINDSTREAM_API_KEY` is evaluated first:
+    ///    - When no explicit `gateway_url` is set, `WINDSTREAM_API_KEY` automatically routes
+    ///      commands to `${WIND_HOST:-https://app.windstream.ai}/api/execution/v1`.
+    ///    - When an explicit `gateway_url` is set on the Wind Stream origin (`WIND_HOST`,
+    ///      `*.windstream.ai`, or loopback `localhost` / `127.0.0.1` / `[::1]`),
+    ///      `WINDSTREAM_API_KEY` wins over `HOURGLASS_API_KEY`.
+    ///    - When an explicit `gateway_url` points to a third-party / self-hosted origin,
+    ///      `WINDSTREAM_API_KEY` is never sent off-origin (`HOURGLASS_API_KEY` is used instead).
+    /// 2. `HOURGLASS_API_KEY` fallback for self-hosted `hourglass serve` daemons when
+    ///    `--gateway-url` / `HOURGLASS_GATEWAY_URL` is provided.
+    pub fn resolve_for_cli(explicit_gateway_url: Option<&str>) -> Option<Self> {
+        Self::resolve_from_env_lookup(explicit_gateway_url, |name| std::env::var(name).ok())
+    }
+
+    /// Deterministic variant of [`Self::resolve_for_cli`] accepting a custom environment lookup.
+    pub fn resolve_from_env_lookup<F>(
+        explicit_gateway_url: Option<&str>,
+        env_lookup: F,
+    ) -> Option<Self>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let read_non_empty = |name: &str| {
+            env_lookup(name)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        let explicit = explicit_gateway_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| read_non_empty(GATEWAY_URL_ENV));
+
+        if let Some(url) = explicit {
+            return Some(Self::from_env_lookup(url, env_lookup));
+        }
+
+        let ws_key = read_non_empty(WINDSTREAM_API_KEY_ENV)?;
+        let ws_host = read_non_empty(WINDSTREAM_HOST_ENV)
+            .unwrap_or_else(|| DEFAULT_WINDSTREAM_HOST.to_string());
+        let base_url = format!(
+            "{}{}",
+            ws_host.trim_end_matches('/'),
+            DEFAULT_WINDSTREAM_GATEWAY_PATH
+        );
+        let organization_id = read_non_empty(WINDSTREAM_ORGANIZATION_ID_ENV)
+            .or_else(|| read_non_empty(GATEWAY_ORGANIZATION_ID_ENV));
+        Some(Self {
+            base_url,
+            api_key: Some(ws_key),
+            subject: read_non_empty(GATEWAY_SUBJECT_ENV),
+            correlation_id: read_non_empty(GATEWAY_CORRELATION_ID_ENV),
+            organization_id,
+        })
+    }
+
+    /// Builds a [`RemoteGatewayConfig`] from `gateway_url` and process environment variables,
+    /// evaluating `WINDSTREAM_API_KEY` first on Wind Stream / loopback origins and falling back
+    /// to `HOURGLASS_API_KEY`.
     pub fn from_env(gateway_url: impl Into<String>) -> Self {
         Self::from_env_lookup(gateway_url, |name| std::env::var(name).ok())
     }
@@ -197,14 +278,48 @@ impl RemoteGatewayConfig {
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
         };
+        let base_url = gateway_url.into();
+        let ws_host = read_non_empty(WINDSTREAM_HOST_ENV)
+            .unwrap_or_else(|| DEFAULT_WINDSTREAM_HOST.to_string());
+        let allow_ws_key = is_windstream_or_loopback_target(&base_url, &ws_host);
+        let api_key = if allow_ws_key {
+            read_non_empty(WINDSTREAM_API_KEY_ENV).or_else(|| read_non_empty(GATEWAY_API_KEY_ENV))
+        } else {
+            read_non_empty(GATEWAY_API_KEY_ENV)
+        };
+        let organization_id = if allow_ws_key {
+            read_non_empty(WINDSTREAM_ORGANIZATION_ID_ENV)
+                .or_else(|| read_non_empty(GATEWAY_ORGANIZATION_ID_ENV))
+        } else {
+            read_non_empty(GATEWAY_ORGANIZATION_ID_ENV)
+        };
         Self {
-            base_url: gateway_url.into(),
-            api_key: read_non_empty(GATEWAY_API_KEY_ENV),
+            base_url,
+            api_key,
             subject: read_non_empty(GATEWAY_SUBJECT_ENV),
             correlation_id: read_non_empty(GATEWAY_CORRELATION_ID_ENV),
-            organization_id: read_non_empty(GATEWAY_ORGANIZATION_ID_ENV),
+            organization_id,
         }
     }
+}
+
+fn is_windstream_or_loopback_target(gateway_url: &str, ws_host: &str) -> bool {
+    let Ok(target) = Url::parse(gateway_url.trim()) else {
+        return false;
+    };
+    if is_loopback_host(&target) {
+        return true;
+    }
+    if let Ok(ws) = Url::parse(ws_host.trim()) {
+        if target.origin() == ws.origin() {
+            return true;
+        }
+    }
+    target.scheme() == "https"
+        && target.host_str().is_some_and(|h| {
+            h.eq_ignore_ascii_case("windstream.ai")
+                || h.to_ascii_lowercase().ends_with(".windstream.ai")
+        })
 }
 
 /// Validates a remote gateway URL and enforces HTTPS (or loopback HTTP) whenever `has_api_key` is `true`.
@@ -1187,5 +1302,56 @@ mod tests {
         assert!(validate_remote_sandbox_id("../escape").is_err());
         assert!(validate_remote_sandbox_id(" sbx_1").is_err());
         assert!(validate_remote_sandbox_id("sbx_1+gpu:0").is_ok());
+    }
+
+    #[test]
+    fn windstream_api_key_is_evaluated_first_auto_activates_gateway_and_never_leaks_off_origin() {
+        // 1. WINDSTREAM_API_KEY alone auto-activates Wind Stream Execution Gateway
+        let auto = RemoteGatewayConfig::resolve_from_env_lookup(None, |k| match k {
+            "WINDSTREAM_API_KEY" => Some("ws_primary_123".to_string()),
+            "WINDSTREAM_ORGANIZATION_ID" => Some("org_ws_1".to_string()),
+            _ => None,
+        })
+        .expect("WINDSTREAM_API_KEY should auto-activate remote gateway");
+        assert_eq!(auto.base_url, "https://app.windstream.ai/api/execution/v1");
+        assert_eq!(auto.api_key.as_deref(), Some("ws_primary_123"));
+        assert_eq!(auto.organization_id.as_deref(), Some("org_ws_1"));
+
+        // 2. WINDSTREAM_API_KEY wins over HOURGLASS_API_KEY on Wind Stream & loopback origins
+        let precedence = RemoteGatewayConfig::resolve_from_env_lookup(
+            Some("https://app.windstream.ai/api/execution/v1"),
+            |k| match k {
+                "WINDSTREAM_API_KEY" => Some("ws_primary_123".to_string()),
+                "HOURGLASS_API_KEY" => Some("hg_fallback_456".to_string()),
+                _ => None,
+            },
+        )
+        .unwrap();
+        assert_eq!(precedence.api_key.as_deref(), Some("ws_primary_123"));
+
+        // 3. Off-origin self-hosted gateway never receives ambient WINDSTREAM_API_KEY
+        let self_hosted = RemoteGatewayConfig::resolve_from_env_lookup(
+            Some("https://sandbox.selfhosted.internal"),
+            |k| match k {
+                "WINDSTREAM_API_KEY" => Some("ws_primary_123".to_string()),
+                "HOURGLASS_API_KEY" => Some("hg_daemon_secret".to_string()),
+                _ => None,
+            },
+        )
+        .unwrap();
+        assert_eq!(self_hosted.api_key.as_deref(), Some("hg_daemon_secret"));
+
+        let off_origin_no_hg = RemoteGatewayConfig::resolve_from_env_lookup(
+            Some("https://sandbox.selfhosted.internal"),
+            |k| match k {
+                "WINDSTREAM_API_KEY" => Some("ws_primary_123".to_string()),
+                _ => None,
+            },
+        )
+        .unwrap();
+        assert_eq!(off_origin_no_hg.api_key, None);
+
+        // 4. Neither key nor URL -> None (standalone local mode)
+        assert!(RemoteGatewayConfig::resolve_from_env_lookup(None, |_| None).is_none());
     }
 }
