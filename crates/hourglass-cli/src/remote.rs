@@ -39,7 +39,8 @@ use crate::format::{
 /// Primary authorizing environment variable for Wind Stream Execution Gateway (`WINDSTREAM_API_KEY`).
 ///
 /// Evaluated first: when present, automatically activates remote gateway routing against
-/// [`DEFAULT_WINDSTREAM_GATEWAY_URL`] (or `${WIND_HOST}/api/execution/v1`) unless an explicit
+/// [`DEFAULT_WINDSTREAM_AI_GATEWAY_URL`] (or the paired `https://ai*.windstream.ai/v1` /
+/// `${WIND_HOST}/api/execution/v1` endpoint for [`WINDSTREAM_HOST_ENV`]) unless an explicit
 /// `--gateway-url` / `HOURGLASS_GATEWAY_URL` overrides the target.
 pub const WINDSTREAM_API_KEY_ENV: &str = "WINDSTREAM_API_KEY";
 
@@ -50,11 +51,37 @@ pub const WINDSTREAM_ORGANIZATION_ID_ENV: &str = "WINDSTREAM_ORGANIZATION_ID";
 /// Optional Wind Stream deployment host override (`WIND_HOST`), e.g. `https://app.windstream.ai`.
 pub const WINDSTREAM_HOST_ENV: &str = "WIND_HOST";
 
-/// Default Wind Stream Execution Gateway base URL used when [`WINDSTREAM_API_KEY_ENV`] is set.
+/// Default Wind Stream control-plane host used when [`WINDSTREAM_HOST_ENV`] is unset.
 pub const DEFAULT_WINDSTREAM_HOST: &str = "https://app.windstream.ai";
 
-/// Default Wind Stream Execution Gateway route path appended to [`WINDSTREAM_HOST_ENV`].
+/// Default unified Wind Stream AI & Execution Gateway base URL used when [`WINDSTREAM_API_KEY_ENV`]
+/// is set against production (`https://app.windstream.ai`).
+pub const DEFAULT_WINDSTREAM_AI_GATEWAY_URL: &str = "https://ai.windstream.ai/v1";
+
+/// Fallback Wind Stream Execution Gateway route path appended to custom/unpaired [`WINDSTREAM_HOST_ENV`] origins.
 pub const DEFAULT_WINDSTREAM_GATEWAY_PATH: &str = "/api/execution/v1";
+
+/// Maps a Wind Stream control-plane host (`WIND_HOST`) to its paired Execution Gateway base URL.
+///
+/// Standard Wind Stream hosts (`app`, `staging`, `dev`) route directly to their unified
+/// `https://ai*.windstream.ai/v1` front door; custom or loopback `WIND_HOST` overrides fall back
+/// to `${ws_host}/api/execution/v1`.
+pub fn default_windstream_gateway_url(ws_host: &str) -> String {
+    let trimmed = ws_host.trim().trim_end_matches('/');
+    if let Ok(parsed) = Url::parse(trimmed) {
+        if parsed.scheme() == "https" && parsed.port().is_none() {
+            match parsed.host_str().map(|h| h.to_ascii_lowercase()).as_deref() {
+                Some("app.windstream.ai") => return DEFAULT_WINDSTREAM_AI_GATEWAY_URL.to_string(),
+                Some("staging.windstream.ai") => {
+                    return "https://ai-staging.windstream.ai/v1".to_string()
+                }
+                Some("dev.windstream.ai") => return "https://ai-dev.windstream.ai/v1".to_string(),
+                _ => {}
+            }
+        }
+    }
+    format!("{trimmed}{DEFAULT_WINDSTREAM_GATEWAY_PATH}")
+}
 
 /// Environment variable configuring the remote Hourglass HTTP gateway base URL.
 pub const GATEWAY_URL_ENV: &str = "HOURGLASS_GATEWAY_URL";
@@ -207,7 +234,9 @@ impl RemoteGatewayConfig {
     /// Evaluation order:
     /// 1. `WINDSTREAM_API_KEY` is evaluated first:
     ///    - When no explicit `gateway_url` is set, `WINDSTREAM_API_KEY` automatically routes
-    ///      commands to `${WIND_HOST:-https://app.windstream.ai}/api/execution/v1`.
+    ///      commands to [`default_windstream_gateway_url`] (`https://ai.windstream.ai/v1` by
+    ///      default, `https://ai-staging.windstream.ai/v1` / `https://ai-dev.windstream.ai/v1`
+    ///      for `staging`/`dev`, or `${WIND_HOST}/api/execution/v1` for custom hosts).
     ///    - When an explicit `gateway_url` is set on the Wind Stream origin (`WIND_HOST`,
     ///      `*.windstream.ai`, or loopback `localhost` / `127.0.0.1` / `[::1]`),
     ///      `WINDSTREAM_API_KEY` wins over `HOURGLASS_API_KEY`.
@@ -245,11 +274,7 @@ impl RemoteGatewayConfig {
         let ws_key = read_non_empty(WINDSTREAM_API_KEY_ENV)?;
         let ws_host = read_non_empty(WINDSTREAM_HOST_ENV)
             .unwrap_or_else(|| DEFAULT_WINDSTREAM_HOST.to_string());
-        let base_url = format!(
-            "{}{}",
-            ws_host.trim_end_matches('/'),
-            DEFAULT_WINDSTREAM_GATEWAY_PATH
-        );
+        let base_url = default_windstream_gateway_url(&ws_host);
         let organization_id = read_non_empty(WINDSTREAM_ORGANIZATION_ID_ENV)
             .or_else(|| read_non_empty(GATEWAY_ORGANIZATION_ID_ENV));
         Some(Self {
@@ -1306,28 +1331,63 @@ mod tests {
 
     #[test]
     fn windstream_api_key_is_evaluated_first_auto_activates_gateway_and_never_leaks_off_origin() {
-        // 1. WINDSTREAM_API_KEY alone auto-activates Wind Stream Execution Gateway
+        // 1. WINDSTREAM_API_KEY alone auto-activates unified Wind Stream AI & Execution Gateway
         let auto = RemoteGatewayConfig::resolve_from_env_lookup(None, |k| match k {
             "WINDSTREAM_API_KEY" => Some("ws_primary_123".to_string()),
             "WINDSTREAM_ORGANIZATION_ID" => Some("org_ws_1".to_string()),
             _ => None,
         })
         .expect("WINDSTREAM_API_KEY should auto-activate remote gateway");
-        assert_eq!(auto.base_url, "https://app.windstream.ai/api/execution/v1");
+        assert_eq!(auto.base_url, "https://ai.windstream.ai/v1");
+        assert_eq!(
+            normalize_gateway_base_url(&validate_gateway_url(&auto.base_url, true).unwrap()),
+            "https://ai.windstream.ai"
+        );
         assert_eq!(auto.api_key.as_deref(), Some("ws_primary_123"));
         assert_eq!(auto.organization_id.as_deref(), Some("org_ws_1"));
 
-        // 2. WINDSTREAM_API_KEY wins over HOURGLASS_API_KEY on Wind Stream & loopback origins
-        let precedence = RemoteGatewayConfig::resolve_from_env_lookup(
-            Some("https://app.windstream.ai/api/execution/v1"),
-            |k| match k {
-                "WINDSTREAM_API_KEY" => Some("ws_primary_123".to_string()),
-                "HOURGLASS_API_KEY" => Some("hg_fallback_456".to_string()),
-                _ => None,
-            },
-        )
+        // 1b. WIND_HOST maps staging/dev to paired ai-*.windstream.ai/v1 and custom hosts to /api/execution/v1
+        let staging = RemoteGatewayConfig::resolve_from_env_lookup(None, |k| match k {
+            "WINDSTREAM_API_KEY" => Some("ws_primary_123".to_string()),
+            "WIND_HOST" => Some("https://staging.windstream.ai/".to_string()),
+            _ => None,
+        })
         .unwrap();
-        assert_eq!(precedence.api_key.as_deref(), Some("ws_primary_123"));
+        assert_eq!(staging.base_url, "https://ai-staging.windstream.ai/v1");
+
+        let dev = RemoteGatewayConfig::resolve_from_env_lookup(None, |k| match k {
+            "WINDSTREAM_API_KEY" => Some("ws_primary_123".to_string()),
+            "WIND_HOST" => Some("https://dev.windstream.ai".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(dev.base_url, "https://ai-dev.windstream.ai/v1");
+
+        let custom = RemoteGatewayConfig::resolve_from_env_lookup(None, |k| match k {
+            "WINDSTREAM_API_KEY" => Some("ws_primary_123".to_string()),
+            "WIND_HOST" => Some("https://custom.enterprise.example/".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            custom.base_url,
+            "https://custom.enterprise.example/api/execution/v1"
+        );
+
+        // 2. WINDSTREAM_API_KEY wins over HOURGLASS_API_KEY on Wind Stream (ai.* and app.*) & loopback origins
+        for target in [
+            "https://ai.windstream.ai/v1",
+            "https://app.windstream.ai/api/execution/v1",
+        ] {
+            let precedence =
+                RemoteGatewayConfig::resolve_from_env_lookup(Some(target), |k| match k {
+                    "WINDSTREAM_API_KEY" => Some("ws_primary_123".to_string()),
+                    "HOURGLASS_API_KEY" => Some("hg_fallback_456".to_string()),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(precedence.api_key.as_deref(), Some("ws_primary_123"));
+        }
 
         // 3. Off-origin self-hosted gateway never receives ambient WINDSTREAM_API_KEY
         let self_hosted = RemoteGatewayConfig::resolve_from_env_lookup(
