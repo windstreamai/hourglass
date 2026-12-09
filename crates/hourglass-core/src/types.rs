@@ -1304,24 +1304,34 @@ impl Receipt {
     }
 }
 
-/// Inline response envelope pairing an operation payload with its scrubbed [`Receipt`].
+/// Inline response envelope pairing an operation payload with its scrubbed [`Receipt`]
+/// and an optional upstream settlement `execution_receipt`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OutcomeEnvelope<T> {
     pub data: T,
     pub receipt: Receipt,
+    /// Optional Wind Stream Ed25519 BAYG settlement receipt returned by `DELETE /v1/sandboxes/:id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_receipt: Option<serde_json::Value>,
 }
 
 impl<T> OutcomeEnvelope<T> {
     /// Pairs operation output `data` with its corresponding [`Receipt`].
     pub fn new(data: T, receipt: Receipt) -> Self {
-        Self { data, receipt }
+        Self {
+            data,
+            receipt,
+            execution_receipt: None,
+        }
     }
 
-    /// Maps the inner data payload while preserving the attached [`Receipt`].
+    /// Maps the inner data payload while preserving the attached [`Receipt`] and optional
+    /// `execution_receipt`.
     pub fn map<U, F: FnOnce(T) -> U>(self, f: F) -> OutcomeEnvelope<U> {
         OutcomeEnvelope {
             data: f(self.data),
             receipt: self.receipt,
+            execution_receipt: self.execution_receipt,
         }
     }
 }
@@ -1585,5 +1595,63 @@ mod tests {
         ));
         assert!(win_caps.satisfies(&reqs, WorkloadMode::Command, &EgressPolicy::None));
         assert!(!linux_caps.satisfies(&reqs, WorkloadMode::Command, &EgressPolicy::None));
+    }
+
+    #[test]
+    fn outcome_envelope_preserves_optional_execution_receipt_through_serde_and_map() {
+        let receipt = Receipt::new(
+            Some("sbx-dual-1".to_string()),
+            "docker",
+            WorkloadMode::Command,
+            SandboxOperation::Destroy,
+            false,
+            ReceiptTimings::default(),
+            ReceiptResources {
+                vcpu: 1.0,
+                memory_mb: 512,
+                vcpu_seconds: 0.1,
+                memory_gb_seconds: 0.05,
+                disk_gb_seconds: None,
+                peak_memory_mb: None,
+                gpu_model: None,
+                gpu_count: None,
+                gpu_seconds: None,
+            },
+            ReceiptCost {
+                billing_model: BillingModel::Local,
+                pricing_catalog_version: "test".to_string(),
+                catalog_estimated_cost_usd: 0.0,
+                provider_reported_cost_usd: None,
+            },
+            ReceiptOutcome::success(),
+        );
+        let original_receipt_id = receipt.receipt_id.clone();
+        let mut envelope = OutcomeEnvelope::new("ok", receipt);
+        envelope.execution_receipt = Some(serde_json::json!({
+            "receipt_id": "ws-rcpt-1",
+            "alg": "Ed25519",
+            "sig": "abcd1234",
+            "amount_usd": 0.0012
+        }));
+
+        let mapped = envelope.map(|label| label.to_uppercase());
+        let json = serde_json::to_string(&mapped).expect("serialize dual receipt envelope");
+        let parsed: OutcomeEnvelope<String> =
+            serde_json::from_str(&json).expect("deserialize dual receipt envelope");
+        assert_eq!(parsed.data, "OK");
+        assert_eq!(parsed.receipt.receipt_id, original_receipt_id);
+        assert_eq!(
+            parsed
+                .execution_receipt
+                .as_ref()
+                .and_then(|v| v.get("receipt_id"))
+                .and_then(|v| v.as_str()),
+            Some("ws-rcpt-1")
+        );
+
+        // Plain envelopes without execution_receipt omit the optional field.
+        let plain = OutcomeEnvelope::new("ok", parsed.receipt.clone());
+        let plain_json = serde_json::to_value(&plain).expect("serialize plain envelope");
+        assert!(plain_json.get("execution_receipt").is_none());
     }
 }

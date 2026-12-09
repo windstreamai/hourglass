@@ -1,11 +1,14 @@
-//! Vendor-neutral remote HTTP gateway client (`--gateway-url` / `HOURGLASS_GATEWAY_URL`) and
-//! offline Ed25519 receipt verification (`hourglass verify-receipt`).
+//! Vendor-neutral remote HTTP gateway client (`HOURGLASS_URL` / `HOURGLASS_GATEWAY_URL`,
+//! optional first-party `WINDSTREAM_API_KEY` default router) and offline Ed25519 receipt
+//! verification (`hourglass verify-receipt`).
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+#[cfg(all(target_os = "macos", not(test)))]
+use std::process::{Command, Stdio};
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
@@ -15,13 +18,13 @@ use hourglass_core::{
     verify_receipt_json, BillingModel, CapabilityRequirements, ConfigErrorKind, DiagnosticStep,
     EgressPolicy, ExecOutput, FailureCode, FileReadResponse, HourglassError, OutcomeEnvelope,
     PricingCatalog, ProviderRateCard, ResourceSpec, RoutingStrategySpec, SandboxHandle,
-    SandboxOperation, SandboxStatus, WorkloadMode,
+    SandboxOperation, SandboxStatus, SecretRedactor, WorkloadMode,
 };
 use hourglass_server::{
     ApiErrorResponse, DestroyAck, FileReadApiResponse, FileWriteAck, ProvidersListResponse,
     GATEWAY_API_KEY_ENV, HEADER_HOURGLASS_CORRELATION_ID, HEADER_HOURGLASS_SUBJECT,
 };
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::{Client, Method, StatusCode, Url};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -38,53 +41,28 @@ use crate::format::{
 
 /// Primary authorizing environment variable for Wind Stream Execution Gateway (`WINDSTREAM_API_KEY`).
 ///
-/// Evaluated first: when present, automatically activates remote gateway routing against
-/// [`DEFAULT_WINDSTREAM_AI_GATEWAY_URL`] (or the paired `https://ai*.windstream.ai/v1` /
-/// `${WIND_HOST}/api/execution/v1` endpoint for [`WINDSTREAM_HOST_ENV`]) unless an explicit
-/// `--gateway-url` / `HOURGLASS_GATEWAY_URL` overrides the target.
+/// Evaluated first: when present (or resolved via macOS Keychain fallback unless `--no-keychain` is
+/// passed) and neither `HOURGLASS_URL` nor `HOURGLASS_GATEWAY_URL` is set, commands automatically
+/// route to `${WINDSTREAM_BASE_URL:-https://ai.windstream.ai}` across `/v1/providers` and
+/// `/v1/sandboxes*`.
 pub const WINDSTREAM_API_KEY_ENV: &str = "WINDSTREAM_API_KEY";
 
-/// Optional Wind Stream organization selector (`WINDSTREAM_ORGANIZATION_ID`), evaluated before
-/// [`GATEWAY_ORGANIZATION_ID_ENV`].
-pub const WINDSTREAM_ORGANIZATION_ID_ENV: &str = "WINDSTREAM_ORGANIZATION_ID";
+/// Optional Wind Stream organization selector (`WINDSTREAM_ORG`), sent via `X-Windstream-Organization`.
+pub const WINDSTREAM_ORG_ENV: &str = "WINDSTREAM_ORG";
 
-/// Optional Wind Stream deployment host override (`WIND_HOST`), e.g. `https://app.windstream.ai`.
-pub const WINDSTREAM_HOST_ENV: &str = "WIND_HOST";
+/// Optional Wind Stream gateway base URL override (`WINDSTREAM_BASE_URL`), defaulting to
+/// [`DEFAULT_WINDSTREAM_BASE_URL`].
+pub const WINDSTREAM_BASE_URL_ENV: &str = "WINDSTREAM_BASE_URL";
 
-/// Default Wind Stream control-plane host used when [`WINDSTREAM_HOST_ENV`] is unset.
-pub const DEFAULT_WINDSTREAM_HOST: &str = "https://app.windstream.ai";
+/// Default public Wind Stream AI & Execution Gateway base URL used when [`WINDSTREAM_API_KEY_ENV`]
+/// is active and `HOURGLASS_URL` / `HOURGLASS_GATEWAY_URL` / [`WINDSTREAM_BASE_URL_ENV`] are unset.
+pub const DEFAULT_WINDSTREAM_BASE_URL: &str = "https://ai.windstream.ai";
 
-/// Default unified Wind Stream AI & Execution Gateway base URL used when [`WINDSTREAM_API_KEY_ENV`]
-/// is set against production (`https://app.windstream.ai`).
-pub const DEFAULT_WINDSTREAM_AI_GATEWAY_URL: &str = "https://ai.windstream.ai/v1";
-
-/// Fallback Wind Stream Execution Gateway route path appended to custom/unpaired [`WINDSTREAM_HOST_ENV`] origins.
-pub const DEFAULT_WINDSTREAM_GATEWAY_PATH: &str = "/api/execution/v1";
-
-/// Maps a Wind Stream control-plane host (`WIND_HOST`) to its paired Execution Gateway base URL.
-///
-/// Standard Wind Stream hosts (`app`, `staging`, `dev`) route directly to their unified
-/// `https://ai*.windstream.ai/v1` front door; custom or loopback `WIND_HOST` overrides fall back
-/// to `${ws_host}/api/execution/v1`.
-pub fn default_windstream_gateway_url(ws_host: &str) -> String {
-    let trimmed = ws_host.trim().trim_end_matches('/');
-    if let Ok(parsed) = Url::parse(trimmed) {
-        if parsed.scheme() == "https" && parsed.port().is_none() {
-            match parsed.host_str().map(|h| h.to_ascii_lowercase()).as_deref() {
-                Some("app.windstream.ai") => return DEFAULT_WINDSTREAM_AI_GATEWAY_URL.to_string(),
-                Some("staging.windstream.ai") => {
-                    return "https://ai-staging.windstream.ai/v1".to_string()
-                }
-                Some("dev.windstream.ai") => return "https://ai-dev.windstream.ai/v1".to_string(),
-                _ => {}
-            }
-        }
-    }
-    format!("{trimmed}{DEFAULT_WINDSTREAM_GATEWAY_PATH}")
-}
-
-/// Environment variable configuring the remote Hourglass HTTP gateway base URL.
+/// Environment variable configuring the remote Hourglass HTTP gateway base URL (`HOURGLASS_GATEWAY_URL`).
 pub const GATEWAY_URL_ENV: &str = "HOURGLASS_GATEWAY_URL";
+
+/// Standard suite environment variable alias configuring the remote Hourglass HTTP gateway base URL.
+pub const GATEWAY_URL_ALIAS_ENV: &str = "HOURGLASS_URL";
 
 /// Environment variable configuring the optional `X-Hourglass-Subject` header for remote calls.
 pub const GATEWAY_SUBJECT_ENV: &str = "HOURGLASS_SUBJECT";
@@ -97,6 +75,67 @@ pub const GATEWAY_ORGANIZATION_ID_ENV: &str = "HOURGLASS_ORGANIZATION_ID";
 
 /// Vendor-neutral multi-tenant organization header (`X-Organization-Id`).
 pub const HEADER_ORGANIZATION_ID: &str = "x-organization-id";
+
+/// First-party Wind Stream organization selection header (`X-Windstream-Organization`).
+pub const HEADER_WINDSTREAM_ORGANIZATION: &str = "x-windstream-organization";
+
+/// Non-fatal Wind Stream account notice header (`X-WS-Account-Alert`).
+pub const HEADER_ACCOUNT_ALERT: &str = "x-ws-account-alert";
+
+/// Default macOS Keychain generic-password service name (`-s hourglass`).
+pub const DEFAULT_KEYCHAIN_SERVICE: &str = "hourglass";
+
+/// Fixed macOS Keychain account name (`-a windstream-api-key`).
+pub const WINDSTREAM_KEYCHAIN_ACCOUNT: &str = "windstream-api-key";
+
+/// Options controlling credential resolution for remote gateway calls.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemoteResolveOptions {
+    /// Skip read-only macOS Keychain fallback when `WINDSTREAM_API_KEY` is unset.
+    pub no_keychain: bool,
+    /// Optional macOS Keychain service name (defaults to [`DEFAULT_KEYCHAIN_SERVICE`]).
+    pub keychain_service: Option<String>,
+}
+
+fn validate_keychain_service(service: &str) -> Result<&str, HourglassError> {
+    let trimmed = service.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(HourglassError::routing(
+            FailureCode::AuthFailed,
+            DiagnosticStep::Auth,
+        ));
+    }
+    Ok(trimmed)
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+fn read_macos_keychain_secret(service: &str, account: &str) -> Option<String> {
+    let output = Command::new("/usr/bin/security")
+        .args(["find-generic-password", "-s", service, "-a", account, "-w"])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let secret = String::from_utf8(output.stdout).ok()?;
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn read_macos_keychain_secret(_service: &str, _account: &str) -> Option<String> {
+    None
+}
 
 /// Arguments for `hourglass verify-receipt <file> --public-key <pem-or-key-or-path>`.
 #[derive(Debug, Clone, Args, PartialEq, Eq)]
@@ -205,7 +244,9 @@ fn extract_receipt_json_str(raw: &str) -> Result<String, HourglassError> {
 
 /// Configuration for remote HTTP gateway calls.
 ///
-/// `api_key` is redacted in [`fmt::Debug`] and is strictly loaded from `HOURGLASS_API_KEY`.
+/// `api_key` is redacted in [`fmt::Debug`] and is resolved from `WINDSTREAM_API_KEY` (with
+/// optional macOS Keychain fallback unless `--no-keychain`) on Wind Stream / loopback origins,
+/// or `HOURGLASS_API_KEY` for self-hosted gateways.
 #[derive(Clone)]
 pub struct RemoteGatewayConfig {
     pub base_url: String,
@@ -213,6 +254,7 @@ pub struct RemoteGatewayConfig {
     pub subject: Option<String>,
     pub correlation_id: Option<String>,
     pub organization_id: Option<String>,
+    pub windstream_org: Option<String>,
 }
 
 impl fmt::Debug for RemoteGatewayConfig {
@@ -223,29 +265,32 @@ impl fmt::Debug for RemoteGatewayConfig {
             .field("subject", &self.subject)
             .field("correlation_id", &self.correlation_id)
             .field("organization_id", &self.organization_id)
+            .field("windstream_org", &self.windstream_org)
             .finish()
     }
 }
 
 impl RemoteGatewayConfig {
-    /// Resolves remote HTTP gateway configuration from an explicit `--gateway-url` /
-    /// `HOURGLASS_GATEWAY_URL` or automatically from `WINDSTREAM_API_KEY`.
-    ///
-    /// Evaluation order:
-    /// 1. `WINDSTREAM_API_KEY` is evaluated first:
-    ///    - When no explicit `gateway_url` is set, `WINDSTREAM_API_KEY` automatically routes
-    ///      commands to [`default_windstream_gateway_url`] (`https://ai.windstream.ai/v1` by
-    ///      default, `https://ai-staging.windstream.ai/v1` / `https://ai-dev.windstream.ai/v1`
-    ///      for `staging`/`dev`, or `${WIND_HOST}/api/execution/v1` for custom hosts).
-    ///    - When an explicit `gateway_url` is set on the Wind Stream origin (`WIND_HOST`,
-    ///      `*.windstream.ai`, or loopback `localhost` / `127.0.0.1` / `[::1]`),
-    ///      `WINDSTREAM_API_KEY` wins over `HOURGLASS_API_KEY`.
-    ///    - When an explicit `gateway_url` points to a third-party / self-hosted origin,
-    ///      `WINDSTREAM_API_KEY` is never sent off-origin (`HOURGLASS_API_KEY` is used instead).
-    /// 2. `HOURGLASS_API_KEY` fallback for self-hosted `hourglass serve` daemons when
-    ///    `--gateway-url` / `HOURGLASS_GATEWAY_URL` is provided.
+    /// Resolves remote HTTP gateway configuration from `--gateway-url` / `HOURGLASS_URL` /
+    /// `HOURGLASS_GATEWAY_URL` or automatically from `WINDSTREAM_API_KEY` (with macOS Keychain
+    /// fallback).
     pub fn resolve_for_cli(explicit_gateway_url: Option<&str>) -> Option<Self> {
-        Self::resolve_from_env_lookup(explicit_gateway_url, |name| std::env::var(name).ok())
+        Self::resolve_with_options(explicit_gateway_url, &RemoteResolveOptions::default())
+            .ok()
+            .flatten()
+    }
+
+    /// Resolves remote HTTP gateway configuration with explicit Keychain resolution options.
+    pub fn resolve_with_options(
+        explicit_gateway_url: Option<&str>,
+        options: &RemoteResolveOptions,
+    ) -> Result<Option<Self>, HourglassError> {
+        Self::resolve_from_lookups(
+            explicit_gateway_url,
+            options,
+            |name| std::env::var(name).ok(),
+            read_macos_keychain_secret,
+        )
     }
 
     /// Deterministic variant of [`Self::resolve_for_cli`] accepting a custom environment lookup.
@@ -256,6 +301,30 @@ impl RemoteGatewayConfig {
     where
         F: Fn(&str) -> Option<String>,
     {
+        Self::resolve_from_lookups(
+            explicit_gateway_url,
+            &RemoteResolveOptions {
+                no_keychain: true,
+                keychain_service: None,
+            },
+            env_lookup,
+            |_, _| None,
+        )
+        .ok()
+        .flatten()
+    }
+
+    /// Deterministic variant accepting custom environment and macOS Keychain lookup closures.
+    pub fn resolve_from_lookups<F, K>(
+        explicit_gateway_url: Option<&str>,
+        options: &RemoteResolveOptions,
+        env_lookup: F,
+        keychain_lookup: K,
+    ) -> Result<Option<Self>, HourglassError>
+    where
+        F: Fn(&str) -> Option<String>,
+        K: Fn(&str, &str) -> Option<String>,
+    {
         let read_non_empty = |name: &str| {
             env_lookup(name)
                 .map(|v| v.trim().to_string())
@@ -265,25 +334,64 @@ impl RemoteGatewayConfig {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
+            .or_else(|| read_non_empty(GATEWAY_URL_ALIAS_ENV))
             .or_else(|| read_non_empty(GATEWAY_URL_ENV));
 
-        if let Some(url) = explicit {
-            return Some(Self::from_env_lookup(url, env_lookup));
+        let ws_base_url = read_non_empty(WINDSTREAM_BASE_URL_ENV)
+            .unwrap_or_else(|| DEFAULT_WINDSTREAM_BASE_URL.to_string());
+        let env_ws_key = read_non_empty(WINDSTREAM_API_KEY_ENV);
+        let service = validate_keychain_service(
+            options
+                .keychain_service
+                .as_deref()
+                .unwrap_or(DEFAULT_KEYCHAIN_SERVICE),
+        )?;
+
+        let resolve_ws_key = || -> Option<String> {
+            if let Some(ref key) = env_ws_key {
+                return Some(key.clone());
+            }
+            if options.no_keychain {
+                return None;
+            }
+            keychain_lookup(service, WINDSTREAM_KEYCHAIN_ACCOUNT)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+
+        if let Some(base_url) = explicit {
+            let allow_ws_key = is_windstream_or_loopback_target(&base_url, &ws_base_url);
+            let api_key = if allow_ws_key {
+                resolve_ws_key().or_else(|| read_non_empty(GATEWAY_API_KEY_ENV))
+            } else {
+                read_non_empty(GATEWAY_API_KEY_ENV)
+            };
+            let windstream_org = if allow_ws_key {
+                read_non_empty(WINDSTREAM_ORG_ENV)
+            } else {
+                None
+            };
+            return Ok(Some(Self {
+                base_url,
+                api_key,
+                subject: read_non_empty(GATEWAY_SUBJECT_ENV),
+                correlation_id: read_non_empty(GATEWAY_CORRELATION_ID_ENV),
+                organization_id: read_non_empty(GATEWAY_ORGANIZATION_ID_ENV),
+                windstream_org,
+            }));
         }
 
-        let ws_key = read_non_empty(WINDSTREAM_API_KEY_ENV)?;
-        let ws_host = read_non_empty(WINDSTREAM_HOST_ENV)
-            .unwrap_or_else(|| DEFAULT_WINDSTREAM_HOST.to_string());
-        let base_url = default_windstream_gateway_url(&ws_host);
-        let organization_id = read_non_empty(WINDSTREAM_ORGANIZATION_ID_ENV)
-            .or_else(|| read_non_empty(GATEWAY_ORGANIZATION_ID_ENV));
-        Some(Self {
-            base_url,
+        let Some(ws_key) = resolve_ws_key() else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            base_url: ws_base_url,
             api_key: Some(ws_key),
             subject: read_non_empty(GATEWAY_SUBJECT_ENV),
             correlation_id: read_non_empty(GATEWAY_CORRELATION_ID_ENV),
-            organization_id,
-        })
+            organization_id: read_non_empty(GATEWAY_ORGANIZATION_ID_ENV),
+            windstream_org: read_non_empty(WINDSTREAM_ORG_ENV),
+        }))
     }
 
     /// Builds a [`RemoteGatewayConfig`] from `gateway_url` and process environment variables,
@@ -304,47 +412,48 @@ impl RemoteGatewayConfig {
                 .filter(|v| !v.is_empty())
         };
         let base_url = gateway_url.into();
-        let ws_host = read_non_empty(WINDSTREAM_HOST_ENV)
-            .unwrap_or_else(|| DEFAULT_WINDSTREAM_HOST.to_string());
-        let allow_ws_key = is_windstream_or_loopback_target(&base_url, &ws_host);
+        let ws_base_url = read_non_empty(WINDSTREAM_BASE_URL_ENV)
+            .unwrap_or_else(|| DEFAULT_WINDSTREAM_BASE_URL.to_string());
+        let allow_ws_key = is_windstream_or_loopback_target(&base_url, &ws_base_url);
         let api_key = if allow_ws_key {
             read_non_empty(WINDSTREAM_API_KEY_ENV).or_else(|| read_non_empty(GATEWAY_API_KEY_ENV))
         } else {
             read_non_empty(GATEWAY_API_KEY_ENV)
         };
-        let organization_id = if allow_ws_key {
-            read_non_empty(WINDSTREAM_ORGANIZATION_ID_ENV)
-                .or_else(|| read_non_empty(GATEWAY_ORGANIZATION_ID_ENV))
+        let windstream_org = if allow_ws_key {
+            read_non_empty(WINDSTREAM_ORG_ENV)
         } else {
-            read_non_empty(GATEWAY_ORGANIZATION_ID_ENV)
+            None
         };
         Self {
             base_url,
             api_key,
             subject: read_non_empty(GATEWAY_SUBJECT_ENV),
             correlation_id: read_non_empty(GATEWAY_CORRELATION_ID_ENV),
-            organization_id,
+            organization_id: read_non_empty(GATEWAY_ORGANIZATION_ID_ENV),
+            windstream_org,
         }
     }
 }
 
-fn is_windstream_or_loopback_target(gateway_url: &str, ws_host: &str) -> bool {
+fn is_windstream_or_loopback_target(gateway_url: &str, ws_base_url: &str) -> bool {
     let Ok(target) = Url::parse(gateway_url.trim()) else {
         return false;
     };
     if is_loopback_host(&target) {
         return true;
     }
-    if let Ok(ws) = Url::parse(ws_host.trim()) {
-        if target.origin() == ws.origin() {
+    if let Ok(ws) = Url::parse(ws_base_url.trim()) {
+        if target.origin() == ws.origin() && (ws.scheme() == "https" || is_loopback_host(&ws)) {
             return true;
         }
     }
-    target.scheme() == "https"
-        && target.host_str().is_some_and(|h| {
-            h.eq_ignore_ascii_case("windstream.ai")
-                || h.to_ascii_lowercase().ends_with(".windstream.ai")
-        })
+    if let Ok(default_ws) = Url::parse(DEFAULT_WINDSTREAM_BASE_URL) {
+        if target.origin() == default_ws.origin() {
+            return true;
+        }
+    }
+    false
 }
 
 /// Validates a remote gateway URL and enforces HTTPS (or loopback HTTP) whenever `has_api_key` is `true`.
@@ -409,11 +518,63 @@ pub fn normalize_gateway_base_url(parsed: &Url) -> String {
         .to_string()
 }
 
-/// Vendor-neutral HTTP client targeting an `hourglass serve` gateway.
+/// Extracts and scrubs non-fatal account notice messages from `X-WS-Account-Alert` headers.
+pub fn extract_account_alerts(headers: &HeaderMap, redactor: &SecretRedactor) -> Vec<String> {
+    let mut alerts = Vec::new();
+    for val in headers.get_all(HEADER_ACCOUNT_ALERT) {
+        let Ok(raw) = val.to_str() else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+            match parsed {
+                Value::Array(items) => {
+                    for item in items {
+                        let text = match item {
+                            Value::String(s) => s,
+                            other => other.to_string(),
+                        };
+                        let clean = redactor.redact(text.trim());
+                        if !clean.is_empty() {
+                            alerts.push(clean);
+                        }
+                    }
+                }
+                Value::String(s) => {
+                    let clean = redactor.redact(s.trim());
+                    if !clean.is_empty() {
+                        alerts.push(clean);
+                    }
+                }
+                other => {
+                    let clean = redactor.redact(&other.to_string());
+                    if !clean.is_empty() {
+                        alerts.push(clean);
+                    }
+                }
+            }
+        } else {
+            alerts.push(redactor.redact(trimmed));
+        }
+    }
+    alerts
+}
+
+fn emit_account_alert_notices(headers: &HeaderMap, redactor: &SecretRedactor) {
+    for notice in extract_account_alerts(headers, redactor) {
+        eprintln!("[windstream] {notice}");
+    }
+}
+
+/// Vendor-neutral HTTP client targeting an `hourglass serve` or Wind Stream gateway.
 pub struct RemoteGatewayClient {
     base_url: String,
     client: Client,
     headers: HeaderMap,
+    redactor: SecretRedactor,
 }
 
 impl fmt::Debug for RemoteGatewayClient {
@@ -429,6 +590,9 @@ impl RemoteGatewayClient {
     pub fn new(config: RemoteGatewayConfig) -> Result<Self, HourglassError> {
         let parsed = validate_gateway_url(&config.base_url, config.api_key.is_some())?;
         let base_url = normalize_gateway_base_url(&parsed);
+
+        let mut redactor = SecretRedactor::from_env();
+        redactor.register_optional(config.api_key.as_deref());
 
         let mut headers = HeaderMap::new();
         if let Some(ref api_key) = config.api_key {
@@ -471,6 +635,24 @@ impl RemoteGatewayClient {
                 .map_err(|_| HourglassError::config(ConfigErrorKind::InvalidReceiptIdentifier))?;
             headers.insert(HEADER_ORGANIZATION_ID, val);
         }
+        if let Some(ref ws_org) = config.windstream_org {
+            let trimmed = ws_org.trim();
+            if trimmed.is_empty()
+                || ws_org != trimmed
+                || trimmed
+                    .chars()
+                    .any(|ch| ch.is_control() || ch.is_whitespace())
+            {
+                return Err(HourglassError::routing(
+                    FailureCode::AuthFailed,
+                    DiagnosticStep::Auth,
+                ));
+            }
+            let val = HeaderValue::from_str(trimmed).map_err(|_| {
+                HourglassError::routing(FailureCode::AuthFailed, DiagnosticStep::Auth)
+            })?;
+            headers.insert(HeaderName::from_static(HEADER_WINDSTREAM_ORGANIZATION), val);
+        }
 
         let client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -483,12 +665,23 @@ impl RemoteGatewayClient {
             base_url,
             client,
             headers,
+            redactor,
         })
     }
 
     /// Returns the normalized base URL (without trailing `/v1` or `/`).
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    /// Returns a reference to this client's [`SecretRedactor`].
+    pub fn redactor(&self) -> &SecretRedactor {
+        &self.redactor
+    }
+
+    /// Registers a runtime minted lease token (e.g. `ws_run_...`, `ws_exec_...`) for redaction.
+    pub fn register_secret(&mut self, secret: impl AsRef<str>) {
+        self.redactor.register_secret(secret);
     }
 
     async fn send_json<Req: Serialize, Resp: DeserializeOwned>(
@@ -516,13 +709,20 @@ impl RemoteGatewayClient {
             .await
             .map_err(|_| HourglassError::routing(FailureCode::NetworkBlocked, step))?;
         let status = resp.status();
+        emit_account_alert_notices(resp.headers(), &self.redactor);
         let bytes = resp
             .bytes()
             .await
             .map_err(|_| HourglassError::routing(FailureCode::NetworkBlocked, step))?;
 
+        if status.is_redirection() {
+            let mut err = HourglassError::routing(FailureCode::NetworkBlocked, step);
+            err.upstream_status = Some(status.as_u16());
+            return Err(err);
+        }
+
         if !status.is_success() {
-            return Err(map_remote_error(status, &bytes, step));
+            return Err(map_remote_error(status, &bytes, step, &self.redactor));
         }
 
         serde_json::from_slice(&bytes)
@@ -643,21 +843,27 @@ impl RemoteGatewayClient {
         .await
     }
 
-    /// Calls `DELETE /v1/sandboxes/{id}` on the remote gateway.
+    /// Calls `DELETE /v1/sandboxes/{id}` on the remote gateway, preserving both the Hourglass
+    /// `receipt` and any optional Wind Stream settlement `execution_receipt`.
     pub async fn destroy_sandbox(
         &self,
         sandbox_id: &str,
     ) -> Result<OutcomeEnvelope<DestroyAck>, HourglassError> {
         validate_remote_sandbox_id(sandbox_id)?;
         let path = format!("/v1/sandboxes/{sandbox_id}");
-        self.send_json::<(), OutcomeEnvelope<DestroyAck>>(
-            Method::DELETE,
-            &path,
-            None,
-            None,
-            DiagnosticStep::Teardown,
-        )
-        .await
+        let mut envelope = self
+            .send_json::<(), OutcomeEnvelope<DestroyAck>>(
+                Method::DELETE,
+                &path,
+                None,
+                None,
+                DiagnosticStep::Teardown,
+            )
+            .await?;
+        if let Some(ref mut settlement) = envelope.execution_receipt {
+            self.redactor.redact_json_value(settlement);
+        }
+        Ok(envelope)
     }
 }
 
@@ -714,8 +920,20 @@ fn map_remote_error(
     status: StatusCode,
     body: &[u8],
     fallback_step: DiagnosticStep,
+    redactor: &SecretRedactor,
 ) -> HourglassError {
-    if let Ok(api_err) = serde_json::from_slice::<ApiErrorResponse>(body) {
+    let scrubbed_body = if let Ok(text) = std::str::from_utf8(body) {
+        let scrubbed = redactor.redact(text);
+        if scrubbed != text {
+            scrubbed.into_bytes()
+        } else {
+            body.to_vec()
+        }
+    } else {
+        body.to_vec()
+    };
+
+    if let Ok(mut api_err) = serde_json::from_slice::<ApiErrorResponse>(&scrubbed_body) {
         let mut err = if status == StatusCode::NOT_FOUND {
             HourglassError::config(ConfigErrorKind::SandboxNotFound {
                 provider_id: "gateway".to_string(),
@@ -725,7 +943,19 @@ fn map_remote_error(
             HourglassError::routing(api_err.failure_code, api_err.diagnostic_step)
         };
         err.upstream_status = Some(status.as_u16());
-        if let Some(rcpt) = api_err.receipt {
+        if let Some(mut rcpt) = api_err.receipt.take() {
+            if let Some(ref mut corr) = rcpt.correlation_id {
+                let c = redactor.redact(corr);
+                if c != *corr {
+                    *corr = "redacted".to_string();
+                }
+            }
+            if let Some(ref mut subj) = rcpt.subject_id {
+                let s = redactor.redact(subj);
+                if s != *subj {
+                    *subj = "redacted".to_string();
+                }
+            }
             err = err.with_receipt(rcpt);
         }
         return err;
@@ -980,6 +1210,7 @@ mod tests {
             subject: Some("usr_7".to_string()),
             correlation_id: Some("corr_7".to_string()),
             organization_id: Some("org_tenant_42".to_string()),
+            windstream_org: None,
         })
         .expect("construct normalized client");
         assert_eq!(client.base_url(), format!("{}/api/execution", mock.uri()));
@@ -993,6 +1224,7 @@ mod tests {
             subject: None,
             correlation_id: None,
             organization_id: Some("https://evil.example/org".to_string()),
+            windstream_org: None,
         })
         .is_err());
 
@@ -1019,6 +1251,7 @@ mod tests {
             subject: None,
             correlation_id: None,
             organization_id: None,
+            windstream_org: None,
         })
         .unwrap();
         let err = redirect_client
@@ -1169,6 +1402,7 @@ mod tests {
             subject: Some("cli:tenant:1".to_string()),
             correlation_id: Some("cli-corr-99".to_string()),
             organization_id: Some("org_acme_01".to_string()),
+            windstream_org: None,
         };
 
         // 1. Remote `hourglass providers --format json`
@@ -1330,76 +1564,118 @@ mod tests {
     }
 
     #[test]
-    fn windstream_api_key_is_evaluated_first_auto_activates_gateway_and_never_leaks_off_origin() {
-        // 1. WINDSTREAM_API_KEY alone auto-activates unified Wind Stream AI & Execution Gateway
+    fn windstream_api_key_precedence_keychain_and_off_origin_guards() {
+        // 1. WINDSTREAM_API_KEY alone auto-activates https://ai.windstream.ai with X-Windstream-Organization
         let auto = RemoteGatewayConfig::resolve_from_env_lookup(None, |k| match k {
             "WINDSTREAM_API_KEY" => Some("ws_primary_123".to_string()),
-            "WINDSTREAM_ORGANIZATION_ID" => Some("org_ws_1".to_string()),
+            "WINDSTREAM_ORG" => Some("org_ws_1".to_string()),
             _ => None,
         })
         .expect("WINDSTREAM_API_KEY should auto-activate remote gateway");
-        assert_eq!(auto.base_url, "https://ai.windstream.ai/v1");
+        assert_eq!(auto.base_url, "https://ai.windstream.ai");
         assert_eq!(
             normalize_gateway_base_url(&validate_gateway_url(&auto.base_url, true).unwrap()),
             "https://ai.windstream.ai"
         );
         assert_eq!(auto.api_key.as_deref(), Some("ws_primary_123"));
-        assert_eq!(auto.organization_id.as_deref(), Some("org_ws_1"));
+        assert_eq!(auto.windstream_org.as_deref(), Some("org_ws_1"));
 
-        // 1b. WIND_HOST maps staging/dev to paired ai-*.windstream.ai/v1 and custom hosts to /api/execution/v1
-        let staging = RemoteGatewayConfig::resolve_from_env_lookup(None, |k| match k {
-            "WINDSTREAM_API_KEY" => Some("ws_primary_123".to_string()),
-            "WIND_HOST" => Some("https://staging.windstream.ai/".to_string()),
-            _ => None,
-        })
-        .unwrap();
-        assert_eq!(staging.base_url, "https://ai-staging.windstream.ai/v1");
-
-        let dev = RemoteGatewayConfig::resolve_from_env_lookup(None, |k| match k {
-            "WINDSTREAM_API_KEY" => Some("ws_primary_123".to_string()),
-            "WIND_HOST" => Some("https://dev.windstream.ai".to_string()),
-            _ => None,
-        })
-        .unwrap();
-        assert_eq!(dev.base_url, "https://ai-dev.windstream.ai/v1");
-
-        let custom = RemoteGatewayConfig::resolve_from_env_lookup(None, |k| match k {
-            "WINDSTREAM_API_KEY" => Some("ws_primary_123".to_string()),
-            "WIND_HOST" => Some("https://custom.enterprise.example/".to_string()),
+        // 1b. WINDSTREAM_BASE_URL overrides default https://ai.windstream.ai
+        let custom_base = RemoteGatewayConfig::resolve_from_env_lookup(None, |k| match k {
+            "WINDSTREAM_API_KEY" => Some("wso_primary_456".to_string()),
+            "WINDSTREAM_BASE_URL" => Some("https://custom.windstream.example/api/".to_string()),
             _ => None,
         })
         .unwrap();
         assert_eq!(
-            custom.base_url,
-            "https://custom.enterprise.example/api/execution/v1"
+            custom_base.base_url,
+            "https://custom.windstream.example/api/"
+        );
+        assert_eq!(
+            normalize_gateway_base_url(&validate_gateway_url(&custom_base.base_url, true).unwrap()),
+            "https://custom.windstream.example/api"
         );
 
-        // 2. WINDSTREAM_API_KEY wins over HOURGLASS_API_KEY on Wind Stream (ai.* and app.*) & loopback origins
-        for target in [
-            "https://ai.windstream.ai/v1",
-            "https://app.windstream.ai/api/execution/v1",
-        ] {
-            let precedence =
-                RemoteGatewayConfig::resolve_from_env_lookup(Some(target), |k| match k {
-                    "WINDSTREAM_API_KEY" => Some("ws_primary_123".to_string()),
-                    "HOURGLASS_API_KEY" => Some("hg_fallback_456".to_string()),
-                    _ => None,
-                })
-                .unwrap();
+        // 1c. Cleartext non-loopback WINDSTREAM_BASE_URL fails closed before sending Bearer tokens
+        let insecure = RemoteGatewayConfig::resolve_from_env_lookup(None, |k| match k {
+            "WINDSTREAM_API_KEY" => Some("ws_primary_123".to_string()),
+            "WINDSTREAM_BASE_URL" => Some("http://insecure.windstream.example".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(RemoteGatewayClient::new(insecure).is_err());
+
+        // 2. macOS Keychain fallback runs when WINDSTREAM_API_KEY is unset and --no-keychain is false
+        let kc_enabled = RemoteGatewayConfig::resolve_from_lookups(
+            None,
+            &RemoteResolveOptions::default(),
+            |_| None,
+            |service, account| {
+                assert_eq!(service, DEFAULT_KEYCHAIN_SERVICE);
+                assert_eq!(account, WINDSTREAM_KEYCHAIN_ACCOUNT);
+                Some("ws_keychain_789".to_string())
+            },
+        )
+        .unwrap()
+        .expect("keychain fallback should activate remote gateway");
+        assert_eq!(kc_enabled.base_url, "https://ai.windstream.ai");
+        assert_eq!(kc_enabled.api_key.as_deref(), Some("ws_keychain_789"));
+
+        // --no-keychain skips the Keychain lookup cleanly
+        let kc_skipped = RemoteGatewayConfig::resolve_from_lookups(
+            None,
+            &RemoteResolveOptions {
+                no_keychain: true,
+                keychain_service: Some("hourglass".to_string()),
+            },
+            |_| None,
+            |_, _| Some("ws_should_not_be_used".to_string()),
+        )
+        .unwrap();
+        assert!(kc_skipped.is_none());
+
+        // Invalid keychain service names are rejected before invoking security
+        assert!(RemoteGatewayConfig::resolve_from_lookups(
+            None,
+            &RemoteResolveOptions {
+                no_keychain: false,
+                keychain_service: Some("-bad-flag".to_string()),
+            },
+            |_| None,
+            |_, _| None,
+        )
+        .is_err());
+
+        // 3. HOURGLASS_URL takes precedence over default https://ai.windstream.ai, and WINDSTREAM_API_KEY
+        // wins over HOURGLASS_API_KEY on Wind Stream & loopback origins only.
+        for target in ["https://ai.windstream.ai/v1", "http://127.0.0.1:8080"] {
+            let precedence = RemoteGatewayConfig::resolve_from_env_lookup(None, |k| match k {
+                "HOURGLASS_URL" => Some(target.to_string()),
+                "WINDSTREAM_API_KEY" => Some("ws_primary_123".to_string()),
+                "HOURGLASS_API_KEY" => Some("hg_fallback_456".to_string()),
+                _ => None,
+            })
+            .unwrap();
+            assert_eq!(precedence.base_url, target);
             assert_eq!(precedence.api_key.as_deref(), Some("ws_primary_123"));
         }
 
-        // 3. Off-origin self-hosted gateway never receives ambient WINDSTREAM_API_KEY
-        let self_hosted = RemoteGatewayConfig::resolve_from_env_lookup(
-            Some("https://sandbox.selfhosted.internal"),
-            |k| match k {
-                "WINDSTREAM_API_KEY" => Some("ws_primary_123".to_string()),
-                "HOURGLASS_API_KEY" => Some("hg_daemon_secret".to_string()),
-                _ => None,
-            },
-        )
+        // 4. Off-origin self-hosted gateway never receives ambient WINDSTREAM_API_KEY or WINDSTREAM_ORG
+        let self_hosted = RemoteGatewayConfig::resolve_from_env_lookup(None, |k| match k {
+            "HOURGLASS_URL" => Some("https://sandbox.selfhosted.internal".to_string()),
+            "WINDSTREAM_API_KEY" => Some("ws_primary_123".to_string()),
+            "WINDSTREAM_ORG" => Some("org_ws_1".to_string()),
+            "HOURGLASS_API_KEY" => Some("hg_daemon_secret".to_string()),
+            "HOURGLASS_ORGANIZATION_ID" => Some("org_self_host".to_string()),
+            _ => None,
+        })
         .unwrap();
         assert_eq!(self_hosted.api_key.as_deref(), Some("hg_daemon_secret"));
+        assert_eq!(
+            self_hosted.organization_id.as_deref(),
+            Some("org_self_host")
+        );
+        assert_eq!(self_hosted.windstream_org, None);
 
         let off_origin_no_hg = RemoteGatewayConfig::resolve_from_env_lookup(
             Some("https://sandbox.selfhosted.internal"),
@@ -1411,7 +1687,163 @@ mod tests {
         .unwrap();
         assert_eq!(off_origin_no_hg.api_key, None);
 
-        // 4. Neither key nor URL -> None (standalone local mode)
+        // 5. Neither key nor URL -> None (standalone local mode)
         assert!(RemoteGatewayConfig::resolve_from_env_lookup(None, |_| None).is_none());
+    }
+
+    #[tokio::test]
+    async fn windstream_gateway_routes_providers_and_preserves_dual_destroy_receipts() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock = MockServer::start().await;
+        let redirect_target = MockServer::start().await;
+
+        let config = RemoteGatewayConfig::resolve_from_env_lookup(None, |k| match k {
+            "WINDSTREAM_API_KEY" => Some("wso_test_key_999".to_string()),
+            "WINDSTREAM_ORG" => Some("org_ws_42".to_string()),
+            "WINDSTREAM_BASE_URL" => Some(mock.uri()),
+            _ => None,
+        })
+        .expect("WINDSTREAM_BASE_URL + WINDSTREAM_API_KEY resolves config");
+        let client = RemoteGatewayClient::new(config).expect("valid loopback gateway client");
+
+        // 1. `/v1/providers` carries Bearer wso_..., X-Windstream-Organization, and surfaces redacted X-WS-Account-Alert
+        Mock::given(method("GET"))
+            .and(path("/v1/providers"))
+            .and(header("authorization", "Bearer wso_test_key_999"))
+            .and(header("x-windstream-organization", "org_ws_42"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .append_header(
+                        "x-ws-account-alert",
+                        serde_json::json!(["low balance ws_run_leak_abc"]).to_string(),
+                    )
+                    .set_body_json(serde_json::json!({
+                        "pricing_catalog_version": "2026.12.3",
+                        "default_strategy": { "type": "explicit", "provider": "docker" },
+                        "providers": []
+                    })),
+            )
+            .expect(1)
+            .mount(&mock)
+            .await;
+
+        let providers = client.list_providers().await.expect("list_providers ok");
+        assert_eq!(providers.pricing_catalog_version, "2026.12.3");
+
+        let mut alert_headers = HeaderMap::new();
+        alert_headers.insert(
+            HeaderName::from_static(HEADER_ACCOUNT_ALERT),
+            HeaderValue::from_static(
+                r#"["low balance ws_run_leak_abc", "minted ws_exec_leak_xyz"]"#,
+            ),
+        );
+        let notices = extract_account_alerts(&alert_headers, client.redactor());
+        assert_eq!(notices, vec!["low balance [REDACTED]", "minted [REDACTED]"]);
+
+        // 2. `DELETE /v1/sandboxes/:id` preserves BOTH `receipt` and `execution_receipt`
+        let rcpt = hourglass_core::Receipt::new(
+            Some("sbx-dual-1".to_string()),
+            "docker",
+            WorkloadMode::Command,
+            SandboxOperation::Destroy,
+            false,
+            hourglass_core::ReceiptTimings::default(),
+            hourglass_core::ReceiptResources {
+                vcpu: 1.0,
+                memory_mb: 512,
+                vcpu_seconds: 0.2,
+                memory_gb_seconds: 0.1,
+                disk_gb_seconds: None,
+                peak_memory_mb: None,
+                gpu_model: None,
+                gpu_count: None,
+                gpu_seconds: None,
+            },
+            hourglass_core::ReceiptCost {
+                billing_model: BillingModel::Local,
+                pricing_catalog_version: "2026.12.3".to_string(),
+                catalog_estimated_cost_usd: 0.0,
+                provider_reported_cost_usd: None,
+            },
+            hourglass_core::ReceiptOutcome::success(),
+        );
+        Mock::given(method("DELETE"))
+            .and(path("/v1/sandboxes/sbx-dual-1"))
+            .and(header("authorization", "Bearer wso_test_key_999"))
+            .and(header("x-windstream-organization", "org_ws_42"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": { "sandbox_id": "sbx-dual-1", "destroyed": true },
+                "receipt": rcpt,
+                "execution_receipt": {
+                    "receipt_id": "ws-bayg-rcpt-1",
+                    "alg": "Ed25519",
+                    "sig": "ed25519_sig_value",
+                    "lease_token_note": "ws_exec_minted_lease_123",
+                    "settled_usd": 0.0025
+                }
+            })))
+            .expect(1)
+            .mount(&mock)
+            .await;
+
+        let destroy_env = client
+            .destroy_sandbox("sbx-dual-1")
+            .await
+            .expect("destroy_sandbox ok");
+        assert_eq!(destroy_env.receipt.receipt_id, rcpt.receipt_id);
+        let cli_env = destroy_env.map(|ack| CliDestroyAck {
+            sandbox_id: ack.sandbox_id,
+            destroyed: ack.destroyed,
+        });
+        let formatted =
+            format_outcome_envelope(&cli_env, crate::format::EnvelopeOutputFormat::Pretty).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&formatted).unwrap();
+        assert_eq!(parsed["receipt"]["receipt_id"], rcpt.receipt_id);
+        assert_eq!(parsed["execution_receipt"]["receipt_id"], "ws-bayg-rcpt-1");
+        assert_eq!(parsed["execution_receipt"]["alg"], "Ed25519");
+        assert!(!formatted.contains("ws_exec_minted_lease_123"));
+
+        // 3. 3xx redirect MUST be rejected without forwarding Bearer credentials
+        Mock::given(method("POST"))
+            .and(path("/v1/sandboxes"))
+            .respond_with(ResponseTemplate::new(302).append_header(
+                "location",
+                format!("{}/v1/sandboxes", redirect_target.uri()),
+            ))
+            .expect(1)
+            .mount(&mock)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/sandboxes"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&redirect_target)
+            .await;
+
+        let empty_entrypoint: Vec<String> = Vec::new();
+        let empty_env = BTreeMap::new();
+        let egress = EgressPolicy::None;
+        let resources = ResourceSpec::default();
+        let capabilities = CapabilityRequirements::default();
+        let redirect_err = client
+            .create_sandbox(&RemoteCreateSandboxBody {
+                mode: WorkloadMode::Command,
+                image: "alpine:3.20",
+                entrypoint: &empty_entrypoint,
+                env: &empty_env,
+                egress: &egress,
+                resources: &resources,
+                ttl_secs: 300,
+                drain_grace_secs: None,
+                capabilities: &capabilities,
+                strategy: None,
+                correlation_id: None,
+            })
+            .await
+            .expect_err("302 redirect must fail closed");
+        assert_eq!(redirect_err.failure_code(), FailureCode::NetworkBlocked);
+        assert_eq!(redirect_err.upstream_status, Some(302));
     }
 }

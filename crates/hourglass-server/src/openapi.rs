@@ -15,7 +15,11 @@ fn envelope_schema(data_schema_ref: &str, description: &str) -> Value {
         "additionalProperties": false,
         "properties": {
             "data": { "$ref": data_schema_ref },
-            "receipt": { "$ref": "#/components/schemas/Receipt" }
+            "receipt": { "$ref": "#/components/schemas/Receipt" },
+            "execution_receipt": {
+                "type": ["object", "null"],
+                "description": "Optional Ed25519 Wind Stream BAYG settlement receipt returned alongside the Hourglass receipt"
+            }
         }
     })
 }
