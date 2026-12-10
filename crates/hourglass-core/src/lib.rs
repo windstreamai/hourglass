@@ -24,6 +24,7 @@ pub use signing::{
     ReceiptSigner, DEFAULT_RECEIPT_KEY_ID, DEFAULT_RECEIPT_SIGNING_KEY_ENV, RECEIPT_KEY_ID_ENV,
     RECEIPT_SIGNATURE_ALG,
 };
+pub use telemetry::{SecretRedactor, REDACTED_PLACEHOLDER};
 pub use traits::{
     CredentialSource, EnvConfigCredentialSource, GpuRuntimeStateSnapshot, ProviderCredentials,
     ReceiptSink, RequestAuthContext, RoutingStrategy, SandboxProvider,

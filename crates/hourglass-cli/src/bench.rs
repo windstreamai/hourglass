@@ -455,7 +455,7 @@ fn write_report_file(path: &Path, rendered: &str) -> Result<(), HourglassError> 
                 .map_err(|_| HourglassError::config(ConfigErrorKind::IoReadFailed))?;
         }
     }
-    let mut with_newline = rendered.to_string();
+    let mut with_newline = hourglass_core::SecretRedactor::from_env().redact(rendered);
     if !with_newline.ends_with('\n') {
         with_newline.push('\n');
     }

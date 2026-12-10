@@ -3,6 +3,7 @@
 pub mod cost;
 pub mod http;
 pub mod ledger;
+pub mod redact;
 pub mod scrub;
 pub mod stdout;
 
@@ -25,6 +26,7 @@ pub use ledger::{
     summarize_receipts, JsonlLedgerSink, LatencyStats, LocalLedgerSink, ProviderBenchmarkSummary,
     ReceiptFilter,
 };
+pub use redact::{SecretRedactor, REDACTED_PLACEHOLDER};
 pub use scrub::{
     build_catalog_stamped_receipt, build_catalog_stamped_receipt_with_floor,
     is_safe_receipt_identifier, scrub_and_validate_receipt, MAX_RECEIPT_IDENTIFIER_LEN,

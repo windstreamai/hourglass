@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{CommandFactory, Parser, Subcommand};
-use hourglass_core::{HourglassError, PricingCatalog};
+use hourglass_core::{HourglassError, PricingCatalog, SecretRedactor};
 
 /// Top-level `hourglass` CLI parser.
 #[derive(Debug, Parser)]
@@ -24,9 +24,22 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "PATH")]
     pub config: Option<PathBuf>,
 
-    /// Optional remote Hourglass HTTP gateway base URL (`HOURGLASS_GATEWAY_URL`).
+    /// Optional remote Hourglass HTTP gateway base URL (`HOURGLASS_URL` or `HOURGLASS_GATEWAY_URL`).
     #[arg(long, global = true, env = "HOURGLASS_GATEWAY_URL", value_name = "URL")]
     pub gateway_url: Option<String>,
+
+    /// Skip the read-only macOS Keychain fallback when resolving `WINDSTREAM_API_KEY`.
+    #[arg(long, global = true, default_value_t = false)]
+    pub no_keychain: bool,
+
+    /// macOS Keychain service name to inspect for `windstream-api-key` (default: `hourglass`).
+    #[arg(
+        long,
+        global = true,
+        default_value = remote::DEFAULT_KEYCHAIN_SERVICE,
+        value_name = "SERVICE"
+    )]
+    pub keychain_service: String,
 
     #[command(subcommand)]
     pub command: Option<Commands>,
@@ -93,13 +106,14 @@ async fn run_cli(cli: Cli) -> Result<Option<String>, HourglassError> {
         }
         Commands::Providers(args) => {
             let catalog = PricingCatalog::builtin()?;
-            if let Some(gateway_url) = cli
-                .gateway_url
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let remote_cfg = remote::RemoteGatewayConfig::from_env(gateway_url);
+            let resolve_opts = remote::RemoteResolveOptions {
+                no_keychain: cli.no_keychain,
+                keychain_service: Some(cli.keychain_service.clone()),
+            };
+            if let Some(remote_cfg) = remote::RemoteGatewayConfig::resolve_with_options(
+                cli.gateway_url.as_deref(),
+                &resolve_opts,
+            )? {
                 let out = remote::run_remote_providers(&args, remote_cfg, &catalog).await?;
                 return Ok(Some(out));
             }
@@ -120,13 +134,14 @@ async fn run_cli(cli: Cli) -> Result<Option<String>, HourglassError> {
             Ok(Some(out))
         }
         Commands::Sandbox(args) => {
-            if let Some(gateway_url) = cli
-                .gateway_url
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let remote_cfg = remote::RemoteGatewayConfig::from_env(gateway_url);
+            let resolve_opts = remote::RemoteResolveOptions {
+                no_keychain: cli.no_keychain,
+                keychain_service: Some(cli.keychain_service.clone()),
+            };
+            if let Some(remote_cfg) = remote::RemoteGatewayConfig::resolve_with_options(
+                cli.gateway_url.as_deref(),
+                &resolve_opts,
+            )? {
                 let out = remote::run_remote_sandbox_command(&args, remote_cfg).await?;
                 return Ok(Some(out));
             }
@@ -152,10 +167,11 @@ async fn main() -> ExitCode {
         }
         Ok(None) => ExitCode::SUCCESS,
         Err(err) => {
-            if let Ok(scrubbed_json) = serde_json::to_string(&err) {
-                eprintln!("{scrubbed_json}");
+            let redactor = SecretRedactor::from_env();
+            if let Ok(raw_json) = serde_json::to_string(&err) {
+                eprintln!("{}", redactor.redact(&raw_json));
             } else {
-                eprintln!("{err}");
+                eprintln!("{}", redactor.redact(&err.to_string()));
             }
             ExitCode::FAILURE
         }

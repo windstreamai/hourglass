@@ -205,6 +205,13 @@
           "data": {
             "$ref": "#/components/schemas/DestroyAck"
           },
+          "execution_receipt": {
+            "description": "Optional Ed25519 Wind Stream BAYG settlement receipt returned alongside the Hourglass receipt",
+            "type": [
+              "object",
+              "null"
+            ]
+          },
           "receipt": {
             "$ref": "#/components/schemas/Receipt"
           }
@@ -345,6 +352,13 @@
           "data": {
             "$ref": "#/components/schemas/ExecOutput"
           },
+          "execution_receipt": {
+            "description": "Optional Ed25519 Wind Stream BAYG settlement receipt returned alongside the Hourglass receipt",
+            "type": [
+              "object",
+              "null"
+            ]
+          },
           "receipt": {
             "$ref": "#/components/schemas/Receipt"
           }
@@ -404,6 +418,13 @@
           "data": {
             "$ref": "#/components/schemas/FileReadApiResponse"
           },
+          "execution_receipt": {
+            "description": "Optional Ed25519 Wind Stream BAYG settlement receipt returned alongside the Hourglass receipt",
+            "type": [
+              "object",
+              "null"
+            ]
+          },
           "receipt": {
             "$ref": "#/components/schemas/Receipt"
           }
@@ -437,6 +458,13 @@
         "properties": {
           "data": {
             "$ref": "#/components/schemas/FileWriteAck"
+          },
+          "execution_receipt": {
+            "description": "Optional Ed25519 Wind Stream BAYG settlement receipt returned alongside the Hourglass receipt",
+            "type": [
+              "object",
+              "null"
+            ]
           },
           "receipt": {
             "$ref": "#/components/schemas/Receipt"
@@ -1152,6 +1180,13 @@
           "data": {
             "$ref": "#/components/schemas/SandboxHandle"
           },
+          "execution_receipt": {
+            "description": "Optional Ed25519 Wind Stream BAYG settlement receipt returned alongside the Hourglass receipt",
+            "type": [
+              "object",
+              "null"
+            ]
+          },
           "receipt": {
             "$ref": "#/components/schemas/Receipt"
           }
@@ -1232,6 +1267,13 @@
         "properties": {
           "data": {
             "$ref": "#/components/schemas/SandboxStatus"
+          },
+          "execution_receipt": {
+            "description": "Optional Ed25519 Wind Stream BAYG settlement receipt returned alongside the Hourglass receipt",
+            "type": [
+              "object",
+              "null"
+            ]
           },
           "receipt": {
             "$ref": "#/components/schemas/Receipt"
