@@ -2808,26 +2808,47 @@ mod tests {
             inter_st_env.receipt.resources.gpu_seconds
         );
 
-        let par_window_started = std::time::Instant::now();
+        // Runtime also accrues while the previous status response is being persisted/processed.
+        // Simulate that delay before preparing the next batch of polls.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let settled_before = state_store
+            .get("sb_modal_cli_inter_01")
+            .and_then(|rec| rec.gpu_runtime)
+            .expect("persisted runtime after initial status")
+            .settled_runtime_us;
         tokio::time::sleep(Duration::from_millis(30)).await;
-        // Concurrent stateless CLI `status` invocations serialize via per-sandbox lock and never
-        // double-count the elapsed window!
+        // Concurrent stateless CLI `status` invocations reconcile via the per-sandbox lock.
+        // Their receipts must partition the persisted cursor delta exactly, including runtime
+        // since the previous settlement that predates this batch's preparation.
         let r1 = build_modal_rt_router();
         let r2 = build_modal_rt_router();
         let (par_st_1, par_st_2) = tokio::join!(
             run_sandbox_with_router(&modal_inter_status_args, &r1, Some(&state_store)),
             run_sandbox_with_router(&modal_inter_status_args, &r2, Some(&state_store)),
         );
-        let par_wall_s = par_window_started.elapsed().as_secs_f64();
         let par_env_1: OutcomeEnvelope<hourglass_core::SandboxStatus> =
             serde_json::from_str(&par_st_1.unwrap()).unwrap();
         let par_env_2: OutcomeEnvelope<hourglass_core::SandboxStatus> =
             serde_json::from_str(&par_st_2.unwrap()).unwrap();
         let par_sum = par_env_1.receipt.resources.gpu_seconds.unwrap()
             + par_env_2.receipt.resources.gpu_seconds.unwrap();
+        let settled_after = state_store
+            .get("sb_modal_cli_inter_01")
+            .and_then(|rec| rec.gpu_runtime)
+            .expect("persisted runtime after concurrent status")
+            .settled_runtime_us;
+        let expected_gpu_s = 2.0
+            * settled_after
+                .checked_sub(settled_before)
+                .expect("settled runtime must not move backwards") as f64
+            / 1_000_000.0;
         assert!(
-            par_sum >= 0.05 && par_sum <= (2.0 * par_wall_s) + 0.02,
-            "parallel stateless CLI status polls must partition 2x H100 runtime (~2 * {par_wall_s:.3}s) without double-counting, got {par_sum}"
+            par_sum >= 0.15,
+            "both idle intervals must be billed, got {par_sum}"
+        );
+        assert!(
+            (par_sum - expected_gpu_s).abs() < 1e-9,
+            "parallel stateless CLI status polls must partition 2x H100 runtime ({expected_gpu_s} GPU-s) without double-counting, got {par_sum}"
         );
 
         tokio::time::sleep(Duration::from_millis(25)).await;
