@@ -55,7 +55,7 @@ use crate::format::{
 pub const DEFAULT_CONFIG_PATH: &str = "hourglass.toml";
 
 /// Canonical built-in provider IDs in display order.
-pub const CANONICAL_PROVIDER_IDS: [&str; 13] = [
+pub const CANONICAL_PROVIDER_IDS: [&str; 14] = [
     "docker",
     "fly",
     "e2b",
@@ -69,6 +69,7 @@ pub const CANONICAL_PROVIDER_IDS: [&str; 13] = [
     "smolmachines",
     "namespace_windows",
     "daytona_windows",
+    "modal_windows",
 ];
 
 const CLI_SANDBOX_STATE_FILENAME: &str = "cli_sandboxes.json";
@@ -198,7 +199,13 @@ pub struct SandboxCreateArgs {
     pub mode: CliWorkloadMode,
 
     /// Container OCI image or microVM template identifier.
-    #[arg(long, default_value = "alpine:3.20", value_name = "IMAGE")]
+    #[arg(
+        long,
+        default_value = "alpine:3.20",
+        default_value_if("provider", "modal_windows", ""),
+        default_value_if("os", "windows", ""),
+        value_name = "IMAGE"
+    )]
     pub image: String,
 
     /// Custom entrypoint tokens (required when `--mode worker`).
@@ -1257,7 +1264,7 @@ pub fn parse_cli_gpu_flags(
     Ok(Some(spec))
 }
 
-/// Builds the full 13-provider roster report for `hourglass providers`.
+/// Builds the full provider roster report for `hourglass providers`.
 ///
 /// Optional `env_overrides` allows deterministic unit tests without mutating process env vars.
 pub fn build_providers_report(
@@ -1275,6 +1282,7 @@ pub fn build_providers_report(
     probe_cfg.providers.e2b.enabled = true;
     probe_cfg.providers.cloudflare.enabled = true;
     probe_cfg.providers.modal.enabled = true;
+    probe_cfg.providers.modal_windows.enabled = true;
     probe_cfg.providers.daytona.enabled = true;
     probe_cfg.providers.blaxel.enabled = true;
     probe_cfg.providers.tensorlake.enabled = true;
@@ -1315,6 +1323,7 @@ pub fn build_providers_report(
         SmolMachinesProvider::default_capabilities(),
         NamespaceWindowsProvider::default_capabilities(),
         DaytonaWindowsProvider::default_capabilities(),
+        ModalProvider::windows_capabilities(),
     ];
 
     let ctx = RequestAuthContext::default();
@@ -2270,6 +2279,7 @@ pub fn build_cli_providers(
             "e2b" => effective_cfg.providers.e2b.enabled = true,
             "cloudflare" => effective_cfg.providers.cloudflare.enabled = true,
             "modal" => effective_cfg.providers.modal.enabled = true,
+            "modal_windows" => effective_cfg.providers.modal_windows.enabled = true,
             "daytona" => effective_cfg.providers.daytona.enabled = true,
             "blaxel" => effective_cfg.providers.blaxel.enabled = true,
             "tensorlake" => effective_cfg.providers.tensorlake.enabled = true,
@@ -2318,6 +2328,11 @@ pub fn build_cli_providers(
     if effective_cfg.providers.modal.enabled {
         providers.push(Arc::new(
             ModalProvider::new(Arc::clone(&creds)).with_pricing_catalog(catalog.clone()),
+        ));
+    }
+    if effective_cfg.providers.modal_windows.enabled {
+        providers.push(Arc::new(
+            ModalProvider::new_windows(Arc::clone(&creds)).with_pricing_catalog(catalog.clone()),
         ));
     }
     if effective_cfg.providers.daytona.enabled {

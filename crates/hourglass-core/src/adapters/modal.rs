@@ -1,11 +1,6 @@
-//! Modal gVisor sandbox adapter (`bridges/modal-node/`).
-//!
-//! Pairs 1:1 with the companion Node.js Modal gRPC HTTP/SSE bridge (`bridges/modal-node/`),
-//! advertising Modal's true runtime substrate (`OsEnvironment::Linux`, `IsolationTier::GVisor`,
-//! `BillingModel::ActiveCpu`, `warm_pool_supported = true`, `snapshot_pause_supported = true`)
-//! while enforcing two-plane credential isolation (`MODAL_SANDBOX_API_KEY` stays strictly in
-//! `Authorization: Bearer` and never enters guest `SecretEnvMap`), incremental SSE `exec_stream`,
-//! and scrub-at-construction error handling.
+//! Modal Linux gVisor and Windows microVM adapters sharing one HTTP/SSE transport.
+//! The two operating systems have separate bridge routes, capabilities and rates.
+//! The bridge key is used only for bearer authentication, never as guest environment.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::pin::Pin;
@@ -21,8 +16,9 @@ use serde::{Deserialize, Serialize};
 use crate::adapters::common::{
     build_provider_receipt, build_provider_receipt_with_gpu_duration_us, encode_rel_path_segments,
     format_colon_gpu_spec, is_valid_sandbox_id, map_reqwest_transport_error,
-    map_upstream_http_status, normalize_workspace_path, require_valid_sandbox_id,
-    resolve_provider_gpu_allocation_with_ceiling, validate_exec_argv, GpuRuntimeCursor,
+    map_upstream_http_status, normalize_windows_workspace_path, normalize_workspace_path,
+    require_valid_sandbox_id, resolve_provider_gpu_allocation_with_ceiling,
+    rewrite_windows_workspace_arg, validate_exec_argv, GpuRuntimeCursor,
 };
 use crate::config::PricingCatalog;
 use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError};
@@ -39,6 +35,10 @@ use crate::types::{
 
 /// Canonical provider identifier for the Modal Sandboxes adapter.
 pub const PROVIDER_ID: &str = "modal";
+/// Separate routing identity for the Windows Server x64 microVM.
+pub const WINDOWS_PROVIDER_ID: &str = "modal_windows";
+/// Only this named Windows base image has been qualified.
+pub const WINDOWS_IMAGE: &str = "modal/base/windows-server:latest";
 
 const HEADER_FILE_IO_MS: &str = "x-file-io-ms";
 const DEFAULT_HTTP_TIMEOUT_PADDING_MS: u64 = 5_000;
@@ -56,7 +56,7 @@ struct TrackedModalSandbox {
 
 const MAX_CLOSED_GPU_CURSORS: usize = 4_096;
 
-/// Modal gVisor [`SandboxProvider`] communicating with `bridges/modal-node/`.
+/// Modal [`SandboxProvider`] communicating with `bridges/modal-node/`.
 #[derive(Clone)]
 pub struct ModalProvider {
     capabilities: CapabilityDescriptor,
@@ -138,6 +138,45 @@ impl ModalProvider {
         self
     }
 
+    /// Windows Server x64 supports command sandboxes only.
+    pub fn windows_capabilities() -> CapabilityDescriptor {
+        CapabilityDescriptor {
+            provider_id: WINDOWS_PROVIDER_ID.to_owned(),
+            os_environment: OsEnvironment::Windows,
+            isolation_tier: IsolationTier::MicroVm,
+            egress_modes: vec![EgressCapability::None, EgressCapability::Full],
+            secret_proxy_supported: false,
+            zero_ambient_credentials: true,
+            warm_pool_supported: false,
+            snapshot_pause_supported: false,
+            command_mode: true,
+            worker_mode: false,
+            gpu_models: vec![],
+            max_gpus: 0,
+        }
+    }
+
+    /// Uses a distinct endpoint so a Linux-only bridge cannot accept Windows requests.
+    pub fn new_windows(credential_source: Arc<dyn CredentialSource>) -> Self {
+        Self {
+            capabilities: Self::windows_capabilities(),
+            ..Self::new(credential_source)
+        }
+    }
+
+    fn windows(&self) -> bool {
+        self.capabilities.os_environment == OsEnvironment::Windows
+    }
+
+    fn file_path(&self, raw: &str) -> Result<String, HourglassError> {
+        if self.windows() {
+            let (canonical, _) = normalize_windows_workspace_path(raw, self.provider_id())?;
+            Ok(canonical.trim_start_matches("/workspace/").to_owned())
+        } else {
+            normalize_workspace_path(raw, self.provider_id()).map(|(_, rel)| rel)
+        }
+    }
+
     /// Executes a command over SSE (`Accept: text/event-stream`), yielding incremental [`ExecStreamEvent`] frames.
     pub async fn exec_stream(
         &self,
@@ -157,6 +196,7 @@ impl ModalProvider {
             .await?;
 
         let state = ModalSseState {
+            provider_id: self.provider_id().to_owned(),
             byte_stream: response.bytes_stream(),
             buffer: Vec::new(),
             pending: VecDeque::new(),
@@ -181,6 +221,7 @@ impl ModalProvider {
                             let block = st.buffer[..idx].to_vec();
                             st.buffer.drain(..idx + delim_len);
                             match parse_modal_sse_block(
+                                &st.provider_id,
                                 &block,
                                 &st.sandbox_id,
                                 &st.resources_spec,
@@ -198,12 +239,12 @@ impl ModalProvider {
                     }
                     Some(Err(transport_err)) => {
                         let base_err = map_reqwest_transport_error(
-                            PROVIDER_ID,
+                            &st.provider_id,
                             &transport_err,
                             DiagnosticStep::Exec,
                         );
                         let rcpt = build_provider_receipt(
-                            PROVIDER_ID,
+                            &st.provider_id,
                             BillingModel::ActiveCpu,
                             st.pricing_catalog.as_ref(),
                             Some(st.sandbox_id.clone()),
@@ -236,16 +277,18 @@ impl ModalProvider {
         op_generation: Option<u64>,
         accept: &'static str,
     ) -> Result<(reqwest::Response, std::time::Instant), HourglassError> {
-        require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Exec).map_err(|err| {
-            self.attach_failure_receipt(
-                err,
-                Some(sandbox_id.to_string()),
-                WorkloadMode::Command,
-                SandboxOperation::Exec,
-                resources_spec,
-            )
-        })?;
-        validate_exec_argv(PROVIDER_ID, &req.argv).map_err(|err| {
+        require_valid_sandbox_id(self.provider_id(), sandbox_id, DiagnosticStep::Exec).map_err(
+            |err| {
+                self.attach_failure_receipt(
+                    err,
+                    Some(sandbox_id.to_string()),
+                    WorkloadMode::Command,
+                    SandboxOperation::Exec,
+                    resources_spec,
+                )
+            },
+        )?;
+        validate_exec_argv(self.provider_id(), &req.argv).map_err(|err| {
             self.attach_failure_receipt(
                 err,
                 Some(sandbox_id.to_string()),
@@ -256,7 +299,7 @@ impl ModalProvider {
         })?;
         if req.timeout_ms == Some(0) {
             let err = HourglassError::provider(
-                PROVIDER_ID,
+                self.provider_id(),
                 FailureCode::ExecTimeout,
                 DiagnosticStep::Exec,
             );
@@ -283,9 +326,15 @@ impl ModalProvider {
             resources_spec,
         )?;
 
-        let url = format!("{base_url}/v1/sandbox/{sandbox_id}/exec");
+        let url = format!("{base_url}/{sandbox_id}/exec");
+        let windows_argv = self.windows().then(|| {
+            req.argv
+                .iter()
+                .map(|arg| rewrite_windows_workspace_arg(arg))
+                .collect::<Vec<_>>()
+        });
         let wire_body = ModalBridgeExecRequest {
-            argv: &req.argv,
+            argv: windows_argv.as_deref().unwrap_or(&req.argv),
             cwd: req.cwd.as_deref(),
             env: req.env.expose_for_guest_injection(),
             timeout_ms: req.timeout_ms,
@@ -310,7 +359,8 @@ impl ModalProvider {
             Ok(resp) => resp,
             Err(err) => {
                 let elapsed_ms = started.elapsed().as_millis() as u64;
-                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Exec);
+                let hg_err =
+                    map_reqwest_transport_error(self.provider_id(), &err, DiagnosticStep::Exec);
                 if err.is_connect() {
                     return Err(self.attach_failure_receipt(
                         hg_err,
@@ -341,7 +391,7 @@ impl ModalProvider {
             let err_bytes = response.bytes().await.unwrap_or_default();
             let elapsed_ms = started.elapsed().as_millis() as u64;
             let hg_err = map_upstream_http_status(
-                PROVIDER_ID,
+                self.provider_id(),
                 status_code,
                 Some(sandbox_id),
                 DiagnosticStep::Exec,
@@ -384,7 +434,7 @@ impl ModalProvider {
         api_key: &str,
         sandbox_id: &str,
     ) -> Option<u64> {
-        let url = format!("{base_url}/v1/sandbox/{sandbox_id}");
+        let url = format!("{base_url}/{sandbox_id}");
         let resp = self
             .client
             .get(&url)
@@ -498,7 +548,7 @@ impl ModalProvider {
     ) -> Result<(String, String, Option<String>), HourglassError> {
         let creds = self
             .credential_source
-            .resolve(PROVIDER_ID, &RequestAuthContext::default())
+            .resolve(self.provider_id(), &RequestAuthContext::default())
             .map_err(|err| {
                 self.attach_failure_receipt(
                     err,
@@ -519,7 +569,7 @@ impl ModalProvider {
                 let key = sandbox_api_key.trim().to_string();
                 if url.is_empty() || key.is_empty() {
                     let err = HourglassError::provider(
-                        PROVIDER_ID,
+                        self.provider_id(),
                         FailureCode::AuthFailed,
                         DiagnosticStep::Auth,
                     );
@@ -531,11 +581,16 @@ impl ModalProvider {
                         resources_spec,
                     ));
                 }
-                Ok((url, key, app_name))
+                let path = if self.windows() {
+                    "/v1/windows/sandbox"
+                } else {
+                    "/v1/sandbox"
+                };
+                Ok((format!("{url}{path}"), key, app_name))
             }
             _ => {
                 let err = HourglassError::provider(
-                    PROVIDER_ID,
+                    self.provider_id(),
                     FailureCode::AuthFailed,
                     DiagnosticStep::Auth,
                 );
@@ -552,19 +607,29 @@ impl ModalProvider {
             .cloned()
     }
 
+    // A stateless CLI invocation can lack the original create receipt. Its
+    // estimate must still respect the Windows reservation floors.
+    fn reservation(&self, mut spec: ResourceSpec) -> ResourceSpec {
+        if self.windows() {
+            spec.memory_mb = spec.memory_mb.max(2048);
+            spec.vcpu = spec.vcpu.max(0.125);
+        }
+        spec
+    }
+
     fn ensure_command_resources(&self, sandbox_id: &str) -> Result<ResourceSpec, HourglassError> {
         if let Some(entry) = self.tracked(sandbox_id) {
             if entry.mode != WorkloadMode::Command {
                 return Err(HourglassError::config(
                     ConfigErrorKind::UnsupportedWorkloadMode {
-                        provider_id: PROVIDER_ID.to_string(),
+                        provider_id: self.provider_id().to_string(),
                         mode: WorkloadMode::Command,
                     },
                 ));
             }
             Ok(entry.resources)
         } else {
-            Ok(ResourceSpec::default())
+            Ok(self.reservation(ResourceSpec::default()))
         }
     }
 
@@ -774,7 +839,7 @@ impl ModalProvider {
         outcome: ReceiptOutcome,
     ) -> Receipt {
         build_provider_receipt_with_gpu_duration_us(
-            PROVIDER_ID,
+            self.provider_id(),
             BillingModel::ActiveCpu,
             self.pricing_catalog.as_ref(),
             sandbox_id,
@@ -825,6 +890,32 @@ impl SandboxProvider for ModalProvider {
         self.max_resources.clone()
     }
 
+    fn supports_request(&self, req: &CreateSandboxRequest) -> bool {
+        if !crate::traits::supports_resource_request(self, req) {
+            return false;
+        }
+        if !self.windows() {
+            return true;
+        }
+
+        // Reject incompatible images and allocations before the router ranks providers.
+        let valid = |spec: &ResourceSpec| {
+            spec.vcpu.is_finite()
+                && spec.vcpu > 0.0
+                && spec.memory_mb > 0
+                && spec.disk_mb.is_none_or(|mb| mb <= 512 * 1024)
+                && spec.gpu.is_none()
+        };
+        req.entrypoint.is_empty()
+            && matches!(req.image.as_str(), "" | WINDOWS_IMAGE)
+            && valid(&req.resources)
+            && req.capabilities.min_resources.as_ref().is_none_or(valid)
+            && self
+                .max_resources
+                .as_ref()
+                .is_none_or(|limit| limit.memory_mb >= 2048 && limit.vcpu >= 0.125)
+    }
+
     fn seed_known_sandbox(
         &self,
         sandbox_id: &str,
@@ -839,7 +930,7 @@ impl SandboxProvider for ModalProvider {
                 .entry(sandbox_id.to_string())
                 .or_insert_with(|| TrackedModalSandbox {
                     mode,
-                    resources: resources.clone(),
+                    resources: self.reservation(resources.clone()),
                     gpu_cursor: GpuRuntimeCursor::seeded(),
                 });
         }
@@ -885,7 +976,7 @@ impl SandboxProvider for ModalProvider {
             EgressPolicy::Full => true,
             EgressPolicy::Allowlist(_) => {
                 let err = HourglassError::provider(
-                    PROVIDER_ID,
+                    self.provider_id(),
                     FailureCode::CapabilityUnsatisfied,
                     DiagnosticStep::CapabilityGate,
                 );
@@ -902,9 +993,10 @@ impl SandboxProvider for ModalProvider {
         if !self
             .capabilities
             .satisfies(&req.capabilities, req.mode, &req.egress)
+            || (self.windows() && !self.supports_request(req))
         {
             let err = HourglassError::provider(
-                PROVIDER_ID,
+                self.provider_id(),
                 FailureCode::CapabilityUnsatisfied,
                 DiagnosticStep::CapabilityGate,
             );
@@ -932,8 +1024,14 @@ impl SandboxProvider for ModalProvider {
             self.max_resources.as_ref(),
         )?;
 
-        let mut allocated_resources = req.resources.clone();
+        let mut allocated_resources = self.reservation(req.resources.clone());
         allocated_resources.gpu = allocated_gpu.clone();
+        if self.windows() {
+            if let Some(min) = &req.capabilities.min_resources {
+                allocated_resources.vcpu = allocated_resources.vcpu.max(min.vcpu);
+                allocated_resources.memory_mb = allocated_resources.memory_mb.max(min.memory_mb);
+            }
+        }
 
         if let Some(ceiling) = &self.max_resources {
             if !allocated_resources.fits_within(ceiling)
@@ -944,7 +1042,7 @@ impl SandboxProvider for ModalProvider {
                     .is_some_and(|m| !m.fits_within(ceiling))
             {
                 let err = HourglassError::provider(
-                    PROVIDER_ID,
+                    self.provider_id(),
                     FailureCode::CapabilityUnsatisfied,
                     DiagnosticStep::CapabilityGate,
                 );
@@ -966,7 +1064,9 @@ impl SandboxProvider for ModalProvider {
         } else {
             Some(req.entrypoint.as_slice())
         };
-        let image = if req.image.trim().is_empty() {
+        let image = if self.windows() {
+            Some(WINDOWS_IMAGE)
+        } else if req.image.trim().is_empty() {
             None
         } else {
             Some(req.image.as_str())
@@ -987,7 +1087,7 @@ impl SandboxProvider for ModalProvider {
             drain_grace_seconds: req.drain_grace_secs,
         };
 
-        let url = format!("{base_url}/v1/sandbox");
+        let url = base_url;
         let response = self
             .client
             .post(&url)
@@ -996,16 +1096,23 @@ impl SandboxProvider for ModalProvider {
             .send()
             .await
             .map_err(|err| {
-                let hg_err =
-                    map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Provision);
+                let hg_err = map_reqwest_transport_error(
+                    self.provider_id(),
+                    &err,
+                    DiagnosticStep::Provision,
+                );
                 self.attach_failure_receipt(hg_err, None, req.mode, operation, &allocated_resources)
             })?;
 
         if !response.status().is_success() {
             let status_code = response.status().as_u16();
             let _ = response.bytes().await;
-            let hg_err =
-                map_upstream_http_status(PROVIDER_ID, status_code, None, DiagnosticStep::Provision);
+            let hg_err = map_upstream_http_status(
+                self.provider_id(),
+                status_code,
+                None,
+                DiagnosticStep::Provision,
+            );
             return Err(self.attach_failure_receipt(
                 hg_err,
                 None,
@@ -1017,13 +1124,27 @@ impl SandboxProvider for ModalProvider {
 
         let parsed: ModalBridgeCreateResponse = response.json().await.map_err(|_| {
             let err = HourglassError::provider(
-                PROVIDER_ID,
+                self.provider_id(),
                 FailureCode::Provider5xx,
                 DiagnosticStep::Provision,
             );
             self.attach_failure_receipt(err, None, req.mode, operation, &allocated_resources)
         })?;
 
+        if !is_valid_sandbox_id(&parsed.id) {
+            let err = HourglassError::provider(
+                self.provider_id(),
+                FailureCode::Provider5xx,
+                DiagnosticStep::Provision,
+            );
+            return Err(self.attach_failure_receipt(
+                err,
+                None,
+                req.mode,
+                operation,
+                &allocated_resources,
+            ));
+        }
         let now = Instant::now();
         self.closed_gpu_cursors
             .lock()
@@ -1047,7 +1168,7 @@ impl SandboxProvider for ModalProvider {
 
         let handle = SandboxHandle {
             sandbox_id: parsed.id.clone(),
-            provider_id: PROVIDER_ID.to_string(),
+            provider_id: self.provider_id().to_string(),
             mode: req.mode,
             state: parsed.status,
             provider_instance_id: Some(parsed.id.clone()),
@@ -1091,7 +1212,7 @@ impl SandboxProvider for ModalProvider {
             Err(_) => {
                 let elapsed_ms = started.elapsed().as_millis() as u64;
                 let err = HourglassError::provider(
-                    PROVIDER_ID,
+                    self.provider_id(),
                     FailureCode::Provider5xx,
                     DiagnosticStep::Exec,
                 );
@@ -1113,7 +1234,7 @@ impl SandboxProvider for ModalProvider {
             .map_err(|_| {
                 let elapsed_ms = started.elapsed().as_millis() as u64;
                 let err = HourglassError::provider(
-                    PROVIDER_ID,
+                    self.provider_id(),
                     FailureCode::Provider5xx,
                     DiagnosticStep::Exec,
                 );
@@ -1133,7 +1254,7 @@ impl SandboxProvider for ModalProvider {
             .map_err(|_| {
                 let elapsed_ms = started.elapsed().as_millis() as u64;
                 let err = HourglassError::provider(
-                    PROVIDER_ID,
+                    self.provider_id(),
                     FailureCode::Provider5xx,
                     DiagnosticStep::Exec,
                 );
@@ -1179,7 +1300,7 @@ impl SandboxProvider for ModalProvider {
         req: &FileWriteRequest,
     ) -> Result<OutcomeEnvelope<()>, HourglassError> {
         let resources_spec = self.ensure_command_resources(sandbox_id)?;
-        let (_abs, rel_path) = normalize_workspace_path(&req.path, PROVIDER_ID).map_err(|err| {
+        let rel_path = self.file_path(&req.path).map_err(|err| {
             self.attach_failure_receipt(
                 err,
                 Some(sandbox_id.to_string()),
@@ -1188,7 +1309,7 @@ impl SandboxProvider for ModalProvider {
                 &resources_spec,
             )
         })?;
-        require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::FileIo).map_err(
+        require_valid_sandbox_id(self.provider_id(), sandbox_id, DiagnosticStep::FileIo).map_err(
             |err| {
                 self.attach_failure_receipt(
                     err,
@@ -1208,7 +1329,7 @@ impl SandboxProvider for ModalProvider {
         )?;
 
         let encoded_rel = encode_rel_path_segments(&rel_path);
-        let url = format!("{base_url}/v1/sandbox/{sandbox_id}/file/{encoded_rel}");
+        let url = format!("{base_url}/{sandbox_id}/file/{encoded_rel}");
         let op_generation = self.current_gpu_generation(sandbox_id);
         let response = self
             .client
@@ -1219,7 +1340,8 @@ impl SandboxProvider for ModalProvider {
             .send()
             .await
             .map_err(|err| {
-                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::FileIo);
+                let hg_err =
+                    map_reqwest_transport_error(self.provider_id(), &err, DiagnosticStep::FileIo);
                 self.attach_failure_receipt(
                     hg_err,
                     Some(sandbox_id.to_string()),
@@ -1233,7 +1355,7 @@ impl SandboxProvider for ModalProvider {
             let status_code = response.status().as_u16();
             let _ = response.bytes().await;
             let hg_err = map_upstream_http_status(
-                PROVIDER_ID,
+                self.provider_id(),
                 status_code,
                 Some(sandbox_id),
                 DiagnosticStep::FileIo,
@@ -1249,7 +1371,7 @@ impl SandboxProvider for ModalProvider {
 
         let parsed: ModalBridgeFileWriteResponse = response.json().await.map_err(|_| {
             let err = HourglassError::provider(
-                PROVIDER_ID,
+                self.provider_id(),
                 FailureCode::Provider5xx,
                 DiagnosticStep::FileIo,
             );
@@ -1287,7 +1409,7 @@ impl SandboxProvider for ModalProvider {
         path: &str,
     ) -> Result<OutcomeEnvelope<FileReadResponse>, HourglassError> {
         let resources_spec = self.ensure_command_resources(sandbox_id)?;
-        let (_abs, rel_path) = normalize_workspace_path(path, PROVIDER_ID).map_err(|err| {
+        let rel_path = self.file_path(path).map_err(|err| {
             self.attach_failure_receipt(
                 err,
                 Some(sandbox_id.to_string()),
@@ -1296,7 +1418,7 @@ impl SandboxProvider for ModalProvider {
                 &resources_spec,
             )
         })?;
-        require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::FileIo).map_err(
+        require_valid_sandbox_id(self.provider_id(), sandbox_id, DiagnosticStep::FileIo).map_err(
             |err| {
                 self.attach_failure_receipt(
                     err,
@@ -1316,7 +1438,7 @@ impl SandboxProvider for ModalProvider {
         )?;
 
         let encoded_rel = encode_rel_path_segments(&rel_path);
-        let url = format!("{base_url}/v1/sandbox/{sandbox_id}/file/{encoded_rel}");
+        let url = format!("{base_url}/{sandbox_id}/file/{encoded_rel}");
         let op_generation = self.current_gpu_generation(sandbox_id);
         let response = self
             .client
@@ -1325,7 +1447,8 @@ impl SandboxProvider for ModalProvider {
             .send()
             .await
             .map_err(|err| {
-                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::FileIo);
+                let hg_err =
+                    map_reqwest_transport_error(self.provider_id(), &err, DiagnosticStep::FileIo);
                 self.attach_failure_receipt(
                     hg_err,
                     Some(sandbox_id.to_string()),
@@ -1339,7 +1462,7 @@ impl SandboxProvider for ModalProvider {
             let status_code = response.status().as_u16();
             let _ = response.bytes().await;
             let hg_err = map_upstream_http_status(
-                PROVIDER_ID,
+                self.provider_id(),
                 status_code,
                 Some(sandbox_id),
                 DiagnosticStep::FileIo,
@@ -1363,7 +1486,8 @@ impl SandboxProvider for ModalProvider {
             .bytes()
             .await
             .map_err(|err| {
-                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::FileIo);
+                let hg_err =
+                    map_reqwest_transport_error(self.provider_id(), &err, DiagnosticStep::FileIo);
                 self.attach_failure_receipt(
                     hg_err,
                     Some(sandbox_id.to_string()),
@@ -1413,9 +1537,9 @@ impl SandboxProvider for ModalProvider {
         let resources_spec = tracked
             .as_ref()
             .map(|t| t.resources.clone())
-            .unwrap_or_default();
+            .unwrap_or_else(|| self.reservation(ResourceSpec::default()));
 
-        require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Status).map_err(
+        require_valid_sandbox_id(self.provider_id(), sandbox_id, DiagnosticStep::Status).map_err(
             |err| {
                 self.attach_failure_receipt(
                     err,
@@ -1434,7 +1558,7 @@ impl SandboxProvider for ModalProvider {
             &resources_spec,
         )?;
 
-        let url = format!("{base_url}/v1/sandbox/{sandbox_id}");
+        let url = format!("{base_url}/{sandbox_id}");
         let response = self
             .client
             .get(&url)
@@ -1442,7 +1566,8 @@ impl SandboxProvider for ModalProvider {
             .send()
             .await
             .map_err(|err| {
-                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Status);
+                let hg_err =
+                    map_reqwest_transport_error(self.provider_id(), &err, DiagnosticStep::Status);
                 self.attach_failure_receipt(
                     hg_err,
                     Some(sandbox_id.to_string()),
@@ -1456,7 +1581,7 @@ impl SandboxProvider for ModalProvider {
             let status_code = response.status().as_u16();
             let _ = response.bytes().await;
             let hg_err = map_upstream_http_status(
-                PROVIDER_ID,
+                self.provider_id(),
                 status_code,
                 Some(sandbox_id),
                 DiagnosticStep::Status,
@@ -1472,7 +1597,7 @@ impl SandboxProvider for ModalProvider {
 
         let parsed: ModalBridgeStatusResponse = response.json().await.map_err(|_| {
             let err = HourglassError::provider(
-                PROVIDER_ID,
+                self.provider_id(),
                 FailureCode::Provider5xx,
                 DiagnosticStep::Status,
             );
@@ -1488,7 +1613,7 @@ impl SandboxProvider for ModalProvider {
         let known_resources = tracked.as_ref().map(|t| t.resources.clone());
         let status_out = SandboxStatus {
             sandbox_id: parsed.id.clone(),
-            provider_id: PROVIDER_ID.to_string(),
+            provider_id: self.provider_id().to_string(),
             mode: parsed.mode,
             state: parsed.status,
             exit_code: parsed.exit_code,
@@ -1526,9 +1651,25 @@ impl SandboxProvider for ModalProvider {
         sandbox_id: &str,
     ) -> Result<OutcomeEnvelope<SandboxStatus>, HourglassError> {
         let known_resources = self.tracked(sandbox_id).map(|t| t.resources);
-        let resources_spec = known_resources.clone().unwrap_or_default();
+        let resources_spec = known_resources
+            .clone()
+            .unwrap_or_else(|| self.reservation(ResourceSpec::default()));
 
-        require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Drain).map_err(
+        if !self.capabilities.worker_mode {
+            let err = HourglassError::provider(
+                self.provider_id(),
+                FailureCode::CapabilityUnsatisfied,
+                DiagnosticStep::CapabilityGate,
+            );
+            return Err(self.attach_failure_receipt(
+                err,
+                Some(sandbox_id.to_owned()),
+                WorkloadMode::Worker,
+                SandboxOperation::Drain,
+                &resources_spec,
+            ));
+        }
+        require_valid_sandbox_id(self.provider_id(), sandbox_id, DiagnosticStep::Drain).map_err(
             |err| {
                 self.attach_failure_receipt(
                     err,
@@ -1547,7 +1688,7 @@ impl SandboxProvider for ModalProvider {
             &resources_spec,
         )?;
 
-        let url = format!("{base_url}/v1/sandbox/{sandbox_id}/drain");
+        let url = format!("{base_url}/{sandbox_id}/drain");
         let op_generation = self.current_gpu_generation(sandbox_id);
         let response = self
             .client
@@ -1556,7 +1697,8 @@ impl SandboxProvider for ModalProvider {
             .send()
             .await
             .map_err(|err| {
-                let hg_err = map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Drain);
+                let hg_err =
+                    map_reqwest_transport_error(self.provider_id(), &err, DiagnosticStep::Drain);
                 self.attach_failure_receipt(
                     hg_err,
                     Some(sandbox_id.to_string()),
@@ -1570,7 +1712,7 @@ impl SandboxProvider for ModalProvider {
             let status_code = response.status().as_u16();
             let _ = response.bytes().await;
             let hg_err = map_upstream_http_status(
-                PROVIDER_ID,
+                self.provider_id(),
                 status_code,
                 Some(sandbox_id),
                 DiagnosticStep::Drain,
@@ -1586,7 +1728,7 @@ impl SandboxProvider for ModalProvider {
 
         let parsed: ModalBridgeDrainResponse = response.json().await.map_err(|_| {
             let err = HourglassError::provider(
-                PROVIDER_ID,
+                self.provider_id(),
                 FailureCode::Provider5xx,
                 DiagnosticStep::Drain,
             );
@@ -1601,7 +1743,7 @@ impl SandboxProvider for ModalProvider {
 
         let status_out = SandboxStatus {
             sandbox_id: sandbox_id.to_string(),
-            provider_id: PROVIDER_ID.to_string(),
+            provider_id: self.provider_id().to_string(),
             mode: WorkloadMode::Worker,
             state: parsed.status,
             exit_code: None,
@@ -1639,10 +1781,10 @@ impl SandboxProvider for ModalProvider {
         let resources_spec = tracked
             .as_ref()
             .map(|t| t.resources.clone())
-            .unwrap_or_default();
+            .unwrap_or_else(|| self.reservation(ResourceSpec::default()));
 
-        require_valid_sandbox_id(PROVIDER_ID, sandbox_id, DiagnosticStep::Teardown).map_err(
-            |err| {
+        require_valid_sandbox_id(self.provider_id(), sandbox_id, DiagnosticStep::Teardown)
+            .map_err(|err| {
                 self.attach_failure_receipt(
                     err,
                     Some(sandbox_id.to_string()),
@@ -1650,8 +1792,7 @@ impl SandboxProvider for ModalProvider {
                     SandboxOperation::Destroy,
                     &resources_spec,
                 )
-            },
-        )?;
+            })?;
 
         let (base_url, api_key, _app) = self.resolve_credentials(
             Some(sandbox_id.to_string()),
@@ -1660,7 +1801,7 @@ impl SandboxProvider for ModalProvider {
             &resources_spec,
         )?;
 
-        let url = format!("{base_url}/v1/sandbox/{sandbox_id}");
+        let url = format!("{base_url}/{sandbox_id}");
         let response = self
             .client
             .delete(&url)
@@ -1669,7 +1810,7 @@ impl SandboxProvider for ModalProvider {
             .await
             .map_err(|err| {
                 let hg_err =
-                    map_reqwest_transport_error(PROVIDER_ID, &err, DiagnosticStep::Teardown);
+                    map_reqwest_transport_error(self.provider_id(), &err, DiagnosticStep::Teardown);
                 self.attach_failure_receipt(
                     hg_err,
                     Some(sandbox_id.to_string()),
@@ -1683,7 +1824,7 @@ impl SandboxProvider for ModalProvider {
             let status_code = response.status().as_u16();
             let _ = response.bytes().await;
             let hg_err = map_upstream_http_status(
-                PROVIDER_ID,
+                self.provider_id(),
                 status_code,
                 Some(sandbox_id),
                 DiagnosticStep::Teardown,
@@ -1697,11 +1838,24 @@ impl SandboxProvider for ModalProvider {
             ));
         }
 
-        let parsed: ModalBridgeDestroyResponse =
-            response.json().await.unwrap_or(ModalBridgeDestroyResponse {
-                teardown_ms: 0,
-                active_duration_ms: None,
-            });
+        let parsed = response
+            .json::<ModalBridgeDestroyResponse>()
+            .await
+            .unwrap_or_default();
+        if self.windows() && !parsed.destroyed {
+            let err = HourglassError::provider(
+                self.provider_id(),
+                FailureCode::Provider5xx,
+                DiagnosticStep::Teardown,
+            );
+            return Err(self.attach_failure_receipt(
+                err,
+                Some(sandbox_id.to_owned()),
+                mode,
+                SandboxOperation::Destroy,
+                &resources_spec,
+            ));
+        }
         let gpu_us =
             self.settle_gpu_teardown_us(sandbox_id, parsed.teardown_ms, parsed.active_duration_ms);
 
@@ -1798,8 +1952,10 @@ struct ModalBridgeDrainResponse {
     drain_ms: u64,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct ModalBridgeDestroyResponse {
+    #[serde(default)]
+    destroyed: bool,
     #[serde(default)]
     teardown_ms: u64,
     #[serde(default)]
@@ -1817,6 +1973,7 @@ struct ModalBridgeErrorMeta {
 }
 
 struct ModalSseState<S> {
+    provider_id: String,
     byte_stream: S,
     buffer: Vec<u8>,
     pending: VecDeque<Result<ExecStreamEvent, HourglassError>>,
@@ -1854,6 +2011,7 @@ struct SseExitPayload {
 }
 
 fn parse_modal_sse_block(
+    provider_id: &str,
     block: &[u8],
     sandbox_id: &str,
     resources_spec: &ResourceSpec,
@@ -1861,9 +2019,9 @@ fn parse_modal_sse_block(
 ) -> Result<Option<ExecStreamEvent>, HourglassError> {
     let Ok(text) = std::str::from_utf8(block) else {
         let err =
-            HourglassError::provider(PROVIDER_ID, FailureCode::Provider5xx, DiagnosticStep::Exec);
+            HourglassError::provider(provider_id, FailureCode::Provider5xx, DiagnosticStep::Exec);
         let rcpt = build_provider_receipt(
-            PROVIDER_ID,
+            provider_id,
             BillingModel::ActiveCpu,
             catalog,
             Some(sandbox_id.to_string()),
@@ -1900,7 +2058,7 @@ fn parse_modal_sse_block(
         "stdout" => {
             let chunk: SseChunkPayload = serde_json::from_str(&joined).map_err(|_| {
                 HourglassError::provider(
-                    PROVIDER_ID,
+                    provider_id,
                     FailureCode::Provider5xx,
                     DiagnosticStep::Exec,
                 )
@@ -1909,7 +2067,7 @@ fn parse_modal_sse_block(
                 .decode(chunk.data_b64.as_bytes())
                 .map_err(|_| {
                     HourglassError::provider(
-                        PROVIDER_ID,
+                        provider_id,
                         FailureCode::Provider5xx,
                         DiagnosticStep::Exec,
                     )
@@ -1919,7 +2077,7 @@ fn parse_modal_sse_block(
         "stderr" => {
             let chunk: SseChunkPayload = serde_json::from_str(&joined).map_err(|_| {
                 HourglassError::provider(
-                    PROVIDER_ID,
+                    provider_id,
                     FailureCode::Provider5xx,
                     DiagnosticStep::Exec,
                 )
@@ -1928,7 +2086,7 @@ fn parse_modal_sse_block(
                 .decode(chunk.data_b64.as_bytes())
                 .map_err(|_| {
                     HourglassError::provider(
-                        PROVIDER_ID,
+                        provider_id,
                         FailureCode::Provider5xx,
                         DiagnosticStep::Exec,
                     )
@@ -1938,7 +2096,7 @@ fn parse_modal_sse_block(
         "exit" => {
             let exit: SseExitPayload = serde_json::from_str(&joined).map_err(|_| {
                 HourglassError::provider(
-                    PROVIDER_ID,
+                    provider_id,
                     FailureCode::Provider5xx,
                     DiagnosticStep::Exec,
                 )
@@ -1949,12 +2107,12 @@ fn parse_modal_sse_block(
         }
         "error" => {
             let err = HourglassError::provider(
-                PROVIDER_ID,
+                provider_id,
                 FailureCode::Provider5xx,
                 DiagnosticStep::Exec,
             );
             let rcpt = build_provider_receipt(
-                PROVIDER_ID,
+                provider_id,
                 BillingModel::ActiveCpu,
                 catalog,
                 Some(sandbox_id.to_string()),
@@ -2002,8 +2160,7 @@ mod tests {
         ModalProvider::new(creds)
     }
 
-    #[tokio::test]
-    async fn modal_provider_passes_command_and_worker_conformance_without_leaking_secrets() {
+    async fn conformance_server(route: &str) -> MockServer {
         let server = MockServer::start().await;
         let files: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::new()));
 
@@ -2028,7 +2185,7 @@ mod tests {
         }
 
         Mock::given(method("POST"))
-            .and(path("/v1/sandbox"))
+            .and(path(route))
             .and(bearer_token(TEST_MODAL_API_KEY))
             .respond_with(CreateResponder)
             .mount(&server)
@@ -2058,21 +2215,25 @@ mod tests {
         }
 
         Mock::given(method("PUT"))
-            .and(path("/v1/sandbox/sb_modal_cmd_01/file/conformance.bin"))
+            .and(path(format!(
+                "{route}/sb_modal_cmd_01/file/conformance.bin"
+            )))
             .and(bearer_token(TEST_MODAL_API_KEY))
             .respond_with(FilePutResponder(Arc::clone(&files)))
             .mount(&server)
             .await;
 
         Mock::given(method("GET"))
-            .and(path("/v1/sandbox/sb_modal_cmd_01/file/conformance.bin"))
+            .and(path(format!(
+                "{route}/sb_modal_cmd_01/file/conformance.bin"
+            )))
             .and(bearer_token(TEST_MODAL_API_KEY))
             .respond_with(FileGetResponder(Arc::clone(&files)))
             .mount(&server)
             .await;
 
         Mock::given(method("POST"))
-            .and(path("/v1/sandbox/sb_modal_cmd_01/exec"))
+            .and(path(format!("{route}/sb_modal_cmd_01/exec")))
             .and(bearer_token(TEST_MODAL_API_KEY))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "exit_code": 0,
@@ -2084,7 +2245,7 @@ mod tests {
             .await;
 
         Mock::given(method("GET"))
-            .and(path("/v1/sandbox/sb_modal_cmd_01"))
+            .and(path(format!("{route}/sb_modal_cmd_01")))
             .and(bearer_token(TEST_MODAL_API_KEY))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "id": "sb_modal_cmd_01",
@@ -2096,14 +2257,20 @@ mod tests {
             .await;
 
         Mock::given(method("DELETE"))
-            .and(path("/v1/sandbox/sb_modal_cmd_01"))
+            .and(path(format!("{route}/sb_modal_cmd_01")))
             .and(bearer_token(TEST_MODAL_API_KEY))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "teardown_ms": 250 })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({ "destroyed": true, "teardown_ms": 250 })),
+            )
             .mount(&server)
             .await;
 
+        if route == "/v1/windows/sandbox" {
+            return server;
+        }
         Mock::given(method("GET"))
-            .and(path("/v1/sandbox/sb_modal_worker_01"))
+            .and(path(format!("{route}/sb_modal_worker_01")))
             .and(bearer_token(TEST_MODAL_API_KEY))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "id": "sb_modal_worker_01",
@@ -2115,7 +2282,7 @@ mod tests {
             .await;
 
         Mock::given(method("POST"))
-            .and(path("/v1/sandbox/sb_modal_worker_01/drain"))
+            .and(path(format!("{route}/sb_modal_worker_01/drain")))
             .and(bearer_token(TEST_MODAL_API_KEY))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "status": "stopped",
@@ -2125,12 +2292,162 @@ mod tests {
             .await;
 
         Mock::given(method("DELETE"))
-            .and(path("/v1/sandbox/sb_modal_worker_01"))
+            .and(path(format!("{route}/sb_modal_worker_01")))
             .and(bearer_token(TEST_MODAL_API_KEY))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "teardown_ms": 20 })))
             .mount(&server)
             .await;
 
+        server
+    }
+
+    fn windows_provider_for(server_uri: &str) -> ModalProvider {
+        let mut cfg = HourglassConfig::default();
+        cfg.providers.modal_windows.enabled = true;
+        cfg.providers.modal_windows.sandbox_url = Some(server_uri.to_owned());
+        let env = BTreeMap::from([(
+            "MODAL_SANDBOX_API_KEY".to_owned(),
+            TEST_MODAL_API_KEY.to_owned(),
+        )]);
+        ModalProvider::new_windows(Arc::new(
+            EnvConfigCredentialSource::with_env_map(cfg, env).unwrap(),
+        ))
+    }
+
+    #[tokio::test]
+    async fn windows_command_conformance_and_secret_scrubbing() {
+        use crate::conformance::{run_canary_scrubbing_conformance, run_mode_aware_conformance};
+        let route = "/v1/windows/sandbox";
+        let server = conformance_server(route).await;
+        let provider = windows_provider_for(&server.uri());
+        let receipts = run_mode_aware_conformance(&provider, "").await.unwrap();
+        for receipt in receipts {
+            assert_eq!(receipt.provider, WINDOWS_PROVIDER_ID);
+            assert_eq!(receipt.cost.billing_model, BillingModel::ActiveCpu);
+            assert_eq!(receipt.resources.memory_mb, 2048);
+            assert_no_canary_leak(&receipt, TEST_MODAL_API_KEY, "Windows bridge key");
+        }
+        let requests = server.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body["image"], WINDOWS_IMAGE);
+        assert_eq!(body["enable_internet"], false);
+        assert_eq!(body["memory_mb"], 2048);
+        assert!(body.get("entrypoint").is_none() && body.get("gpu").is_none());
+        let failed = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(route))
+            .respond_with(ResponseTemplate::new(500).set_body_string(DEFAULT_CANARY_SECRET))
+            .expect(1)
+            .mount(&failed)
+            .await;
+        run_canary_scrubbing_conformance(
+            &provider,
+            &windows_provider_for(&failed.uri()),
+            WINDOWS_IMAGE,
+            DEFAULT_CANARY_SECRET,
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn windows_stateless_receipts_keep_the_memory_floor_and_persisted_allocations() {
+        let server = conformance_server("/v1/windows/sandbox").await;
+        let id = "sb_modal_cmd_01";
+        let provider = windows_provider_for(&server.uri());
+        let exec = provider
+            .exec(id, &ExecRequest::new(["cmd.exe", "/c", "ver"]))
+            .await
+            .unwrap();
+        let status = provider.status(id).await.unwrap();
+        let destroyed = provider.destroy(id).await.unwrap();
+        for receipt in [exec.receipt, status.receipt, destroyed.receipt] {
+            assert_eq!(receipt.resources.memory_mb, 2048);
+        }
+        let restored = windows_provider_for(&server.uri());
+        assert!(restored.seed_known_sandbox(
+            id,
+            WorkloadMode::Command,
+            &ResourceSpec::new(1.0, 4096)
+        ));
+        assert_eq!(
+            restored
+                .status(id)
+                .await
+                .unwrap()
+                .receipt
+                .resources
+                .memory_mb,
+            4096
+        );
+    }
+
+    #[tokio::test]
+    async fn windows_rejects_unsupported_requests_and_unconfirmed_teardown() {
+        let server = MockServer::start().await;
+        let provider = windows_provider_for(&server.uri());
+        let mut gpu = CreateSandboxRequest::command("");
+        gpu.resources.gpu = Some(crate::types::GpuSpec::new("T4", 1));
+        let mut entry = CreateSandboxRequest::command("");
+        entry.entrypoint = vec!["cmd.exe".into()];
+        let mut disk = CreateSandboxRequest::command("");
+        disk.resources.disk_mb = Some(512 * 1024 + 1);
+        let mut linux = CreateSandboxRequest::command("");
+        linux.capabilities.os_environment = Some(OsEnvironment::Linux);
+        for req in [
+            gpu,
+            entry,
+            disk,
+            linux,
+            CreateSandboxRequest::command("alpine:3.20"),
+        ] {
+            assert!(crate::router::filter_eligible_providers(&[&provider], &req).is_empty());
+            assert_eq!(
+                provider.create(&req).await.unwrap_err().failure_code(),
+                FailureCode::CapabilityUnsatisfied
+            );
+        }
+        let small = provider
+            .clone()
+            .with_max_resources(ResourceSpec::new(1.0, 1024));
+        assert_eq!(
+            small
+                .create(&CreateSandboxRequest::command(""))
+                .await
+                .unwrap_err()
+                .failure_code(),
+            FailureCode::CapabilityUnsatisfied
+        );
+        for bad in ["NUL.txt", "x:stream", r"..\secret", "trailing."] {
+            assert_eq!(
+                provider
+                    .read_file("sb-win", bad)
+                    .await
+                    .unwrap_err()
+                    .failure_code(),
+                FailureCode::FileIoError
+            );
+        }
+        assert_eq!(
+            provider.drain("sb-win").await.unwrap_err().failure_code(),
+            FailureCode::CapabilityUnsatisfied
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+        Mock::given(method("DELETE"))
+            .and(path("/v1/windows/sandbox/sb-win"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"destroyed": false})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert_eq!(
+            provider.destroy("sb-win").await.unwrap_err().failure_code(),
+            FailureCode::Provider5xx
+        );
+    }
+
+    #[tokio::test]
+    async fn modal_provider_passes_command_and_worker_conformance_without_leaking_secrets() {
+        let server = conformance_server("/v1/sandbox").await;
         let provider = modal_provider_for(&server.uri());
         assert_eq!(
             provider.capabilities().isolation_tier,

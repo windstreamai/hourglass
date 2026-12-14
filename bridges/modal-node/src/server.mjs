@@ -15,12 +15,13 @@ if (!apiKey || !tokenId || !tokenSecret) {
 }
 
 const modalClient = new ModalClient({ tokenId, tokenSecret });
-const driver = createModalBridgeDriver({
-  modalClient,
-  defaultAppName: process.env.MODAL_APP_NAME || "hourglass-sandboxes",
-});
-const server = createModalBridgeHttpServer({ driver, apiKey });
+const defaultAppName = process.env.MODAL_APP_NAME || "hourglass-sandboxes";
+const driver = createModalBridgeDriver({ modalClient, defaultAppName });
+const windowsDriver = process.env.MODAL_WINDOWS_ENABLED === "1"
+  ? createModalBridgeDriver({ modalClient, defaultAppName, windows: true })
+  : undefined;
+const server = createModalBridgeHttpServer({ driver, windowsDriver, apiKey });
 
 server.listen(port, host, () => {
-  console.log(`Hourglass Modal gVisor bridge listening on http://${host}:${port}`);
+  console.log(`Hourglass Modal bridge listening on http://${host}:${port}`);
 });
