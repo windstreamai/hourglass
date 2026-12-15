@@ -373,6 +373,10 @@ mod tests {
                 action: SandboxSubcommand::Create(c),
                 ..
             })) => {
+                assert!(
+                    c.image.is_empty(),
+                    "each Windows adapter selects its own default image"
+                );
                 assert_eq!(c.os, Some(CliOsEnvironment::Windows));
                 assert_eq!(OsEnvironment::from(c.os.unwrap()), OsEnvironment::Windows);
             }
@@ -503,6 +507,7 @@ mod tests {
         assert!(!cfg.is_provider_enabled("cloudflare"));
         assert!(!cfg.is_provider_enabled("namespace_windows"));
         assert!(!cfg.is_provider_enabled("daytona_windows"));
+        assert!(!cfg.is_provider_enabled("modal_windows"));
         assert_eq!(cfg.server.bind, "127.0.0.1:8080");
         assert_eq!(cfg.telemetry.sink, TelemetrySinkKind::LocalLedger);
         assert_eq!(
@@ -547,7 +552,14 @@ mod tests {
         ]);
 
         let report = build_providers_report(&cfg, &catalog, Some(env_map)).unwrap();
-        assert_eq!(report.providers.len(), 13);
+        assert_eq!(report.providers.len(), 14);
+        let windows = &report.providers[13];
+        assert_eq!(windows.provider_id, "modal_windows");
+        assert!(!windows.enabled);
+        assert_eq!(windows.capabilities.os_environment, OsEnvironment::Windows);
+        assert_eq!(windows.capabilities.isolation_tier, IsolationTier::MicroVm);
+        assert!(windows.capabilities.command_mode && !windows.capabilities.worker_mode);
+        assert_eq!(windows.billing_model, BillingModel::ActiveCpu);
         assert_eq!(report.providers[10].provider_id, "smolmachines");
         assert!(!report.providers[10].enabled);
         assert!(!report.providers[10].configured);
@@ -1209,7 +1221,10 @@ mod tests {
 
         let parsed_report: BenchmarkReportJson =
             serde_json::from_str(&all_json).expect("parse BenchmarkReportJson");
-        assert_eq!(parsed_report.pricing_catalog_version, "2026.12.3");
+        assert_eq!(
+            parsed_report.pricing_catalog_version,
+            hourglass_core::DEFAULT_PRICING_CATALOG_VERSION
+        );
         assert_eq!(parsed_report.summaries.len(), 5);
 
         // Verify strict `(provider, mode, measurement_vantage)` separation on `cloudflare`:

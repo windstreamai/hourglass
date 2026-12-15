@@ -393,15 +393,16 @@ impl GatewayService {
             streaming_backends.insert("cloudflare".to_string(), cf_stream);
         }
 
+        let mut register_modal = |provider: ModalProvider| {
+            let modal = Arc::new(provider.with_pricing_catalog(catalog.clone()));
+            providers.push(Arc::clone(&modal) as Arc<dyn SandboxProvider>);
+            streaming_backends.insert(modal.capabilities().provider_id.clone(), modal);
+        };
         if config.providers.modal.enabled {
-            let modal = Arc::new(
-                ModalProvider::new(Arc::clone(&credential_source))
-                    .with_pricing_catalog(catalog.clone()),
-            );
-            let modal_provider = Arc::clone(&modal) as Arc<dyn SandboxProvider>;
-            let modal_stream: Arc<dyn StreamingExecBackend> = modal;
-            providers.push(modal_provider);
-            streaming_backends.insert("modal".to_string(), modal_stream);
+            register_modal(ModalProvider::new(Arc::clone(&credential_source)));
+        }
+        if config.providers.modal_windows.enabled {
+            register_modal(ModalProvider::new_windows(Arc::clone(&credential_source)));
         }
 
         if config.providers.daytona.enabled {

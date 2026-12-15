@@ -1,6 +1,6 @@
 # Hourglass OSS Provider Rate Card
 # Used to compute deterministic catalog_estimated_cost_usd alongside provider_reported_cost_usd.
-pricing_catalog_version = "2026.12.3"
+pricing_catalog_version = "2026.12.4"
 
 [providers.docker]
 display_name = "Docker Engine (Local)"
@@ -39,6 +39,15 @@ billing_model = "active_cpu"
 vcpu_per_second_usd = 0.00002000
 memory_gb_per_second_usd = 0.00000250
 disk_gb_per_second_usd = 0.00000007
+base_invocation_usd = 0.0
+
+# Windows x64 rates per vCPU and GiB, https://modal.com/docs/guide/sandbox-windows
+[providers.modal_windows]
+display_name = "Modal Sandboxes (Windows)"
+billing_model = "active_cpu"
+vcpu_per_second_usd = 0.00005913
+memory_gb_per_second_usd = 0.00000667
+disk_gb_per_second_usd = 0.0
 base_invocation_usd = 0.0
 
 [providers.modal]

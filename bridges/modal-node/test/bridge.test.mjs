@@ -76,7 +76,7 @@ function createFakeModalClient({ pollSequence = [null, 137], throwOnCreate = fal
   };
 }
 
-function makeBridgeClient(driverOpts) {
+function makeBridgeClient(driverOpts, windowsDriver) {
   const modalClient = createFakeModalClient(driverOpts);
   const driver = createModalBridgeDriver({
     modalClient,
@@ -86,7 +86,7 @@ function makeBridgeClient(driverOpts) {
   // Verify http.Server factory also constructs cleanly.
   const server = createModalBridgeHttpServer({ driver, apiKey: TEST_BRIDGE_KEY });
   assert.ok(server);
-  const listener = createModalBridgeRequestListener({ driver, apiKey: TEST_BRIDGE_KEY });
+  const listener = createModalBridgeRequestListener({ driver, windowsDriver, apiKey: TEST_BRIDGE_KEY });
 
   return async function callBridge(path, { method = "GET", headers = {}, body } = {}) {
     const rawChunks =
@@ -643,4 +643,141 @@ test("modal-node bridge distinguishes mid-exec sandbox termination from already-
   } finally {
     await new Promise((r) => server.close(r));
   }
+});
+
+function windowsFixture({ failDirectory = false, pollCode = 137, failTerminateAttempts = 0 } = {}) {
+  const files = new Map();
+  const observed = { directories: [], terminated: 0, creates: 0 };
+  const modalClient = {
+    apps: { async fromName(name) { return name; } },
+    images: { async fromName(name) { return { name }; } },
+    sandboxes: {
+      async create(app, image, opts) {
+        observed.creates++;
+        Object.assign(observed, { app, image, opts });
+        return {
+          sandboxId: "sb-win",
+          filesystem: {
+            async makeDirectory(path) {
+              if (failDirectory) throw new Error(CANARY_MODAL_SECRET);
+              observed.directories.push(path);
+            },
+            async writeBytes(bytes, path) { files.set(path, Buffer.from(bytes)); },
+            async readBytes(path) { return files.get(path); },
+          },
+          async exec(argv, options) {
+            Object.assign(observed, { argv, options });
+            return {
+              stdin: {
+                async writeBytes(bytes) { observed.stdin = Buffer.from(bytes); },
+                async close() { observed.eof = (observed.eof ?? 0) + 1; },
+              },
+              stdout: { async readBytes() { return Buffer.from([0, 255]); } },
+              stderr: { async readBytes() { return Buffer.alloc(0); } },
+              async wait() { return 0; },
+            };
+          },
+          async terminate() {
+            observed.terminated++;
+            if (observed.terminated <= failTerminateAttempts) throw new Error(CANARY_MODAL_SECRET);
+          },
+          async poll() { return observed.terminated ? pollCode : null; },
+        };
+      },
+    },
+  };
+  const driver = createModalBridgeDriver({
+    modalClient, windows: true, teardownPollAttempts: 2, teardownPollIntervalMs: 1,
+    failedInitCleanupAttempts: 3, failedInitCleanupIntervalMs: 5,
+  });
+  const call = makeBridgeClient({}, driver);
+  const windows = (suffix, method = "GET", body) => call("/v1/windows/sandbox" + suffix, {
+    method, headers: { authorization: "Bearer " + TEST_BRIDGE_KEY },
+    body: Buffer.isBuffer(body) ? body : JSON.stringify(body),
+  });
+  return { observed, call, windows };
+}
+
+test("Windows uses the named image, native commands, binary filesystem and a distinct API", async () => {
+  const { OutboundPolicy, OutboundRoute } = await import("modal");
+  const { observed, call, windows } = windowsFixture();
+  const spec = { mode: "command", enable_internet: false, vcpu: 1, memory_mb: 512, ttl_seconds: 100 };
+  const auth = { authorization: "Bearer " + TEST_BRIDGE_KEY };
+  const disabled = await makeBridgeClient({})("/v1/windows/sandbox", { headers: auth, method: "POST", body: JSON.stringify(spec) });
+  assert.equal(disabled.status, 404);
+  assert.equal((await call("/v1/windows/sandbox", { method: "POST" })).status, 401);
+  assert.equal((await windows("", "POST", spec)).status, 201);
+  assert.equal(observed.image.name, "modal/base/windows-server:latest");
+  assert.deepEqual(observed.opts, {
+    cpu: 1, memoryMiB: 2048, timeoutMs: 100000, env: {},
+    outboundPolicy: new OutboundPolicy({ routes: [OutboundRoute.any().block()] }),
+  });
+  assert.equal((await call("/v1/sandbox/sb-win", { headers: auth })).status, 404);
+  const file = "/sb-win/file/folder/hello%20world.bin";
+  const bytes = Buffer.from([0, 128, 255, 21]);
+  assert.equal((await windows(file, "PUT", bytes)).status, 200);
+  assert.deepEqual(Buffer.from(await (await windows(file)).bytes()), bytes);
+  assert.deepEqual(observed.directories, ["/workspace", "/workspace/folder"]);
+  const argv = ["powershell.exe", "-Command", "Write-Output 'a;b'"];
+  const exec = await windows("/sb-win/exec", "POST", { argv, cwd: "/workspace/folder", timeout_ms: 1200 });
+  assert.equal((await exec.json()).stdout_b64, "AP8=");
+  assert.deepEqual(observed.argv, argv);
+  assert.equal(observed.options.workdir, "/workspace/folder");
+  assert.equal(observed.options.mode, "binary");
+  assert.equal(observed.options.timeoutMs, 1200);
+  assert.equal((await windows("/sb-win/exec", "POST", { argv, stdin_b64: "AP8=" })).status, 200);
+  assert.deepEqual(observed.stdin, Buffer.from([0, 255]));
+  assert.equal(observed.eof, 1);
+  assert.equal((await windows("/sb-win/exec", "POST", { argv, stdin_b64: "" })).status, 200);
+  assert.equal(observed.eof, 2);
+  assert.equal((await windows("/sb-win/exec", "POST", { argv, stdin_b64: "!!" })).status, 400);
+  assert.equal((await (await windows("/sb-win")).json()).status, "running");
+  assert.equal((await windows("/sb-win/drain", "POST")).status, 400);
+  assert.equal((await (await windows("/sb-win", "DELETE")).json()).destroyed, true);
+  assert.equal((await windows("/sb-win")).status, 404);
+  assert.equal(observed.terminated, 1);
+});
+
+test("Windows rejects unsupported modes, images, unsafe paths and unconfirmed deletion", async () => {
+  const { observed, windows } = windowsFixture({ pollCode: null });
+  const spec = { mode: "command", enable_internet: true };
+  for (const invalid of [{ mode: "worker" }, { gpu: "T4" }, { image: "alpine" }, { entrypoint: ["sh"] }, { enable_internet: "false" }]) {
+    assert.equal((await windows("", "POST", { ...spec, ...invalid })).status, 400);
+  }
+  assert.equal(observed.creates, 0);
+  assert.equal((await windows("", "POST", spec)).status, 201);
+  assert.equal(observed.opts.outboundPolicy, undefined);
+  for (const bad of ["%2e%2e", "a%5C..%5Cb", "C%3A", "NUL.txt", "COM%C2%B9.log", "a%3Ab", "dir.", "..%20"]) {
+    assert.equal((await windows("/sb-win/file/" + bad, "PUT", Buffer.from("x"))).status, 400, bad);
+  }
+  assert.equal((await windows("/sb-win/exec", "POST", { argv: ["cmd.exe"], cwd: "/workspace/../Windows" })).status, 400);
+  assert.equal(observed.argv, undefined);
+  assert.equal((await windows("/sb-win", "DELETE")).status, 502);
+});
+
+test("Windows setup failure cleans up the VM without disclosing SDK errors", async () => {
+  const { observed, windows } = windowsFixture({ failDirectory: true });
+  const response = await windows("", "POST", { mode: "command", enable_internet: false });
+  assert.equal(response.status, 502);
+  assert.ok(!(await response.text()).includes(CANARY_MODAL_SECRET));
+  assert.equal(observed.terminated, 1);
+});
+
+
+test("Windows setup failure retries unconfirmed cleanup without exposing the sandbox ID", async () => {
+  const { observed, windows } = windowsFixture({ failDirectory: true, failTerminateAttempts: 2 });
+  const response = await windows("", "POST", { mode: "command", enable_internet: false });
+  assert.equal(response.status, 502);
+  const body = await response.text();
+  assert.ok(!body.includes(CANARY_MODAL_SECRET));
+  assert.ok(!body.includes("sb-win"));
+  assert.equal(observed.terminated, 1);
+  // The session stays available while termination remains unconfirmed.
+  assert.equal((await windows("/sb-win")).status, 200);
+  const deadline = Date.now() + 1000;
+  while (observed.terminated < 3 && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.equal(observed.terminated, 3);
+  assert.equal((await windows("/sb-win")).status, 404);
 });

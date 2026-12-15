@@ -12,7 +12,7 @@ use crate::types::{
 };
 
 /// Default bundled provider pricing catalog version.
-pub const DEFAULT_PRICING_CATALOG_VERSION: &str = "2026.12.3";
+pub const DEFAULT_PRICING_CATALOG_VERSION: &str = "2026.12.4";
 
 const BUILTIN_PROVIDERS_TOML: &str = include_str!("../../../providers.toml");
 
@@ -176,6 +176,7 @@ impl HourglassConfig {
             "e2b" => self.providers.e2b.enabled,
             "cloudflare" => self.providers.cloudflare.enabled,
             "modal" => self.providers.modal.enabled,
+            "modal_windows" => self.providers.modal_windows.enabled,
             "daytona" => self.providers.daytona.enabled,
             "blaxel" => self.providers.blaxel.enabled,
             "tensorlake" => self.providers.tensorlake.enabled,
@@ -263,6 +264,8 @@ pub struct ProvidersConfig {
     pub cloudflare: CloudflareProviderConfig,
     #[serde(default)]
     pub modal: ModalProviderConfig,
+    #[serde(default)]
+    pub modal_windows: ModalProviderConfig,
     #[serde(default)]
     pub daytona: DaytonaProviderConfig,
     #[serde(default)]
@@ -352,7 +355,7 @@ pub struct CloudflareProviderConfig {
     pub enabled: bool,
 }
 
-/// `[providers.modal]` settings (bridge URL resolved via `MODAL_SANDBOX_URL` or `sandbox_url`; key via `MODAL_SANDBOX_API_KEY`).
+/// Modal Linux and Windows bridge settings (bridge URL resolved via `MODAL_SANDBOX_URL` or `sandbox_url`; key via `MODAL_SANDBOX_API_KEY`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ModalProviderConfig {
     #[serde(default)]
@@ -571,7 +574,7 @@ pub struct PricingCatalog {
 }
 
 impl PricingCatalog {
-    /// Loads the embedded workspace `providers.toml` catalog (`2026.12.3`).
+    /// Loads the embedded workspace `providers.toml` catalog (`2026.12.4`).
     pub fn builtin() -> Result<Self, HourglassError> {
         Self::from_toml_str(BUILTIN_PROVIDERS_TOML)
     }
@@ -702,7 +705,7 @@ allow_byok = true
     #[test]
     fn loads_builtin_providers_toml_catalog_and_estimates_costs() {
         let catalog = PricingCatalog::builtin().expect("valid builtin providers.toml");
-        assert_eq!(catalog.pricing_catalog_version, "2026.12.3");
+        assert_eq!(catalog.pricing_catalog_version, "2026.12.4");
         assert_eq!(
             catalog.providers["docker"].billing_model,
             BillingModel::Local

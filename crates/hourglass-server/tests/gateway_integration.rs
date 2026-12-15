@@ -311,7 +311,10 @@ async fn openapi_parity_and_live_schema_validation() {
     let typed_providers: ProvidersListResponse =
         serde_json::from_value(providers_val).expect("deserialize ProvidersListResponse");
     assert_eq!(typed_providers.providers.len(), 3);
-    assert_eq!(typed_providers.pricing_catalog_version, "2026.12.3");
+    assert_eq!(
+        typed_providers.pricing_catalog_version,
+        hourglass_core::DEFAULT_PRICING_CATALOG_VERSION
+    );
     let modal_info = typed_providers
         .providers
         .iter()
@@ -781,7 +784,7 @@ async fn bearer_auth_byok_rejection_and_canary_scrubbing_across_all_error_paths(
     assert_eq!(health_resp.status(), 200);
     let health: HealthResponse = health_resp.json().await.unwrap();
     assert!(health.ok);
-    assert_eq!(health.version, "0.5.1");
+    assert_eq!(health.version, "0.6.0");
 
     let spec_resp = client
         .get(format!("{base_url}/openapi.json"))
@@ -1197,6 +1200,7 @@ async fn full_lifecycle_round_trip_command_and_worker_modes_with_stats() {
     stateless_cfg.providers.cloudflare.enabled = true;
     stateless_cfg.providers.namespace_windows.enabled = true;
     stateless_cfg.providers.daytona_windows.enabled = true;
+    stateless_cfg.providers.modal_windows.enabled = true;
     stateless_cfg.default_strategy = hourglass_core::RoutingStrategySpec::WeightedSplit {
         weights: BTreeMap::from([("docker".to_string(), 50), ("cloudflare".to_string(), 50)]),
     };
@@ -1216,10 +1220,24 @@ async fn full_lifecycle_round_trip_command_and_worker_modes_with_stats() {
             "fly",
             "e2b",
             "cloudflare",
+            "modal_windows",
             "namespace_windows",
             "daytona_windows"
         ]
     );
+    let windows = listed
+        .providers
+        .iter()
+        .find(|p| p.provider_id == "modal_windows")
+        .unwrap();
+    assert_eq!(
+        windows.capabilities.os_environment,
+        hourglass_core::OsEnvironment::Windows
+    );
+    assert!(!windows.capabilities.worker_mode);
+    let rates = windows.rate_card.as_ref().unwrap();
+    assert_eq!(rates.vcpu_per_second_usd, 0.00005913);
+    assert_eq!(rates.memory_gb_per_second_usd, 0.00000667);
     let stateless_stats = assembled.query_stats(&ReceiptFilter::new()).unwrap();
     assert!(!stateless_stats.ledger_active);
     assert!(stateless_stats.summaries.is_empty());

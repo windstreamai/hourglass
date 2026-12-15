@@ -30,8 +30,9 @@ A Linux test suite, an isolated worker, and a macOS build have different require
 | Namespace Cloud (`namespace`) | macOS | MicroVM | — | Commands, workers | On or off |
 | Namespace Cloud (`namespace_windows`) | Windows | MicroVM | — | Commands, workers | On or off |
 | Daytona Sandboxes (`daytona_windows`) | Windows | MicroVM | — | Commands, workers | On or off |
+| [Modal Sandboxes](./bridges/modal-node/README.md#windows-server-2025) (`modal_windows`) | Windows | MicroVM | — | Commands | On or off |
 
-For example, a Linux worker requiring microVM isolation and disabled outbound networking can route to Cloudflare Containers. A CUDA job requesting `--gpu H100` or `--min-vram-gb 80` skips CPU-only providers at the Capability Gate and routes across Modal, Daytona, or Tensorlake. A workload requiring `--os macos` can route to Namespace Cloud on Apple Silicon, and a workload requiring `--os windows` can route to Namespace Cloud or Daytona Windows VMs.
+For example, a Linux worker requiring microVM isolation and disabled outbound networking can route to Cloudflare Containers. A CUDA job requesting `--gpu H100` or `--min-vram-gb 80` skips CPU-only providers at the Capability Gate and routes across Modal, Daytona, or Tensorlake. A workload requiring `--os macos` can route to Namespace Cloud on Apple Silicon, and a command requiring `--os windows` can route to Namespace Cloud, Daytona or Modal Windows VMs.
 
 Cost estimates use a versioned rate card. Billing minimums, start fees, and standby storage also affect provider bills. [Hourglass rate card](./providers.toml) · [Provider billing notes](./benchmarks/reuse/README.md#what-costs-money-between-tool-calls)
 
@@ -117,7 +118,7 @@ cargo build --release -p hourglass-cli
   --providers docker --iterations 30 --ledger :memory: --output bench-report.md
 ```
 
-To compare providers, configure credentials in `hourglass.toml` and pass any combination of provider IDs (`docker`, `fly`, `e2b`, `cloudflare`, `modal`, `daytona`, `blaxel`, `tensorlake`, `boat`, `smolmachines`, `namespace`, `namespace_windows`, or `daytona_windows`) to `--providers`, or add `--mode worker` to benchmark long-lived worker startup, health checks, drain, and teardown. [Provider configuration](./hourglass.example.toml) · [Cloudflare bridge](./bridges/cloudflare-worker/README.md) · [Modal bridge](./bridges/modal-node/README.md)
+To compare providers, configure credentials in `hourglass.toml` and pass any combination of provider IDs (`docker`, `fly`, `e2b`, `cloudflare`, `modal`, `daytona`, `blaxel`, `tensorlake`, `boat`, `smolmachines`, `namespace`, `namespace_windows`, `daytona_windows`, or `modal_windows`) to `--providers`, or add `--mode worker` to benchmark long-lived worker startup, health checks, drain, and teardown. [Provider configuration](./hourglass.example.toml) · [Cloudflare bridge](./bridges/cloudflare-worker/README.md) · [Modal bridge](./bridges/modal-node/README.md)
 
 Use the CLI for individual jobs, the HTTP/SSE gateway for services, or the MCP server for an agent integration.
 

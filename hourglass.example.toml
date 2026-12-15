@@ -83,6 +83,14 @@ enabled = false
 # sandbox_url = "http://127.0.0.1:8788"
 # app_name = "hourglass-sandboxes"
 
+[providers.modal_windows]
+# Requires MODAL_WINDOWS_ENABLED=1 on the Modal bridge. Shares MODAL_SANDBOX_URL
+# and MODAL_SANDBOX_API_KEY with Linux. Windows Server x64 commands only.
+# Windows reserves at least 2048 MiB. Configure 4096 MiB for desktop tools.
+enabled = false
+# sandbox_url = "http://127.0.0.1:8788"
+# app_name = "hourglass-windows"
+
 [providers.daytona]
 # Daytona Sandboxes (`Command` + `Worker` modes, `container` isolation, `uptime` billing).
 # Set `enabled = true` and export `DAYTONA_API_KEY`.

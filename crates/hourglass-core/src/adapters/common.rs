@@ -1900,7 +1900,8 @@ mod tests {
         let namespace_windows = NamespaceWindowsProvider::new(Arc::clone(&creds));
         let daytona_windows = DaytonaWindowsProvider::new(Arc::clone(&creds));
 
-        let all: [&dyn SandboxProvider; 9] = [
+        let modal_windows = ModalProvider::new_windows(Arc::clone(&creds));
+        let all: [&dyn SandboxProvider; 10] = [
             &modal,
             &daytona,
             &blaxel,
@@ -1910,6 +1911,7 @@ mod tests {
             &smolmachines,
             &namespace_windows,
             &daytona_windows,
+            &modal_windows,
         ];
 
         // 1. macOS requirement selects exclusively Namespace Cloud (`OsEnvironment::Macos`).
@@ -1966,8 +1968,8 @@ mod tests {
             vec!["modal", "blaxel", "tensorlake", "boat", "smolmachines"]
         );
 
-        // 5. Windows requirement (`OsEnvironment::Windows`) selects exclusively `namespace_windows` and `daytona_windows`.
-        let mut windows_req = CreateSandboxRequest::command("windows-small");
+        // 5. All three Windows providers support commands. Modal has no worker route.
+        let mut windows_req = CreateSandboxRequest::command("");
         windows_req.egress = EgressPolicy::None;
         windows_req.capabilities = CapabilityRequirements {
             os_environment: Some(OsEnvironment::Windows),
@@ -1977,7 +1979,16 @@ mod tests {
             .into_iter()
             .map(|p| p.provider_id())
             .collect();
-        assert_eq!(windows_ids, vec!["namespace_windows", "daytona_windows"]);
+        assert_eq!(
+            windows_ids,
+            vec!["namespace_windows", "daytona_windows", "modal_windows"]
+        );
+        windows_req.mode = WorkloadMode::Worker;
+        let workers: Vec<&str> = filter_eligible_providers(&all, &windows_req)
+            .into_iter()
+            .map(|p| p.provider_id())
+            .collect();
+        assert_eq!(workers, vec!["namespace_windows", "daytona_windows"]);
     }
 
     #[test]

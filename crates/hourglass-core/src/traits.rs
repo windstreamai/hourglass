@@ -86,31 +86,7 @@ pub trait SandboxProvider: Send + Sync {
     /// can override this method so Stage 1 filtering neither over-clamps explicit overrides nor
     /// admits generic requests that exceed built-in tiers.
     fn supports_request(&self, req: &CreateSandboxRequest) -> bool {
-        let requested_gpu = match resolve_requested_gpu(req) {
-            Ok(gpu) => gpu,
-            Err(_) => return false,
-        };
-        let ceiling = self.max_resources();
-        if let Some(ref gpu) = requested_gpu {
-            if !self.capabilities().satisfies_gpu_within_ceiling(
-                gpu,
-                self.gpu_vram_hint_gb(),
-                ceiling.as_ref(),
-            ) {
-                return false;
-            }
-        }
-        if let Some(ceiling) = ceiling {
-            if !req.resources.fits_within(&ceiling) {
-                return false;
-            }
-            if let Some(min_res) = &req.capabilities.min_resources {
-                if !min_res.fits_within(&ceiling) {
-                    return false;
-                }
-            }
-        }
-        true
+        supports_resource_request(self, req)
     }
 
     /// Optional hook invoked by [`crate::router::SandboxRouter::register_sandbox_with_resources`]
@@ -569,8 +545,12 @@ impl CredentialSource for EnvConfigCredentialSource {
                     sandbox_api_key,
                 })
             }
-            "modal" => {
-                let modal_cfg = &self.config.providers.modal;
+            "modal" | "modal_windows" => {
+                let modal_cfg = if provider_id == "modal_windows" {
+                    &self.config.providers.modal_windows
+                } else {
+                    &self.config.providers.modal
+                };
                 let sandbox_url = match self.read_var("MODAL_SANDBOX_URL") {
                     Some(url) => url,
                     None => modal_cfg
@@ -581,12 +561,12 @@ impl CredentialSource for EnvConfigCredentialSource {
                         .map(str::to_string)
                         .ok_or_else(|| {
                             HourglassError::config(ConfigErrorKind::MissingEnvVar {
-                                provider_id: "modal".to_string(),
+                                provider_id: provider_id.to_string(),
                                 var_name: "MODAL_SANDBOX_URL",
                             })
                         })?,
                 };
-                let sandbox_api_key = self.require_var("modal", "MODAL_SANDBOX_API_KEY")?;
+                let sandbox_api_key = self.require_var(provider_id, "MODAL_SANDBOX_API_KEY")?;
                 Ok(ProviderCredentials::Modal {
                     sandbox_url,
                     sandbox_api_key,
@@ -890,6 +870,38 @@ pub trait RoutingStrategy: Send + Sync {
                 )
             })
     }
+}
+
+/// Shared resource checks for providers that add image or platform constraints.
+pub(crate) fn supports_resource_request<P: SandboxProvider + ?Sized>(
+    provider: &P,
+    req: &CreateSandboxRequest,
+) -> bool {
+    let requested_gpu = match resolve_requested_gpu(req) {
+        Ok(gpu) => gpu,
+        Err(_) => return false,
+    };
+    let ceiling = provider.max_resources();
+    if let Some(ref gpu) = requested_gpu {
+        if !provider.capabilities().satisfies_gpu_within_ceiling(
+            gpu,
+            provider.gpu_vram_hint_gb(),
+            ceiling.as_ref(),
+        ) {
+            return false;
+        }
+    }
+    if let Some(ceiling) = ceiling {
+        if !req.resources.fits_within(&ceiling) {
+            return false;
+        }
+        if let Some(min_res) = &req.capabilities.min_resources {
+            if !min_res.fits_within(&ceiling) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 #[cfg(test)]

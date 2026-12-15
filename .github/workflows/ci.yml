@@ -53,7 +53,9 @@ jobs:
         run: node --test test/bridge.test.ts
       - name: Modal gRPC bridge unit tests
         working-directory: bridges/modal-node
-        run: node --test test/bridge.test.mjs
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm test
 
   dco:
     name: Developer Certificate of Origin (DCO)

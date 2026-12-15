@@ -85,6 +85,27 @@ export function resolveWorkspacePath(rawWildcard) {
   return `/workspace/${segments.join("/")}`;
 }
 
+const WINDOWS_IMAGE = "modal/base/windows-server:latest";
+const WINDOWS_DEVICE = /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|CLOCK\$|(?:COM|LPT)[1-9¹²³])$/i;
+
+// The Modal SDK maps /workspace to the Windows C: drive. Reject aliases before
+// sending paths to Win32, including device names with space-padded extensions.
+function windowsWorkspacePath(path, directory = false) {
+  if (directory && (path == null || path === "" || path === "/workspace" || path === "/workspace/")) {
+    return "/workspace";
+  }
+  if (typeof path !== "string" || !path.startsWith("/workspace/")) {
+    throw new BridgeHttpError(400, "file_io_error", "file_io");
+  }
+  for (const segment of path.slice("/workspace/".length).split("/")) {
+    if (!segment || /[\x00-\x1f<>:"\\|?*]|[. ]$/.test(segment) ||
+        WINDOWS_DEVICE.test(segment.split(".")[0].trimEnd())) {
+      throw new BridgeHttpError(400, "file_io_error", "file_io");
+    }
+  }
+  return path;
+}
+
 export function shellQuotePosix(arg) {
   const s = String(arg);
   if (/^[A-Za-z0-9_./:-]+$/.test(s)) return s;
@@ -98,10 +119,13 @@ export function shellQuotePosix(arg) {
  */
 export function createModalBridgeDriver({
   modalClient,
+  windows = false,
   defaultAppName = "hourglass-sandboxes",
   teardownPollAttempts = 20,
   teardownPollIntervalMs = 250,
   exitWatchIntervalMs = 5,
+  failedInitCleanupAttempts = 5,
+  failedInitCleanupIntervalMs = 1000,
 }) {
   if (!modalClient) {
     throw new Error("modalClient is required");
@@ -115,37 +139,47 @@ export function createModalBridgeDriver({
       typeof body.app_name === "string" && body.app_name.trim().length > 0
         ? body.app_name.trim()
         : defaultAppName;
-    const imageRef =
-      typeof body.image === "string" && body.image.trim().length > 0
-        ? body.image.trim()
-        : "alpine:3.20";
     const env =
       body.env && typeof body.env === "object" && !Array.isArray(body.env) ? body.env : {};
-
     const gpu = normalizeModalGpuSpec(body.gpu);
-    const app = await modalClient.apps.fromName(appName, { createIfMissing: true });
-    const image = modalClient.images.fromRegistry(imageRef);
     const requestedVcpu = Number(body.vcpu);
     const vcpu = Number.isFinite(requestedVcpu) && requestedVcpu > 0 ? requestedVcpu : 1;
+    const memoryMiB = Number(body.memory_mb) > 0 ? Number(body.memory_mb) : 512;
     const createOpts = {
       timeoutMs: (Number(body.ttl_seconds) > 0 ? Number(body.ttl_seconds) : 300) * 1000,
-      blockNetwork: body.enable_internet === false,
-      cpu: vcpu / 2, // Modal reserves physical cores, with two vCPUs per core.
-      memoryMiB: Number(body.memory_mb) > 0 ? Number(body.memory_mb) : 512,
       env,
-      ...(gpu ? { gpu } : {}),
     };
-    const entrypoint =
-      Array.isArray(body.entrypoint) && body.entrypoint.length > 0
-        ? body.entrypoint.map(String)
-        : mode === "command"
-          ? ["/bin/sh", "-lc", "mkdir -p /workspace && sleep 3600"]
-          : undefined;
-
-    const sb = entrypoint
-      ? await modalClient.sandboxes.create(app, image, { ...createOpts, command: entrypoint })
-      : await modalClient.sandboxes.create(app, image, createOpts);
-
+    let image;
+    if (windows) {
+      if (body.mode !== "command" || body.entrypoint != null || gpu ||
+          (body.image != null && body.image !== WINDOWS_IMAGE) ||
+          typeof body.enable_internet !== "boolean") {
+        throw new BridgeHttpError(400, "capability_unsatisfied", "capability_gate");
+      }
+      // Windows uses vCPUs, a named image and an outbound policy. Legacy
+      // blockNetwork is unsupported, and the default image starts the desktop.
+      const { OutboundPolicy, OutboundRoute } = await import("modal");
+      image = await modalClient.images.fromName(WINDOWS_IMAGE);
+      createOpts.cpu = Math.max(0.125, vcpu);
+      createOpts.memoryMiB = Math.max(2048, memoryMiB);
+      if (!body.enable_internet) {
+        createOpts.outboundPolicy = new OutboundPolicy({ routes: [OutboundRoute.any().block()] });
+      }
+    } else {
+      const imageRef = typeof body.image === "string" && body.image.trim() ? body.image.trim() : "alpine:3.20";
+      image = modalClient.images.fromRegistry(imageRef);
+      createOpts.cpu = vcpu / 2; // Linux reserves physical cores, with two vCPUs per core.
+      createOpts.memoryMiB = memoryMiB;
+      createOpts.blockNetwork = body.enable_internet === false;
+      if (gpu) createOpts.gpu = gpu;
+      if (Array.isArray(body.entrypoint) && body.entrypoint.length > 0) {
+        createOpts.command = body.entrypoint.map(String);
+      } else if (mode === "command") {
+        createOpts.command = ["/bin/sh", "-lc", "mkdir -p /workspace && sleep 3600"];
+      }
+    }
+    const app = await modalClient.apps.fromName(appName, { createIfMissing: true });
+    const sb = await modalClient.sandboxes.create(app, image, createOpts);
     const id = sb.sandboxId;
     const entry = {
       sb,
@@ -210,11 +244,23 @@ export function createModalBridgeDriver({
       startPollExitWatcher();
     }
     sessions.set(id, entry);
+    if (windows) {
+      try {
+        await sb.filesystem.makeDirectory("/workspace", { createParents: true });
+      } catch (error) {
+        try {
+          await destroySandbox(id);
+        } catch {
+          scheduleFailedInitCleanup(id);
+        }
+        throw error;
+      }
+    }
 
     return {
       id,
       status: "running",
-      cold_start: false,
+      cold_start: windows,
       provision_ms: Math.max(1, Math.round(performance.now() - started)),
     };
   }
@@ -232,20 +278,44 @@ export function createModalBridgeDriver({
     if (!Array.isArray(body.argv) || body.argv.length === 0 || !body.argv[0]) {
       throw new BridgeHttpError(400, "invalid_request", "exec");
     }
+    // Both Linux and Windows use a binary SDK stream when the caller supplies stdin.
+    // Distinguish an explicit empty stream (EOF) from an omitted input.
+    let input;
+    if (body.stdin_b64 !== undefined) {
+      if (typeof body.stdin_b64 !== "string") {
+        throw new BridgeHttpError(400, "invalid_request", "exec");
+      }
+      input = Buffer.from(body.stdin_b64, "base64");
+      if (input.toString("base64") !== body.stdin_b64) {
+        throw new BridgeHttpError(400, "invalid_request", "exec");
+      }
+    }
+    const binary = windows || input !== undefined;
     const preExecStopped = Number.isInteger(entry.exitCode) || entry.stoppedAt !== null;
     const started = performance.now();
     let procSpawned = false;
     try {
       const proc = await entry.sb.exec(body.argv.map(String), {
-        workdir: typeof body.cwd === "string" && body.cwd.length > 0 ? body.cwd : undefined,
+        ...(binary ? { mode: "binary" } : {}),
+        ...(windows ? { workdir: windowsWorkspacePath(body.cwd, true) }
+          : { workdir: typeof body.cwd === "string" && body.cwd.length > 0 ? body.cwd : undefined }),
         env: body.env && typeof body.env === "object" ? body.env : undefined,
         timeoutMs: Number(body.timeout_ms) > 0 ? Number(body.timeout_ms) : undefined,
       });
       procSpawned = true;
+      async function sendInput() {
+        if (input === undefined) return;
+        try {
+          if (input.length) await proc.stdin.writeBytes(input);
+        } finally {
+          await proc.stdin.close();
+        }
+      }
       const [stdoutText, stderrText, exitCode] = await Promise.all([
-        proc.stdout.readText(),
-        proc.stderr.readText(),
+        binary ? proc.stdout.readBytes() : proc.stdout.readText(),
+        binary ? proc.stderr.readBytes() : proc.stderr.readText(),
         proc.wait(),
+        sendInput(),
       ]);
       return {
         exit_code: exitCode,
@@ -281,6 +351,12 @@ export function createModalBridgeDriver({
     const entry = requireSession(id, "file_io");
     const started = performance.now();
     const dir = workspacePath.slice(0, workspacePath.lastIndexOf("/")) || "/workspace";
+    if (windows) {
+      windowsWorkspacePath(workspacePath);
+      await entry.sb.filesystem.makeDirectory(dir, { createParents: true });
+      await entry.sb.filesystem.writeBytes(rawBuffer, workspacePath);
+      return { file_io_ms: Math.max(1, Math.round(performance.now() - started)) };
+    }
     const b64 = Buffer.from(rawBuffer).toString("base64");
     const cmd = `mkdir -p ${shellQuotePosix(dir)} && printf '%s' ${shellQuotePosix(b64)} | base64 -d > ${shellQuotePosix(workspacePath)}`;
     const proc = await entry.sb.exec(["/bin/sh", "-c", cmd]);
@@ -294,6 +370,10 @@ export function createModalBridgeDriver({
   async function readFile(id, workspacePath) {
     const entry = requireSession(id, "file_io");
     const started = performance.now();
+    if (windows) {
+      const bytes = await entry.sb.filesystem.readBytes(windowsWorkspacePath(workspacePath));
+      return { bytes: Buffer.from(bytes), file_io_ms: Math.max(1, Math.round(performance.now() - started)) };
+    }
     const cmd = `test -f ${shellQuotePosix(workspacePath)} && base64 < ${shellQuotePosix(workspacePath)} | tr -d '\\r\\n'`;
     const proc = await entry.sb.exec(["/bin/sh", "-c", cmd]);
     const [stdoutText, exitCode] = await Promise.all([proc.stdout.readText(), proc.wait()]);
@@ -343,6 +423,7 @@ export function createModalBridgeDriver({
   }
 
   async function drainSandbox(id) {
+    if (windows) throw new BridgeHttpError(400, "capability_unsatisfied", "capability_gate");
     const entry = requireSession(id, "drain");
     const started = performance.now();
     const proc = await entry.sb.exec(["/bin/sh", "-c", "kill -TERM 1 2>/dev/null || true"]);
@@ -351,6 +432,25 @@ export function createModalBridgeDriver({
       status: "draining",
       drain_ms: Math.max(1, Math.round(performance.now() - started)),
     };
+  }
+
+  // A failed create cannot return its sandbox ID to the caller. Keep the session
+  // until teardown is confirmed and retry transient failures a bounded number of
+  // times; the sandbox TTL remains the final backstop if all attempts fail.
+  function scheduleFailedInitCleanup(id) {
+    let attempts = 0;
+    const retry = () => {
+      if (!sessions.has(id) || attempts >= failedInitCleanupAttempts) return;
+      attempts += 1;
+      void destroySandbox(id).catch(() => {
+        if (sessions.has(id) && attempts < failedInitCleanupAttempts) {
+          const timer = setTimeout(retry, failedInitCleanupIntervalMs);
+          timer.unref?.();
+        }
+      });
+    };
+    const timer = setTimeout(retry, failedInitCleanupIntervalMs);
+    timer.unref?.();
   }
 
   async function destroySandbox(id) {
@@ -465,10 +565,11 @@ function sendJson(res, status, payload, extraHeaders = {}) {
   res.end(body);
 }
 
-export function createModalBridgeRequestListener({ driver, apiKey }) {
+export function createModalBridgeRequestListener({ driver: linuxDriver, windowsDriver, apiKey }) {
   return async (req, res) => {
     let pathname = "/";
     let targetSandboxId = null;
+    let driver = linuxDriver;
     try {
       const rawUrl = req.url || "/";
       // Reject raw `..` segments before URL normalization collapses them.
@@ -490,6 +591,12 @@ export function createModalBridgeRequestListener({ driver, apiKey }) {
         throw new BridgeHttpError(401, "auth_failed", "auth");
       }
 
+      // Independent driver maps prevent cross-OS access, even with a known ID.
+      if (pathname.startsWith("/v1/windows/")) {
+        if (!windowsDriver) throw new BridgeHttpError(404, "not_found", "routing");
+        driver = windowsDriver;
+        pathname = pathname.replace("/v1/windows/", "/v1/");
+      }
       if (pathname === "/v1/sandbox") {
         if (req.method !== "POST") {
           throw new BridgeHttpError(405, "invalid_request", "routing");
@@ -626,6 +733,6 @@ export function createModalBridgeRequestListener({ driver, apiKey }) {
   };
 }
 
-export function createModalBridgeHttpServer({ driver, apiKey }) {
-  return http.createServer(createModalBridgeRequestListener({ driver, apiKey }));
+export function createModalBridgeHttpServer(options) {
+  return http.createServer(createModalBridgeRequestListener(options));
 }
