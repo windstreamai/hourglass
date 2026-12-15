@@ -784,7 +784,7 @@ async fn bearer_auth_byok_rejection_and_canary_scrubbing_across_all_error_paths(
     assert_eq!(health_resp.status(), 200);
     let health: HealthResponse = health_resp.json().await.unwrap();
     assert!(health.ok);
-    assert_eq!(health.version, "0.5.1");
+    assert_eq!(health.version, "0.6.0");
 
     let spec_resp = client
         .get(format!("{base_url}/openapi.json"))
