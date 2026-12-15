@@ -335,6 +335,10 @@ impl ModalProvider {
         });
         let wire_body = ModalBridgeExecRequest {
             argv: windows_argv.as_deref().unwrap_or(&req.argv),
+            stdin_b64: req
+                .stdin
+                .as_ref()
+                .map(|bytes| BASE64_STANDARD.encode(bytes)),
             cwd: req.cwd.as_deref(),
             env: req.env.expose_for_guest_injection(),
             timeout_ms: req.timeout_ms,
@@ -1913,6 +1917,8 @@ struct ModalBridgeCreateResponse {
 struct ModalBridgeExecRequest<'a> {
     argv: &'a [String],
     #[serde(skip_serializing_if = "Option::is_none")]
+    stdin_b64: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     cwd: Option<&'a str>,
     env: &'a BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2348,6 +2354,27 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn windows_forwards_binary_and_empty_stdin_to_bridge() {
+        let server = conformance_server("/v1/windows/sandbox").await;
+        let provider = windows_provider_for(&server.uri());
+        for input in [Some(vec![0, 255]), Some(vec![]), None] {
+            let mut request = ExecRequest::new(["cmd.exe", "/c", "more"]);
+            request.stdin = input;
+            provider.exec("sb_modal_cmd_01", &request).await.unwrap();
+        }
+        let bodies: Vec<serde_json::Value> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|req| serde_json::from_slice(&req.body).unwrap())
+            .collect();
+        assert_eq!(bodies[0]["stdin_b64"], "AP8=");
+        assert_eq!(bodies[1]["stdin_b64"], "");
+        assert!(bodies[2].get("stdin_b64").is_none());
     }
 
     #[tokio::test]

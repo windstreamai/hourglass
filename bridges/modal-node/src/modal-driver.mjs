@@ -124,6 +124,8 @@ export function createModalBridgeDriver({
   teardownPollAttempts = 20,
   teardownPollIntervalMs = 250,
   exitWatchIntervalMs = 5,
+  failedInitCleanupAttempts = 5,
+  failedInitCleanupIntervalMs = 1000,
 }) {
   if (!modalClient) {
     throw new Error("modalClient is required");
@@ -246,7 +248,11 @@ export function createModalBridgeDriver({
       try {
         await sb.filesystem.makeDirectory("/workspace", { createParents: true });
       } catch (error) {
-        await destroySandbox(id);
+        try {
+          await destroySandbox(id);
+        } catch {
+          scheduleFailedInitCleanup(id);
+        }
         throw error;
       }
     }
@@ -272,21 +278,44 @@ export function createModalBridgeDriver({
     if (!Array.isArray(body.argv) || body.argv.length === 0 || !body.argv[0]) {
       throw new BridgeHttpError(400, "invalid_request", "exec");
     }
+    // Both Linux and Windows use a binary SDK stream when the caller supplies stdin.
+    // Distinguish an explicit empty stream (EOF) from an omitted input.
+    let input;
+    if (body.stdin_b64 !== undefined) {
+      if (typeof body.stdin_b64 !== "string") {
+        throw new BridgeHttpError(400, "invalid_request", "exec");
+      }
+      input = Buffer.from(body.stdin_b64, "base64");
+      if (input.toString("base64") !== body.stdin_b64) {
+        throw new BridgeHttpError(400, "invalid_request", "exec");
+      }
+    }
+    const binary = windows || input !== undefined;
     const preExecStopped = Number.isInteger(entry.exitCode) || entry.stoppedAt !== null;
     const started = performance.now();
     let procSpawned = false;
     try {
       const proc = await entry.sb.exec(body.argv.map(String), {
-        ...(windows ? { mode: "binary", workdir: windowsWorkspacePath(body.cwd, true) }
+        ...(binary ? { mode: "binary" } : {}),
+        ...(windows ? { workdir: windowsWorkspacePath(body.cwd, true) }
           : { workdir: typeof body.cwd === "string" && body.cwd.length > 0 ? body.cwd : undefined }),
         env: body.env && typeof body.env === "object" ? body.env : undefined,
         timeoutMs: Number(body.timeout_ms) > 0 ? Number(body.timeout_ms) : undefined,
       });
       procSpawned = true;
+      async function sendInput() {
+        if (input === undefined) return;
+        try {
+          if (input.length) await proc.stdin.writeBytes(input);
+        } finally {
+          await proc.stdin.close();
+        }
+      }
       const [stdoutText, stderrText, exitCode] = await Promise.all([
-        windows ? proc.stdout.readBytes() : proc.stdout.readText(),
-        windows ? proc.stderr.readBytes() : proc.stderr.readText(),
+        binary ? proc.stdout.readBytes() : proc.stdout.readText(),
+        binary ? proc.stderr.readBytes() : proc.stderr.readText(),
         proc.wait(),
+        sendInput(),
       ]);
       return {
         exit_code: exitCode,
@@ -403,6 +432,25 @@ export function createModalBridgeDriver({
       status: "draining",
       drain_ms: Math.max(1, Math.round(performance.now() - started)),
     };
+  }
+
+  // A failed create cannot return its sandbox ID to the caller. Keep the session
+  // until teardown is confirmed and retry transient failures a bounded number of
+  // times; the sandbox TTL remains the final backstop if all attempts fail.
+  function scheduleFailedInitCleanup(id) {
+    let attempts = 0;
+    const retry = () => {
+      if (!sessions.has(id) || attempts >= failedInitCleanupAttempts) return;
+      attempts += 1;
+      void destroySandbox(id).catch(() => {
+        if (sessions.has(id) && attempts < failedInitCleanupAttempts) {
+          const timer = setTimeout(retry, failedInitCleanupIntervalMs);
+          timer.unref?.();
+        }
+      });
+    };
+    const timer = setTimeout(retry, failedInitCleanupIntervalMs);
+    timer.unref?.();
   }
 
   async function destroySandbox(id) {

@@ -645,7 +645,7 @@ test("modal-node bridge distinguishes mid-exec sandbox termination from already-
   }
 });
 
-function windowsFixture({ failDirectory = false, pollCode = 137 } = {}) {
+function windowsFixture({ failDirectory = false, pollCode = 137, failTerminateAttempts = 0 } = {}) {
   const files = new Map();
   const observed = { directories: [], terminated: 0, creates: 0 };
   const modalClient = {
@@ -668,12 +668,19 @@ function windowsFixture({ failDirectory = false, pollCode = 137 } = {}) {
           async exec(argv, options) {
             Object.assign(observed, { argv, options });
             return {
+              stdin: {
+                async writeBytes(bytes) { observed.stdin = Buffer.from(bytes); },
+                async close() { observed.eof = (observed.eof ?? 0) + 1; },
+              },
               stdout: { async readBytes() { return Buffer.from([0, 255]); } },
               stderr: { async readBytes() { return Buffer.alloc(0); } },
               async wait() { return 0; },
             };
           },
-          async terminate() { observed.terminated++; },
+          async terminate() {
+            observed.terminated++;
+            if (observed.terminated <= failTerminateAttempts) throw new Error(CANARY_MODAL_SECRET);
+          },
           async poll() { return observed.terminated ? pollCode : null; },
         };
       },
@@ -681,6 +688,7 @@ function windowsFixture({ failDirectory = false, pollCode = 137 } = {}) {
   };
   const driver = createModalBridgeDriver({
     modalClient, windows: true, teardownPollAttempts: 2, teardownPollIntervalMs: 1,
+    failedInitCleanupAttempts: 3, failedInitCleanupIntervalMs: 5,
   });
   const call = makeBridgeClient({}, driver);
   const windows = (suffix, method = "GET", body) => call("/v1/windows/sandbox" + suffix, {
@@ -717,6 +725,12 @@ test("Windows uses the named image, native commands, binary filesystem and a dis
   assert.equal(observed.options.workdir, "/workspace/folder");
   assert.equal(observed.options.mode, "binary");
   assert.equal(observed.options.timeoutMs, 1200);
+  assert.equal((await windows("/sb-win/exec", "POST", { argv, stdin_b64: "AP8=" })).status, 200);
+  assert.deepEqual(observed.stdin, Buffer.from([0, 255]));
+  assert.equal(observed.eof, 1);
+  assert.equal((await windows("/sb-win/exec", "POST", { argv, stdin_b64: "" })).status, 200);
+  assert.equal(observed.eof, 2);
+  assert.equal((await windows("/sb-win/exec", "POST", { argv, stdin_b64: "!!" })).status, 400);
   assert.equal((await (await windows("/sb-win")).json()).status, "running");
   assert.equal((await windows("/sb-win/drain", "POST")).status, 400);
   assert.equal((await (await windows("/sb-win", "DELETE")).json()).destroyed, true);
@@ -747,4 +761,23 @@ test("Windows setup failure cleans up the VM without disclosing SDK errors", asy
   assert.equal(response.status, 502);
   assert.ok(!(await response.text()).includes(CANARY_MODAL_SECRET));
   assert.equal(observed.terminated, 1);
+});
+
+
+test("Windows setup failure retries unconfirmed cleanup without exposing the sandbox ID", async () => {
+  const { observed, windows } = windowsFixture({ failDirectory: true, failTerminateAttempts: 2 });
+  const response = await windows("", "POST", { mode: "command", enable_internet: false });
+  assert.equal(response.status, 502);
+  const body = await response.text();
+  assert.ok(!body.includes(CANARY_MODAL_SECRET));
+  assert.ok(!body.includes("sb-win"));
+  assert.equal(observed.terminated, 1);
+  // The session stays available while termination remains unconfirmed.
+  assert.equal((await windows("/sb-win")).status, 200);
+  const deadline = Date.now() + 1000;
+  while (observed.terminated < 3 && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.equal(observed.terminated, 3);
+  assert.equal((await windows("/sb-win")).status, 404);
 });
