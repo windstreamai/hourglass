@@ -816,6 +816,31 @@ fn is_valid_windows_path_segment(seg: &str) -> bool {
         && !is_reserved_windows_device_name(seg)
 }
 
+fn invalid_sandbox_path(provider_id: &str) -> HourglassError {
+    let mut err = HourglassError::config(ConfigErrorKind::InvalidSandboxPath);
+    err.provider_id = Some(provider_id.to_string());
+    err.code = FailureCode::FileIoError;
+    err.step = DiagnosticStep::FileIo;
+    err
+}
+
+fn collect_windows_workspace_segments<'a>(
+    relative: &'a str,
+    provider_id: &str,
+) -> Result<Vec<&'a str>, HourglassError> {
+    let mut segments = Vec::new();
+    for seg in relative.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if !is_valid_windows_path_segment(seg) {
+            return Err(invalid_sandbox_path(provider_id));
+        }
+        segments.push(seg);
+    }
+    Ok(segments)
+}
+
 /// Validates and maps a caller `/workspace/<rel>` file path to `(canonical_posix_path, C:\workspace\<rel>)`.
 ///
 /// Rejects NUL/control bytes, invalid Win32 filename characters, trailing slashes/backslashes,
@@ -826,14 +851,6 @@ pub(crate) fn normalize_windows_workspace_path(
     raw_path: &str,
     provider_id: &str,
 ) -> Result<(String, String), HourglassError> {
-    let invalid = || {
-        let mut err = HourglassError::config(ConfigErrorKind::InvalidSandboxPath);
-        err.provider_id = Some(provider_id.to_string());
-        err.code = FailureCode::FileIoError;
-        err.step = DiagnosticStep::FileIo;
-        err
-    };
-
     if raw_path.is_empty()
         || raw_path.contains('\0')
         || raw_path.contains(':')
@@ -841,28 +858,20 @@ pub(crate) fn normalize_windows_workspace_path(
         || raw_path.ends_with('/')
         || raw_path.ends_with('\\')
     {
-        return Err(invalid());
+        return Err(invalid_sandbox_path(provider_id));
     }
 
     let relative = if raw_path.starts_with('/') {
-        raw_path.strip_prefix("/workspace/").ok_or_else(invalid)?
+        raw_path
+            .strip_prefix("/workspace/")
+            .ok_or_else(|| invalid_sandbox_path(provider_id))?
     } else {
         raw_path
     };
 
-    let mut segments = Vec::new();
-    for seg in relative.split(['/', '\\']) {
-        if seg.is_empty() || seg == "." {
-            continue;
-        }
-        if !is_valid_windows_path_segment(seg) {
-            return Err(invalid());
-        }
-        segments.push(seg);
-    }
-
+    let segments = collect_windows_workspace_segments(relative, provider_id)?;
     if segments.is_empty() {
-        return Err(invalid());
+        return Err(invalid_sandbox_path(provider_id));
     }
 
     let canonical_posix = format!("/workspace/{}", segments.join("/"));
@@ -870,20 +879,114 @@ pub(crate) fn normalize_windows_workspace_path(
     Ok((canonical_posix, windows_guest))
 }
 
-/// Maps `/workspace` -> `C:\workspace` and `/workspace/<rel>` -> `C:\workspace\<rel>` for Windows `cwd`.
+/// Validates and normalizes a caller `cwd` directory within `/workspace` (`C:\workspace`), returning
+/// `(canonical_posix_dir, C:\workspace[\<rel>])`.
+///
+/// Accepts empty/`.`/`./`/`/workspace`/`/workspace/`/`C:\workspace`, relative paths (`./sub`),
+/// trailing slashes (`/workspace/sub/`), and `C:\workspace\<rel>`, while enforcing the same Win32
+/// segment confinement rules as [`normalize_windows_workspace_path`].
+pub(crate) fn normalize_windows_workspace_cwd(
+    raw_cwd: &str,
+    provider_id: &str,
+) -> Result<(String, String), HourglassError> {
+    if raw_cwd.is_empty() {
+        return Ok((
+            "/workspace".to_string(),
+            WINDOWS_WORKSPACE_ROOT.to_string(),
+        ));
+    }
+    if raw_cwd.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return Err(invalid_sandbox_path(provider_id));
+    }
+
+    let bytes = raw_cwd.as_bytes();
+    let relative = if bytes.len() >= 12
+        && bytes[0].eq_ignore_ascii_case(&b'c')
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+        && bytes[3..12].eq_ignore_ascii_case(b"workspace")
+    {
+        let tail = &raw_cwd[12..];
+        if tail.is_empty() {
+            ""
+        } else if tail.starts_with(['\\', '/']) {
+            &tail[1..]
+        } else {
+            return Err(invalid_sandbox_path(provider_id));
+        }
+    } else if raw_cwd.starts_with('/') {
+        if raw_cwd == "/workspace" {
+            ""
+        } else if let Some(rest) = raw_cwd.strip_prefix("/workspace/") {
+            rest
+        } else {
+            return Err(invalid_sandbox_path(provider_id));
+        }
+    } else if raw_cwd.starts_with('\\') || raw_cwd.contains(':') {
+        return Err(invalid_sandbox_path(provider_id));
+    } else {
+        raw_cwd
+    };
+
+    let segments = collect_windows_workspace_segments(relative, provider_id)?;
+    if segments.is_empty() {
+        Ok((
+            "/workspace".to_string(),
+            WINDOWS_WORKSPACE_ROOT.to_string(),
+        ))
+    } else {
+        Ok((
+            format!("/workspace/{}", segments.join("/")),
+            format!(r"{WINDOWS_WORKSPACE_ROOT}\{}", segments.join(r"\")),
+        ))
+    }
+}
+
+/// Normalizes POSIX `cwd` for Modal Linux sandboxes: relative directories (`.` / `./sub`) resolve
+/// under `/workspace`, explicit absolute paths drop trailing slashes, and `..` / NUL reject.
+pub(crate) fn normalize_posix_workdir(
+    raw_cwd: &str,
+    provider_id: &str,
+) -> Result<Option<String>, HourglassError> {
+    if raw_cwd.is_empty() {
+        return Ok(None);
+    }
+    if raw_cwd.contains('\0') {
+        return Err(invalid_sandbox_path(provider_id));
+    }
+    if raw_cwd.starts_with('/') {
+        if raw_cwd.split('/').any(|seg| seg == "..") {
+            return Err(invalid_sandbox_path(provider_id));
+        }
+        let trimmed = raw_cwd.trim_end_matches('/');
+        let normalized = if trimmed.is_empty() { "/" } else { trimmed };
+        return Ok(Some(normalized.to_string()));
+    }
+    let mut segments = Vec::new();
+    for seg in raw_cwd.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(invalid_sandbox_path(provider_id));
+        }
+        segments.push(seg);
+    }
+    if segments.is_empty() {
+        Ok(Some("/workspace".to_string()))
+    } else {
+        Ok(Some(format!("/workspace/{}", segments.join("/"))))
+    }
+}
+
+/// Maps `.` / `/workspace` -> `C:\workspace` and `/workspace/<rel>` / `<rel>` -> `C:\workspace\<rel>`
+/// for Windows `cwd`.
 pub(crate) fn map_windows_workspace_cwd(raw_cwd: Option<&str>) -> String {
     match raw_cwd.map(str::trim).filter(|c| !c.is_empty()) {
-        None | Some("/workspace") | Some("/workspace/") => WINDOWS_WORKSPACE_ROOT.to_string(),
-        Some(dir) => match dir.strip_prefix("/workspace/") {
-            Some(rest) => {
-                let trimmed = rest.trim_end_matches('/');
-                if trimmed.is_empty() {
-                    WINDOWS_WORKSPACE_ROOT.to_string()
-                } else {
-                    format!(r"{WINDOWS_WORKSPACE_ROOT}\{}", trimmed.replace('/', r"\"))
-                }
-            }
-            None => dir.to_string(),
+        None => WINDOWS_WORKSPACE_ROOT.to_string(),
+        Some(dir) => match normalize_windows_workspace_cwd(dir, "windows") {
+            Ok((_, windows_guest)) => windows_guest,
+            Err(_) => dir.to_string(),
         },
     }
 }
@@ -2130,13 +2233,64 @@ mod tests {
         );
 
         assert_eq!(map_windows_workspace_cwd(None), r"C:\workspace");
+        assert_eq!(map_windows_workspace_cwd(Some(".")), r"C:\workspace");
+        assert_eq!(map_windows_workspace_cwd(Some("./")), r"C:\workspace");
         assert_eq!(
             map_windows_workspace_cwd(Some("/workspace")),
             r"C:\workspace"
         );
         assert_eq!(
-            map_windows_workspace_cwd(Some("/workspace/nested/dir")),
+            map_windows_workspace_cwd(Some("/workspace/nested/dir/")),
             r"C:\workspace\nested\dir"
+        );
+        assert_eq!(
+            map_windows_workspace_cwd(Some("./sub/nested")),
+            r"C:\workspace\sub\nested"
+        );
+        assert_eq!(
+            map_windows_workspace_cwd(Some(r"C:\workspace\nested")),
+            r"C:\workspace\nested"
+        );
+        for (raw, exp_posix, exp_win) in [
+            (".", "/workspace", r"C:\workspace"),
+            ("./", "/workspace", r"C:\workspace"),
+            ("/workspace/.", "/workspace", r"C:\workspace"),
+            ("sub/", "/workspace/sub", r"C:\workspace\sub"),
+            (r"C:\workspace", "/workspace", r"C:\workspace"),
+            (r"c:/workspace/sub/", "/workspace/sub", r"C:\workspace\sub"),
+        ] {
+            assert_eq!(
+                normalize_windows_workspace_cwd(raw, "modal_windows").unwrap(),
+                (exp_posix.to_string(), exp_win.to_string()),
+                "cwd={raw:?}"
+            );
+        }
+        for bad_cwd in ["..", "../Windows", "/etc", r"C:\Windows", "C:", r"\\srv\s", "CON"] {
+            assert_eq!(
+                normalize_windows_workspace_cwd(bad_cwd, "modal_windows")
+                    .unwrap_err()
+                    .failure_code(),
+                FailureCode::FileIoError,
+                "expected rejection for {bad_cwd:?}"
+            );
+        }
+        assert_eq!(
+            normalize_posix_workdir(".", "modal").unwrap().as_deref(),
+            Some("/workspace")
+        );
+        assert_eq!(
+            normalize_posix_workdir("./sub/", "modal").unwrap().as_deref(),
+            Some("/workspace/sub")
+        );
+        assert_eq!(
+            normalize_posix_workdir("/tmp", "modal").unwrap().as_deref(),
+            Some("/tmp")
+        );
+        assert_eq!(
+            normalize_posix_workdir("../etc", "modal")
+                .unwrap_err()
+                .failure_code(),
+            FailureCode::FileIoError
         );
         assert_eq!(
             rewrite_windows_workspace_arg("/workspace/a/b.ps1"),

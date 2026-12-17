@@ -781,3 +781,172 @@ test("Windows setup failure retries unconfirmed cleanup without exposing the san
   assert.equal(observed.terminated, 3);
   assert.equal((await windows("/sb-win")).status, 404);
 });
+
+test("Windows normalizes cwd, returns 404 on missing readFile, and tolerates early child exit on stdin", async () => {
+  const { SandboxFilesystemNotFoundError } = await import("modal");
+  const { observed, call, windows } = windowsFixture();
+  assert.equal((await windows("", "POST", { mode: "command", enable_internet: true })).status, 201);
+
+  for (const [rawCwd, expectedWorkdir] of [
+    [undefined, "/workspace"],
+    ["", "/workspace"],
+    [".", "/workspace"],
+    ["./", "/workspace"],
+    ["/workspace", "/workspace"],
+    ["/workspace/", "/workspace"],
+    ["/workspace/.", "/workspace"],
+    ["sub", "/workspace/sub"],
+    ["./sub/", "/workspace/sub"],
+    ["sub\\nested", "/workspace/sub/nested"],
+    ["/workspace/folder/", "/workspace/folder"],
+    ["C:\\workspace", "/workspace"],
+    ["c:/workspace/", "/workspace"],
+    ["C:\\workspace\\folder\\", "/workspace/folder"],
+  ]) {
+    const body = { argv: ["powershell.exe", "-Command", "Get-Location"] };
+    if (rawCwd !== undefined) body.cwd = rawCwd;
+    const res = await windows("/sb-win/exec", "POST", body);
+    assert.equal(res.status, 200, `expected 200 for cwd=${JSON.stringify(rawCwd)}`);
+    assert.equal(observed.options.workdir, expectedWorkdir, `cwd=${JSON.stringify(rawCwd)}`);
+  }
+
+  for (const badCwd of [
+    "../Windows",
+    "/etc",
+    "C:",
+    "C:\\",
+    "C:\\Windows",
+    "C:\\workspace_other",
+    "D:\\workspace",
+    "\\\\server\\share",
+    "CON",
+    "sub/dir.",
+    "dir ",
+  ]) {
+    const res = await windows("/sb-win/exec", "POST", { argv: ["cmd.exe"], cwd: badCwd });
+    assert.equal(res.status, 400, `expected 400 for badCwd=${JSON.stringify(badCwd)}`);
+    const err = await res.json();
+    assert.equal(err.error, "file_io_error");
+  }
+
+  // Missing file in Windows readFile returns 404 (both undefined mock and Modal SandboxFilesystemNotFoundError)
+  const missingMock = await windows("/sb-win/file/does-not-exist.txt");
+  assert.equal(missingMock.status, 404);
+  assert.equal((await missingMock.json()).error, "file_io_error");
+
+  let throwSdkNotFound = false;
+  let throwStdinMode = null;
+  const linuxObserved = [];
+  const edgeModalClient = {
+    apps: { async fromName(name) { return name; } },
+    images: {
+      fromRegistry(tag) { return { tag }; },
+      async fromName(name) { return { name }; },
+    },
+    sandboxes: {
+      async create(_app, image) {
+        const isWin = image?.name === "modal/base/windows-server:latest";
+        return {
+          sandboxId: isWin ? "sb-win-edge" : "sb-lin-edge",
+          filesystem: {
+            async makeDirectory() {},
+            async writeBytes() {},
+            async readBytes() {
+              if (throwSdkNotFound) {
+                throw new SandboxFilesystemNotFoundError("not found");
+              }
+              throw new Error(`unexpected storage failure ${CANARY_MODAL_SECRET}`);
+            },
+          },
+          async exec(_argv, opts) {
+            linuxObserved.push(opts?.workdir);
+            return {
+              stdin: {
+                async writeBytes() {
+                  if (throwStdinMode === "write") throw new Error("broken pipe");
+                },
+                async close() {
+                  if (throwStdinMode === "close") throw new Error("stream closed");
+                },
+              },
+              stdout: isWin ? { async readBytes() { return Buffer.from("ok"); } } : { async readText() { return "ok"; } },
+              stderr: isWin ? { async readBytes() { return Buffer.alloc(0); } } : { async readText() { return ""; } },
+              async wait() { return 0; },
+            };
+          },
+          async terminate() {},
+          async poll() { return null; },
+        };
+      },
+    },
+  };
+  const linDriver = createModalBridgeDriver({ modalClient: edgeModalClient });
+  const winDriver = createModalBridgeDriver({ modalClient: edgeModalClient, windows: true });
+  const callEdge = (path, opts) => {
+    const listener = createModalBridgeRequestListener({
+      driver: linDriver,
+      windowsDriver: winDriver,
+      apiKey: TEST_BRIDGE_KEY,
+    });
+    const req = Readable.from(opts.body ? [Buffer.from(JSON.stringify(opts.body))] : []);
+    req.method = opts.method || "GET";
+    req.url = path;
+    req.headers = { authorization: `Bearer ${TEST_BRIDGE_KEY}`, "content-type": "application/json" };
+    let status = 200;
+    const chunks = [];
+    const res = {
+      writeHead(code) { status = code; },
+      write(c) { chunks.push(Buffer.from(c)); },
+      end(c) { if (c !== undefined) chunks.push(Buffer.from(c)); },
+    };
+    return listener(req, res).then(() => ({
+      status,
+      json: () => JSON.parse(Buffer.concat(chunks).toString("utf8")),
+      text: () => Buffer.concat(chunks).toString("utf8"),
+    }));
+  };
+
+  assert.equal((await callEdge("/v1/windows/sandbox", { method: "POST", body: { mode: "command", enable_internet: true } })).status, 201);
+  throwSdkNotFound = true;
+  const sdk404 = await callEdge("/v1/windows/sandbox/sb-win-edge/file/missing.bin", {});
+  assert.equal(sdk404.status, 404);
+  assert.equal(sdk404.json().error, "file_io_error");
+
+  throwSdkNotFound = false;
+  const sdk502 = await callEdge("/v1/windows/sandbox/sb-win-edge/file/err.bin", {});
+  assert.equal(sdk502.status, 502);
+  assert.ok(!sdk502.text().includes(CANARY_MODAL_SECRET));
+
+  // Child process exits cleanly before consuming stdin: must succeed instead of 502.
+  for (const mode of ["write", "close"]) {
+    throwStdinMode = mode;
+    const res = await callEdge("/v1/windows/sandbox/sb-win-edge/exec", {
+      method: "POST",
+      body: { argv: ["cmd.exe", "/c", "exit 0"], stdin_b64: mode === "write" ? "AP8=" : "" },
+    });
+    assert.equal(res.status, 200, `stdin ${mode} failure after clean exit should return 200`);
+    assert.equal(res.json().exit_code, 0);
+  }
+
+  // Linux Modal bridge normalizes relative cwd `.` -> /workspace (avoiding Modal SDK InvalidError).
+  assert.equal((await callEdge("/v1/sandbox", { method: "POST", body: { mode: "command" } })).status, 201);
+  for (const [rawCwd, expectedWorkdir] of [
+    [".", "/workspace"],
+    ["./sub/", "/workspace/sub"],
+    ["/workspace/sub/", "/workspace/sub"],
+    ["/tmp", "/tmp"],
+  ]) {
+    const res = await callEdge("/v1/sandbox/sb-lin-edge/exec", {
+      method: "POST",
+      body: { argv: ["pwd"], cwd: rawCwd },
+    });
+    assert.equal(res.status, 200);
+    assert.equal(linuxObserved.at(-1), expectedWorkdir);
+  }
+  assert.equal(
+    (await callEdge("/v1/sandbox/sb-lin-edge/exec", { method: "POST", body: { argv: ["pwd"], cwd: "../etc" } })).status,
+    400,
+  );
+  // Keep `call` referenced to verify listener factory stays unused-clean.
+  assert.equal((await call("/health")).status, 200);
+});
