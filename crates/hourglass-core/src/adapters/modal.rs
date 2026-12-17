@@ -16,9 +16,10 @@ use serde::{Deserialize, Serialize};
 use crate::adapters::common::{
     build_provider_receipt, build_provider_receipt_with_gpu_duration_us, encode_rel_path_segments,
     format_colon_gpu_spec, is_valid_sandbox_id, map_reqwest_transport_error,
-    map_upstream_http_status, normalize_windows_workspace_path, normalize_workspace_path,
-    require_valid_sandbox_id, resolve_provider_gpu_allocation_with_ceiling,
-    rewrite_windows_workspace_arg, validate_exec_argv, GpuRuntimeCursor,
+    map_upstream_http_status, normalize_posix_workdir, normalize_windows_workspace_cwd,
+    normalize_windows_workspace_path, normalize_workspace_path, require_valid_sandbox_id,
+    resolve_provider_gpu_allocation_with_ceiling, rewrite_windows_workspace_arg,
+    validate_exec_argv, GpuRuntimeCursor,
 };
 use crate::config::PricingCatalog;
 use crate::error::{ConfigErrorKind, DiagnosticStep, FailureCode, HourglassError};
@@ -326,6 +327,31 @@ impl ModalProvider {
             resources_spec,
         )?;
 
+        let normalized_cwd = match req.cwd.as_deref() {
+            None | Some("") => None,
+            Some(raw) if self.windows() => {
+                let (canonical_posix, _) = normalize_windows_workspace_cwd(raw, self.provider_id())
+                    .map_err(|err| {
+                        self.attach_failure_receipt(
+                            err,
+                            Some(sandbox_id.to_string()),
+                            WorkloadMode::Command,
+                            SandboxOperation::Exec,
+                            resources_spec,
+                        )
+                    })?;
+                Some(canonical_posix)
+            }
+            Some(raw) => normalize_posix_workdir(raw, self.provider_id()).map_err(|err| {
+                self.attach_failure_receipt(
+                    err,
+                    Some(sandbox_id.to_string()),
+                    WorkloadMode::Command,
+                    SandboxOperation::Exec,
+                    resources_spec,
+                )
+            })?,
+        };
         let url = format!("{base_url}/{sandbox_id}/exec");
         let windows_argv = self.windows().then(|| {
             req.argv
@@ -339,7 +365,7 @@ impl ModalProvider {
                 .stdin
                 .as_ref()
                 .map(|bytes| BASE64_STANDARD.encode(bytes)),
-            cwd: req.cwd.as_deref(),
+            cwd: normalized_cwd.as_deref(),
             env: req.env.expose_for_guest_injection(),
             timeout_ms: req.timeout_ms,
         };
@@ -2469,6 +2495,70 @@ mod tests {
         assert_eq!(
             provider.destroy("sb-win").await.unwrap_err().failure_code(),
             FailureCode::Provider5xx
+        );
+    }
+
+    #[tokio::test]
+    async fn windows_and_linux_normalize_cwd_for_bridge_and_reject_unsafe_paths() {
+        let win_server = conformance_server("/v1/windows/sandbox").await;
+        let win_provider = windows_provider_for(&win_server.uri());
+        for raw_cwd in [".", "./sub/", "/workspace/sub/", r"C:\workspace\sub"] {
+            let mut req = ExecRequest::new(["powershell.exe", "-Command", "Get-Location"]);
+            req.cwd = Some(raw_cwd.to_string());
+            win_provider.exec("sb_modal_cmd_01", &req).await.unwrap();
+        }
+        let win_cwds: Vec<String> = win_server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|req| {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                body["cwd"].as_str().unwrap().to_string()
+            })
+            .collect();
+        assert_eq!(
+            win_cwds,
+            vec![
+                "/workspace",
+                "/workspace/sub",
+                "/workspace/sub",
+                "/workspace/sub"
+            ]
+        );
+        for bad_cwd in ["../Windows", r"C:\Windows", "CON"] {
+            let mut req = ExecRequest::new(["cmd.exe"]);
+            req.cwd = Some(bad_cwd.to_string());
+            assert_eq!(
+                win_provider
+                    .exec("sb_modal_cmd_01", &req)
+                    .await
+                    .unwrap_err()
+                    .failure_code(),
+                FailureCode::FileIoError
+            );
+        }
+
+        let lin_server = conformance_server("/v1/sandbox").await;
+        let lin_provider = modal_provider_for(&lin_server.uri());
+        for raw_cwd in [".", "./sub/", "/workspace/sub/", "/tmp"] {
+            let mut req = ExecRequest::new(["pwd"]);
+            req.cwd = Some(raw_cwd.to_string());
+            lin_provider.exec("sb_modal_cmd_01", &req).await.unwrap();
+        }
+        let lin_cwds: Vec<String> = lin_server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|req| {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                body["cwd"].as_str().unwrap().to_string()
+            })
+            .collect();
+        assert_eq!(
+            lin_cwds,
+            vec!["/workspace", "/workspace/sub", "/workspace/sub", "/tmp"]
         );
     }
 

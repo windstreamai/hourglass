@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import http from "node:http";
+import { SandboxFilesystemNotFoundError } from "modal";
 
 const SANDBOX_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 const MODAL_GPU_SPEC_PATTERN = /^(T4|L4|A10G|L40S|A100-40GB|A100-80GB|H100|H200|B200)(?::([1-8]))?$/i;
@@ -87,23 +88,87 @@ export function resolveWorkspacePath(rawWildcard) {
 
 const WINDOWS_IMAGE = "modal/base/windows-server:latest";
 const WINDOWS_DEVICE = /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|CLOCK\$|(?:COM|LPT)[1-9¹²³])$/i;
+const WINDOWS_WORKSPACE_CWD_RE = /^c:[\\/]workspace(?:[\\/](.*))?$/i;
+
+function validateWindowsSegment(segment) {
+  if (
+    !segment ||
+    segment === ".." ||
+    /[\x00-\x1f<>:"\\/|?*]|[. ]$/.test(segment) ||
+    WINDOWS_DEVICE.test(segment.split(".")[0].trimEnd())
+  ) {
+    throw new BridgeHttpError(400, "file_io_error", "file_io");
+  }
+}
 
 // The Modal SDK maps /workspace to the Windows C: drive. Reject aliases before
 // sending paths to Win32, including device names with space-padded extensions.
 function windowsWorkspacePath(path, directory = false) {
-  if (directory && (path == null || path === "" || path === "/workspace" || path === "/workspace/")) {
-    return "/workspace";
+  if (directory) {
+    if (path == null || path === "") {
+      return "/workspace";
+    }
+    if (typeof path !== "string" || /[\x00-\x1f]/.test(path)) {
+      throw new BridgeHttpError(400, "file_io_error", "file_io");
+    }
+    let rel;
+    const winRootMatch = WINDOWS_WORKSPACE_CWD_RE.exec(path);
+    if (winRootMatch) {
+      rel = winRootMatch[1] ?? "";
+    } else if (path.startsWith("/")) {
+      if (path === "/workspace") {
+        rel = "";
+      } else if (path.startsWith("/workspace/")) {
+        rel = path.slice("/workspace/".length);
+      } else {
+        throw new BridgeHttpError(400, "file_io_error", "file_io");
+      }
+    } else if (path.startsWith("\\") || path.includes(":")) {
+      throw new BridgeHttpError(400, "file_io_error", "file_io");
+    } else {
+      rel = path;
+    }
+    const segments = [];
+    for (const segment of rel.split(/[\\/]/)) {
+      if (segment === "" || segment === ".") continue;
+      validateWindowsSegment(segment);
+      segments.push(segment);
+    }
+    return segments.length === 0 ? "/workspace" : `/workspace/${segments.join("/")}`;
   }
   if (typeof path !== "string" || !path.startsWith("/workspace/")) {
     throw new BridgeHttpError(400, "file_io_error", "file_io");
   }
   for (const segment of path.slice("/workspace/".length).split("/")) {
-    if (!segment || /[\x00-\x1f<>:"\\|?*]|[. ]$/.test(segment) ||
-        WINDOWS_DEVICE.test(segment.split(".")[0].trimEnd())) {
-      throw new BridgeHttpError(400, "file_io_error", "file_io");
-    }
+    validateWindowsSegment(segment);
   }
   return path;
+}
+
+// Modal's Linux JS SDK rejects relative workdir values (e.g. `.`), so normalize
+// relative directories into /workspace while keeping explicit absolute paths intact.
+function posixWorkdirPath(raw) {
+  if (raw == null || raw === "") {
+    return undefined;
+  }
+  if (typeof raw !== "string" || raw.includes("\0")) {
+    throw new BridgeHttpError(400, "file_io_error", "file_io");
+  }
+  if (raw.startsWith("/")) {
+    if (raw.split("/").includes("..")) {
+      throw new BridgeHttpError(400, "file_io_error", "file_io");
+    }
+    return raw.length > 1 ? raw.replace(/\/+$/, "") || "/" : raw;
+  }
+  const segments = [];
+  for (const seg of raw.split("/")) {
+    if (seg === "" || seg === ".") continue;
+    if (seg === "..") {
+      throw new BridgeHttpError(400, "file_io_error", "file_io");
+    }
+    segments.push(seg);
+  }
+  return segments.length === 0 ? "/workspace" : `/workspace/${segments.join("/")}`;
 }
 
 export function shellQuotePosix(arg) {
@@ -290,6 +355,7 @@ export function createModalBridgeDriver({
         throw new BridgeHttpError(400, "invalid_request", "exec");
       }
     }
+    const workdir = windows ? windowsWorkspacePath(body.cwd, true) : posixWorkdirPath(body.cwd);
     const binary = windows || input !== undefined;
     const preExecStopped = Number.isInteger(entry.exitCode) || entry.stoppedAt !== null;
     const started = performance.now();
@@ -297,12 +363,12 @@ export function createModalBridgeDriver({
     try {
       const proc = await entry.sb.exec(body.argv.map(String), {
         ...(binary ? { mode: "binary" } : {}),
-        ...(windows ? { workdir: windowsWorkspacePath(body.cwd, true) }
-          : { workdir: typeof body.cwd === "string" && body.cwd.length > 0 ? body.cwd : undefined }),
+        ...(workdir !== undefined ? { workdir } : {}),
         env: body.env && typeof body.env === "object" ? body.env : undefined,
         timeoutMs: Number(body.timeout_ms) > 0 ? Number(body.timeout_ms) : undefined,
       });
       procSpawned = true;
+      let stdinErr = null;
       async function sendInput() {
         if (input === undefined) return;
         try {
@@ -315,8 +381,13 @@ export function createModalBridgeDriver({
         binary ? proc.stdout.readBytes() : proc.stdout.readText(),
         binary ? proc.stderr.readBytes() : proc.stderr.readText(),
         proc.wait(),
-        sendInput(),
+        sendInput().catch((err) => {
+          stdinErr = err;
+        }),
       ]);
+      if (stdinErr && !Number.isInteger(exitCode)) {
+        throw stdinErr;
+      }
       return {
         exit_code: exitCode,
         stdout_b64: Buffer.from(stdoutText, "utf8").toString("base64"),
@@ -371,7 +442,23 @@ export function createModalBridgeDriver({
     const entry = requireSession(id, "file_io");
     const started = performance.now();
     if (windows) {
-      const bytes = await entry.sb.filesystem.readBytes(windowsWorkspacePath(workspacePath));
+      const target = windowsWorkspacePath(workspacePath);
+      let bytes;
+      try {
+        bytes = await entry.sb.filesystem.readBytes(target);
+      } catch (err) {
+        if (
+          err instanceof SandboxFilesystemNotFoundError ||
+          err?.name === "SandboxFilesystemNotFoundError" ||
+          err?.name === "NotFoundError"
+        ) {
+          throw new BridgeHttpError(404, "file_io_error", "file_io");
+        }
+        throw err;
+      }
+      if (bytes === undefined || bytes === null) {
+        throw new BridgeHttpError(404, "file_io_error", "file_io");
+      }
       return { bytes: Buffer.from(bytes), file_io_ms: Math.max(1, Math.round(performance.now() - started)) };
     }
     const cmd = `test -f ${shellQuotePosix(workspacePath)} && base64 < ${shellQuotePosix(workspacePath)} | tr -d '\\r\\n'`;
