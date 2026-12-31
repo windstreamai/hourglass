@@ -99,7 +99,7 @@ The experiment models an approval with a pinned reference. A product still needs
 
 ## Let a customer delegate an operation
 
-For `review.check`, a caller names a committed review revision. The broker verifies read and operation rights and sends only the selected text to the customer connector. The connector picks a fixed method and destination, resolves its current credential, rejects redirects and returns a bounded outcome. The guest cannot supply headers or select an arbitrary URL. The example returns only the checked revision. It discards upstream bodies, including messages that reflect credentials.
+For `review.check`, a caller names a committed review revision. The broker verifies read and operation rights. It applies the same revision pin as a direct read. If the requested revision differs, the broker rejects the request before contacting the customer connector. Otherwise it sends only the selected text. The connector picks a fixed method and destination, resolves its current credential, rejects redirects and returns a bounded outcome. The guest cannot supply headers or select an arbitrary URL. The example returns only the checked revision. It discards upstream bodies, including messages that reflect credentials.
 
 Rotation changes the connector's next call. Revocation denies subsequent operations and withholds a pending result. An upstream request already accepted may still complete. Chargeable or mutating connectors need independent request deduplication, operation limits and settlement with the existing meter.
 

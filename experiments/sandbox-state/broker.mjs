@@ -97,6 +97,15 @@ export class Broker {
     return JSON.parse(grant.rights);
   }
 
+  // A delegated operation can see only the input that a direct read would return.
+  resolveInput(rights, name) {
+    requireThat(file(name) && rights.read.includes(name));
+    const pin = Object.hasOwn(rights.inputs, name) ? rights.inputs[name] : null;
+    const [row] = this.sql(`SELECT * FROM versions WHERE file=? AND (? IS NULL OR revision=?)
+      ORDER BY revision DESC LIMIT 1`, name, pin, pin);
+    return row;
+  }
+
   async request(peer, message) {
     try {
       // Freeze the transport snapshot across awaits, including in the local adapter.
@@ -108,11 +117,7 @@ export class Broker {
         return await this.publish(peer, message);
       }
       if (message?.op === "read" && exact(message, ["op", "file"])) {
-        requireThat(file(message.file) && rights.read.includes(message.file));
-        const input = Object.hasOwn(rights.inputs, message.file) ? rights.inputs[message.file] : null;
-        const [row] = this.sql(`SELECT * FROM versions WHERE file=? AND (? IS NULL OR revision=?)
-          ORDER BY revision DESC LIMIT 1`, message.file, input, input);
-        return await this.read(peer, row);
+        return await this.read(peer, this.resolveInput(rights, message.file));
       }
       if (message?.op === "memory.read" && exact(message, ["op"])) {
         requireThat(rights.operations.includes("memory.read"));
@@ -123,7 +128,7 @@ export class Broker {
       }
       if (message?.op === "review.check" && exact(message, ["op", "revision"])) {
         requireThat(rights.operations.includes("review.check") && version(message.revision));
-        const [row] = this.sql("SELECT * FROM versions WHERE file='review.md' ORDER BY revision DESC LIMIT 1");
+        const row = this.resolveInput(rights, "review.md");
         requireThat(row?.revision === message.revision, "conflict");
         const { text } = await this.read(peer, row);
         // The owner-selected connector accepts one operation. The broker has

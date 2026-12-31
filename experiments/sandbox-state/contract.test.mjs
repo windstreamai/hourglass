@@ -195,6 +195,23 @@ for (const placement of ["local", "remote"]) {
     assert.deepEqual(await f.send(recall, reader), denied);
   });
 
+  test(placement + " | a delegated check uses the same pinned revision as a read", async t => {
+    const f = await setup(t, placement);
+    assert.equal(await f.grant(), true);
+    assert.equal((await f.send(save(first))).revision, 1);
+    const reader = { ...peer, attempt: "checker" };
+    const needs = { ...recipe, read: ["review.md"], publish: [] };
+    const policy = { ...owner(placement), publish: [], inputs: { "review.md": 1 } };
+    assert.equal(await f.grant(reader, needs, policy), true);
+    assert.equal((await f.send(save(second, 1, "edit"))).revision, 2);
+    await f.rotate();
+    assert.equal((await f.send(read, reader)).text, first);
+    assert.deepEqual(await f.send({ ...check, revision: 2 }, reader), conflict);
+    assert.deepEqual(f.calls, []);
+    assert.deepEqual(await f.send(check, reader), { checked: 1 });
+    assert.deepEqual(f.calls, [{ authorized: true, text: first }]);
+  });
+
   test(placement + " | the checker sees the rotated credential, the guest sees only status", async t => {
     const f = await setup(t, placement);
     assert.equal(await f.grant(), true);
