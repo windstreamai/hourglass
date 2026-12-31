@@ -1,0 +1,22 @@
+[package]
+name = "hourglass-run-lifecycle"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0"
+
+# Isolate the experiment from Hourglass's CLI, dependency graph and public API.
+[workspace]
+
+[dependencies]
+opendal = { version = "0.60", default-features = false, features = ["services-fs", "services-s3", "executors-tokio", "http-transport-reqwest", "reqsign-rustcrypto"] }
+rusqlite = { version = "0.40", features = ["bundled"] }
+sha2 = "0.10"
+thiserror = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
+wiremock = "0.6"
