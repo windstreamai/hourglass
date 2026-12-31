@@ -157,6 +157,10 @@ HOURGLASS_GATEWAY_URL=https://sandbox.example.com HOURGLASS_API_KEY=... \
 ./target/release/hourglass verify-receipt receipt.json --public-key receipt-pub.pem
 ```
 
+## Design experiment
+
+[What survives a sandbox?](./context/sandbox-state-and-authority.md) explores owner-controlled volumes, explicit memory promotion and customer-managed credentials. [Run the example](./experiments/sandbox-state/README.md) to save a review, replace the process and recover it with a fresh grant.
+
 ## Help shape the next benchmark
 
 Which build or test should we run next? Share a reproducible workload, the environment it needs, and the result that would make it useful to your team. Sandbox providers can contribute adapters and measurements for the workloads they support. [Suggest a workload](https://github.com/windstreamai/hourglass/issues/new) · [Request a sandbox provider](https://github.com/windstreamai/hourglass/issues/new?template=sandbox-request.yml) · [Contributing](./CONTRIBUTING.md)

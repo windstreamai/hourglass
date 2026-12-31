@@ -1,0 +1,17 @@
+{
+  "name": "hourglass-sandbox-state-experiment",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "test": "node --test *.test.mjs",
+    "test:docker": "node docker.mjs"
+  },
+  "devDependencies": {
+    "miniflare": "5.20261217.1",
+    "opendal": "0.50.0"
+  },
+  "overrides": {
+    "miniflare": { "ws": "8.23.4" }
+  }
+}
