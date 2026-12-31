@@ -41,7 +41,7 @@ The tests use disposable directories, local Workers and synthetic credentials. T
 
 The [Miniflare harness](emulator.mjs) owns the simulated provider disk. It shuts down and recreates the runtime on the same data directory. The broker has no credential binding. The customer Worker has no bucket or volume namespace. External fetch is disabled. The package override keeps the emulator on a [patched WebSocket dependency](https://github.com/advisories/GHSA-8862-65x6-997w).
 
-The shared cases exercise pinned inputs for reads and delegated checks, replacement under a fresh grant, concurrent updates, byte-exact text, lost publication replies, tampering, permission checks, memory promotion and withdrawal, key rotation and revocation during an upstream call. Additional cases exercise process exit, a missing R2 object, placement rejection before disk creation, tenant and volume mismatch, expiry during upload and withdrawal during a read.
+The shared cases exercise pinned inputs for reads and delegated checks, replacement under a fresh grant, concurrent updates, byte-exact text, lost publication replies, tampering, permission checks, memory promotion and withdrawal, key rotation and revocation during an upstream call. Additional cases exercise process exit, six independent writers competing for a local revision, a missing R2 object, placement rejection before disk creation, tenant and volume mismatch, expiry during upload and withdrawal during a read.
 
 ## Exercise real sandbox replacement
 

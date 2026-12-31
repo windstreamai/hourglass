@@ -17,7 +17,8 @@ export function openLocal({ root, tenant, volume, placement, credential, check }
   const op = new Operator("fs", { root: path });
   const db = new DatabaseSync(join(root, "index.sqlite"));
   try {
-    db.exec("PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON");
+    // Even setting synchronous can need the database lock during a concurrent open.
+    db.exec("PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON");
     const broker = new Broker({
       placement, store: path,
       async check(text) {
