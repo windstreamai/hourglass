@@ -28,6 +28,20 @@ jobs:
       - name: Run clippy with zero warnings
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+  sandbox-state:
+    name: Sandbox state contract (Node 24)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Test local volumes and emulated Cloudflare bindings
+        working-directory: experiments/sandbox-state
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm test
+
   windows-powershell:
     name: Windows Guest PowerShell Smoke (Server 2022)
     runs-on: windows-latest

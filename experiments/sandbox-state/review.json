@@ -1,0 +1,6 @@
+{
+  "egress": "none",
+  "read": ["draft.md", "review.md"],
+  "publish": ["review.md"],
+  "operations": ["review.check"]
+}
