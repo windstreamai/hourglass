@@ -34,8 +34,23 @@ type Result<T> = std::result::Result<T, Error>;
 pub struct Balance {
     /// Signed so a provider overrun remains visible.
     pub available: i64,
-    pub reserved: u32,
+    pub reserved: u64,
     pub spent: i64,
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum AttemptStatus {
+    Active,
+    Expired,
+    Retired,
+    Closed,
+    Settled(u64),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Admission {
+    pub id: String,
+    pub status: AttemptStatus,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -48,7 +63,7 @@ pub enum Settlement {
 pub struct Receipt {
     pub writer: String,
     pub key: String,
-    pub size: u32,
+    pub size: u64,
     pub digest: String,
 }
 
@@ -56,29 +71,43 @@ fn new_id() -> String {
     Uuid::new_v4().to_string()
 }
 
+fn sql_i64(value: u64) -> Result<i64> {
+    i64::try_from(value).map_err(|_| Error::Invalid)
+}
+
 fn balance(db: &Connection, run: &str) -> Result<Balance> {
-    db.query_row(
-        "SELECT budget - coalesce(sum(coalesce(charge,ceiling)),0),
-                coalesce(sum(ceiling) FILTER (WHERE charge IS NULL),0), coalesce(sum(charge),0)
-         FROM runs r LEFT JOIN attempts a ON r.id=a.run WHERE r.id=?1 GROUP BY r.id",
-        [run],
-        |r| {
-            Ok(Balance {
-                available: r.get(0)?,
-                reserved: r.get(1)?,
-                spent: r.get(2)?,
-            })
-        },
-    )
-    .optional()?
-    .ok_or(Error::Denied)
+    let row: Option<(i64, i64, i64)> = db
+        .query_row(
+            "SELECT budget - coalesce(sum(coalesce(charge,ceiling)),0),
+                    coalesce(sum(ceiling) FILTER (WHERE charge IS NULL),0), coalesce(sum(charge),0)
+             FROM runs r LEFT JOIN attempts a ON r.id=a.run WHERE r.id=?1 GROUP BY r.id",
+            [run],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((available, reserved, spent)) = row else {
+        return Err(Error::Denied);
+    };
+    let reserved = u64::try_from(reserved).map_err(|_| Error::Integrity)?;
+    Ok(Balance {
+        available,
+        reserved,
+        spent,
+    })
 }
 
 fn receipt(row: &rusqlite::Row<'_>) -> rusqlite::Result<Receipt> {
+    let size: i64 = row.get(2)?;
     Ok(Receipt {
         writer: row.get(0)?,
         key: row.get(1)?,
-        size: row.get(2)?,
+        size: u64::try_from(size).map_err(|err| {
+            rusqlite::Error::FromSqlConversionFailure(
+                2,
+                rusqlite::types::Type::Integer,
+                Box::new(err),
+            )
+        })?,
         digest: row.get(3)?,
     })
 }
@@ -119,7 +148,9 @@ impl Coordinator {
 
     fn connect(&self) -> Result<Connection> {
         let db = Connection::open(&self.path)?;
-        db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
+        db.execute_batch(
+            "PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;",
+        )?;
         Ok(db)
     }
 
@@ -133,10 +164,11 @@ impl Coordinator {
         Ok(result)
     }
 
-    pub fn create(&self, budget: u32) -> Result<String> {
+    pub fn create(&self, budget: u64) -> Result<String> {
         if budget == 0 {
             return Err(Error::Invalid);
         }
+        let budget = sql_i64(budget)?;
         let run = new_id();
         self.connect()?.execute(
             "INSERT INTO runs(id,budget) VALUES(?1,?2)",
@@ -150,18 +182,83 @@ impl Coordinator {
     }
 
     /// Trusted scheduler only. A slot names a review within a run and scopes its checkpoints.
+    /// An exact retry with the same `idempotency_key` returns the original attempt and current
+    /// status even after restart, expiry, or run closure without renewing access or reserving again.
     pub fn admit(
         &self,
         run: &str,
         slot: &str,
         principal: &str,
-        ceiling: u32,
+        idempotency_key: &str,
+        ceiling: u64,
         ttl_seconds: u32,
-    ) -> Result<String> {
-        if slot.is_empty() || principal.is_empty() || ceiling == 0 || ttl_seconds == 0 {
+    ) -> Result<Admission> {
+        if slot.is_empty()
+            || principal.is_empty()
+            || idempotency_key.is_empty()
+            || ceiling == 0
+            || ttl_seconds == 0
+        {
             return Err(Error::Invalid);
         }
+        let ceiling = sql_i64(ceiling)?;
         self.atomic(|db| {
+            struct PriorAttempt {
+                id: String,
+                slot: String,
+                principal: String,
+                ceiling: i64,
+                ttl_seconds: u32,
+                retired: i64,
+                charge: Option<i64>,
+                expired: bool,
+                closed: i64,
+            }
+            // Check idempotency before closed-run, expiry-retire, or budget checks so retries
+            // never fail with Denied/Budget or trigger a duplicate reservation.
+            let prior = db
+                .query_row(
+                    "SELECT a.id, a.slot, a.principal, a.ceiling, a.ttl_seconds,
+                            a.retired, a.charge, a.expires <= unixepoch(), r.closed
+                     FROM attempts a JOIN runs r ON r.id=a.run
+                     WHERE a.run=?1 AND a.idempotency_key=?2",
+                    params![run, idempotency_key],
+                    |r| {
+                        Ok(PriorAttempt {
+                            id: r.get(0)?,
+                            slot: r.get(1)?,
+                            principal: r.get(2)?,
+                            ceiling: r.get(3)?,
+                            ttl_seconds: r.get(4)?,
+                            retired: r.get(5)?,
+                            charge: r.get(6)?,
+                            expired: r.get(7)?,
+                            closed: r.get(8)?,
+                        })
+                    },
+                )
+                .optional()?;
+            if let Some(p) = prior {
+                if p.slot != slot
+                    || p.principal != principal
+                    || p.ceiling != ceiling
+                    || p.ttl_seconds != ttl_seconds
+                {
+                    return Err(Error::Conflict);
+                }
+                let status = if let Some(actual) = p.charge {
+                    AttemptStatus::Settled(u64::try_from(actual).map_err(|_| Error::Integrity)?)
+                } else if p.retired != 0 {
+                    AttemptStatus::Retired
+                } else if p.closed != 0 {
+                    AttemptStatus::Closed
+                } else if p.expired {
+                    AttemptStatus::Expired
+                } else {
+                    AttemptStatus::Active
+                };
+                return Ok(Admission { id: p.id, status });
+            }
             let open: bool = db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM runs WHERE id=?1 AND closed=0)",
                 [run],
@@ -175,20 +272,23 @@ impl Coordinator {
                  WHERE run=?1 AND slot=?2 AND retired=0 AND expires<=unixepoch()",
                 params![run, slot],
             )?;
-            if balance(db, run)?.available < i64::from(ceiling) {
+            if balance(db, run)?.available < ceiling {
                 return Err(Error::Budget);
             }
             let id = new_id();
             let inserted = db.execute(
-                "INSERT INTO attempts(id,run,slot,principal,expires,ceiling)
-                 VALUES(?1,?2,?3,?4,unixepoch()+?5,?6)
+                "INSERT INTO attempts(id,run,slot,principal,idempotency_key,ttl_seconds,expires,ceiling)
+                 VALUES(?1,?2,?3,?4,?5,?6,unixepoch()+?6,?7)
                  ON CONFLICT(run,slot) WHERE retired=0 DO NOTHING",
-                params![id, run, slot, principal, ttl_seconds, ceiling],
+                params![id, run, slot, principal, idempotency_key, ttl_seconds, ceiling],
             )?;
             if inserted == 0 {
                 return Err(Error::Conflict);
             }
-            Ok(id)
+            Ok(Admission {
+                id,
+                status: AttemptStatus::Active,
+            })
         })
     }
 
@@ -214,18 +314,33 @@ impl Coordinator {
     }
 
     /// Called by the trusted meter, including for late reports after revoke or close.
-    pub fn settle(&self, attempt: &str, actual: u32) -> Result<Settlement> {
+    pub fn settle(&self, attempt: &str, actual: u64) -> Result<Settlement> {
+        let actual = sql_i64(actual)?;
         self.atomic(|db| {
-            let (run, ceiling): (String, u32) = db
+            let existing: Option<(String, i64, Option<i64>)> = db
                 .query_row(
-                    "UPDATE attempts SET retired=1,charge=?2
-                 WHERE id=?1 AND (charge IS NULL OR charge=?2)
-                 RETURNING run, ceiling",
-                    params![attempt, actual],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    "SELECT run, ceiling, charge FROM attempts WHERE id=?1",
+                    [attempt],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
-                .optional()?
-                .ok_or(Error::Conflict)?;
+                .optional()?;
+            let Some((run, ceiling, charge)) = existing else {
+                return Err(Error::Denied);
+            };
+            if let Some(previous) = charge {
+                if previous != actual {
+                    return Err(Error::Conflict);
+                }
+                return Ok(if actual > ceiling {
+                    Settlement::Overrun
+                } else {
+                    Settlement::WithinReservation
+                });
+            }
+            db.execute(
+                "UPDATE attempts SET retired=1,charge=?2 WHERE id=?1",
+                params![attempt, actual],
+            )?;
             // A trusted final charge is evidence. Preserve an overrun even
             // when it exceeds the run's total, and stop all further work.
             if actual > ceiling {
@@ -251,7 +366,8 @@ impl Coordinator {
     /// At most one immutable checkpoint per attempt. Repeating the same request
     /// returns the committed receipt even if the first response was lost.
     pub async fn checkpoint(&self, attempt: &str, caller: &str, data: Vec<u8>) -> Result<Receipt> {
-        let size = u32::try_from(data.len()).map_err(|_| Error::Invalid)?;
+        let size = u64::try_from(data.len()).map_err(|_| Error::Invalid)?;
+        let size_sql = sql_i64(size)?;
         let digest = format!("{:x}", Sha256::digest(&data));
         let existing = |db: &Connection| -> Result<Option<Receipt>> {
             let found = db
@@ -287,7 +403,7 @@ impl Coordinator {
             }
             db.execute(
                 "INSERT INTO checkpoints(writer,object_key,size,digest) VALUES(?1,?2,?3,?4)",
-                params![attempt, key, size, digest],
+                params![attempt, key, size_sql, digest],
             )?;
             Ok(Receipt {
                 writer: attempt.into(),
@@ -299,15 +415,21 @@ impl Coordinator {
     }
 
     pub async fn resume(&self, attempt: &str, caller: &str) -> Result<Vec<u8>> {
-        let (run, slot) = Self::authorize(&self.connect()?, attempt, caller)?;
-        let published = self.connect()?.query_row(
-            "SELECT writer,object_key,size,digest FROM checkpoints c JOIN attempts a ON a.id=c.writer
-             WHERE run=?1 AND slot=?2 ORDER BY seq DESC LIMIT 1",
-            params![run, slot],
-            receipt,
-        ).optional()?.ok_or(Error::Missing)?;
+        let published = {
+            let mut db = self.connect()?;
+            let tx = db.transaction()?;
+            let (run, slot) = Self::authorize(&tx, attempt, caller)?;
+            tx.query_row(
+                "SELECT writer,object_key,size,digest FROM checkpoints c JOIN attempts a ON a.id=c.writer
+                 WHERE run=?1 AND slot=?2 ORDER BY seq DESC LIMIT 1",
+                params![run, slot],
+                receipt,
+            )
+            .optional()?
+            .ok_or(Error::Missing)?
+        };
         let data = self.objects.read(&published.key).await?.to_vec();
-        if data.len() != published.size as usize
+        if data.len() as u64 != published.size
             || format!("{:x}", Sha256::digest(&data)) != published.digest
         {
             return Err(Error::Integrity);

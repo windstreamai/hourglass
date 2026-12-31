@@ -169,7 +169,10 @@ async fn score_review_handoff() {
     let run = db.create(500).unwrap();
     let guest = Sandbox::create();
     let first = guest.instance.clone().unwrap();
-    let a = db.admit(&run, "voice", &first, 200, 120).unwrap();
+    let a = db
+        .admit(&run, "voice", &first, "voice-1", 200, 120)
+        .unwrap()
+        .id;
     guest.write(b"Score: generally available intelligence.\n");
     guest.exec("grep -q 'generally available' handoff.bin && echo 'Review: keep the opening.' > handoff.bin");
     let bytes = guest.read();
@@ -183,7 +186,10 @@ async fn score_review_handoff() {
     let guest = Sandbox::create();
     let second = guest.instance.clone().unwrap();
     assert_ne!(first, second);
-    let b = db.admit(&run, "voice", &second, 300, 120).unwrap();
+    let b = db
+        .admit(&run, "voice", &second, "voice-2", 300, 120)
+        .unwrap()
+        .id;
     assert!(matches!(db.resume(&a, &first).await, Err(Error::Denied)));
     guest.exec("test ! -e handoff.bin");
     guest.write(&db.resume(&b, &second).await.unwrap());

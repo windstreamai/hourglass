@@ -88,7 +88,7 @@ The distributed recipe would declare operations, such as reading a pinned draft 
 ## What would change this design?
 
 - **Replace a sandbox without replacing the coordinator.** Run the same fixture across Docker and Cloudflare with a real R2 bucket. Kill A after acknowledgement, start B, then replay A's requests. Check the bytes and the budget against the same assertions as the local tests.
-- **Lose a response at admission.** Add a caller-supplied idempotency key before network retries. Today a duplicate active slot returns a conflict. Recovery must find the original reservation without silently dispatching twice.
+- **Lose a response at admission.** `admit` now requires a caller-supplied `idempotency_key` scoped per run, fingerprinting `(slot, principal, ceiling, ttl_seconds)` and checking `(run, idempotency_key)` before closed-run, expiry-retire, or budget checks. Exact retries across restart, expiry, or closure return the original attempt ID and current status without renewing access or double-reserving; mismatched reuse returns a conflict. Network-level replay remains to be tested.
 - **Lose the trust boundary.** Test direct egress, a forged caller identity, and a client replaying an old grant through another provider. Require a verified binding between tenant, run, attempt and workload before exposing a network API. A digest detects mismatched bytes. It says nothing about whether a review is safe to promote into shared memory.
 - **Evaluate reuse by behavior.** Run the same admission, cancellation and recovery tests with a gateway enforcing model or tool calls. Keep the accounting decision in one place. If the gateway can meet the invariants itself, remove redundant coordination there.
 

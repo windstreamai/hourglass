@@ -37,10 +37,12 @@ Tested on macOS with Rust stable 1.100.1, OpenDAL 0.60.0, Hourglass 0.6.0, Node 
 
 | Test | Evidence |
 | --- | --- |
-| [Lifecycle](tests/lifecycle.rs) | 7 tests. Competing reservations, replacement and late settlement, identity and slot isolation, integrity, expiry, overrun, process exit and a failed receipt insert. |
+| [Lifecycle](tests/lifecycle.rs) | 8 tests. Competing reservations, idempotent admission retries across restart, expiry and closure, replacement and late settlement, identity and slot isolation, integrity, expiry, overrun, process exit and a failed receipt insert. |
 | [Remote storage](tests/remote.rs) | 5 tests. PUT and GET through OpenDAL, service outage, revocation during upload, closure during download, and rejection of a local store on recovery. The HTTP fixture checks request shape and ordering. |
 | [Hourglass handoff](tests/handoff.rs) | 1 opt-in test. An empty second sandbox restored the first review, wrote a revision and shut down. |
 | [Local R2](r2.cjs) | The same handoff also passed with Miniflare. Its Worker read both versions in one run using the R2 binding. |
+
+Follow-up fixes (December 31, 2026) re-ran the 8 lifecycle and 5 remote tests plus `fmt --check` and Clippy. The opt-in Docker handoff and Miniflare checks were not re-run.
 
 The first guest produced `Review: keep the opening.` followed by a newline. The replacement read the same 26 bytes with SHA-256 `899be27e738a92d1e67b7e856782b00cb3d3c4e8602753236a418afe40d6cbd6`. The admission race also passed 50 consecutive repetitions with three simultaneous contenders for two available reservations.
 

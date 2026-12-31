@@ -8,7 +8,10 @@ const REVIEW: &[u8] = b"Checkpoint: verify the release claim.\n";
 
 fn attempt(db: &Coordinator) -> (String, String) {
     let run = db.create(100).unwrap();
-    let a = db.admit(&run, "review", "a", 40, 120).unwrap();
+    let a = db
+        .admit(&run, "review", "a", "review-1", 40, 120)
+        .unwrap()
+        .id;
     (run, a)
 }
 
@@ -23,7 +26,10 @@ async fn s3_acknowledged_bytes_can_be_read_by_replacement() {
     db.revoke(&a).unwrap();
     drop(db);
     let db = Coordinator::open(&path, remote).unwrap();
-    let b = db.admit(&run, "review", "b", 60, 120).unwrap();
+    let b = db
+        .admit(&run, "review", "b", "review-2", 60, 120)
+        .unwrap()
+        .id;
     assert_eq!(db.resume(&b, "b").await.unwrap(), REVIEW);
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 2);
@@ -85,7 +91,10 @@ async fn revoke_while_put_is_in_flight_prevents_publication() {
         db.checkpoint(&a, "a", REVIEW.into()).await,
         Err(Error::Denied)
     ));
-    let b = db.admit(&run, "review", "b", 60, 120).unwrap();
+    let b = db
+        .admit(&run, "review", "b", "review-2", 60, 120)
+        .unwrap()
+        .id;
     assert!(matches!(db.resume(&b, "b").await, Err(Error::Missing)));
     unpublished(&dir);
 }

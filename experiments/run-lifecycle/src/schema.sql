@@ -18,11 +18,14 @@ CREATE TABLE IF NOT EXISTS attempts (
     run TEXT NOT NULL REFERENCES runs(id),
     slot TEXT NOT NULL,
     principal TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    ttl_seconds INTEGER NOT NULL CHECK(ttl_seconds > 0),
     expires INTEGER NOT NULL,
     ceiling INTEGER NOT NULL CHECK(ceiling > 0),
     retired INTEGER NOT NULL DEFAULT 0,
     charge INTEGER CHECK(charge >= 0),
-    CHECK(charge IS NULL OR retired = 1)
+    CHECK(charge IS NULL OR retired = 1),
+    UNIQUE(run, idempotency_key)
 ) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS current_attempt ON attempts(run,slot) WHERE retired=0;
 CREATE INDEX IF NOT EXISTS by_run ON attempts(run);
